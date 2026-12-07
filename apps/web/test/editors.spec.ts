@@ -466,6 +466,9 @@ test.describe('Safe writes and editors (mocked device)', () => {
     await rows.nth(2).click();
     await expect(page.getByRole('heading', { name: 'Editing Text 1' })).toBeVisible();
     const box = page.getByRole('button', { name: 'Text overlay 2' });
+    // Clicking a list row above can scroll the stage partly out of view; centre
+    // the box first so the press lands inside the viewport.
+    await box.evaluate((element) => element.scrollIntoView({ block: 'center', inline: 'center' }));
     const start = await box.boundingBox();
     if (!start) throw new Error('The second OSD text box is not visible.');
     await page.mouse.move(start.x + start.width / 2, start.y + start.height / 2);
