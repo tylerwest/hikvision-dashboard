@@ -1,0 +1,196 @@
+import { describe, expect, it } from 'vitest';
+import { ENDPOINTS } from '../src/isapi/endpoints.js';
+import { IsapiLockedError } from '../src/isapi/errors.js';
+import { HealthService, type HealthClient } from '../src/lib/health.js';
+
+class StubClient implements HealthClient {
+  calls: string[] = [];
+
+  constructor(
+    private readonly documents: Record<string, unknown>,
+    private readonly failing: Set<string> = new Set(),
+  ) {}
+
+  async get<T>(path: string): Promise<T> {
+    this.calls.push(path);
+    if (this.failing.has(path)) throw new Error(`device unavailable: ${path}`);
+    if (!(path in this.documents)) throw new Error(`unexpected path: ${path}`);
+    return this.documents[path] as T;
+  }
+}
+
+function documents(): Record<string, unknown> {
+  return {
+    [ENDPOINTS.deviceInfo]: {
+      DeviceInfo: {
+        model: 'TEST-NVR-MODEL',
+        firmwareVersion: 'TEST-FIRMWARE',
+        firmwareReleasedDate: 'build YYYYMMDD',
+        deviceType: 'IPC',
+      },
+    },
+    [ENDPOINTS.channelsStatus]: {
+      InputProxyChannelStatusList: {
+        InputProxyChannelStatus: [
+          {
+            id: '1',
+            online: 'true',
+            streamingProxyChannelIdList: { streamingProxyChannelId: ['101', '102'] },
+          },
+          {
+            id: '2',
+            online: 'true',
+            streamingProxyChannelIdList: { streamingProxyChannelId: ['201', '202'] },
+          },
+          { id: '3', online: 'false', streamingProxyChannelIdList: {} },
+          { id: '4', online: 'false', streamingProxyChannelIdList: {} },
+        ],
+      },
+    },
+    [ENDPOINTS.channels]: {
+      InputProxyChannelList: {
+        InputProxyChannel: [
+          { id: '1', name: 'Front Door' },
+          { id: '2', name: 'Back Door' },
+        ],
+      },
+    },
+    [ENDPOINTS.storage]: {
+      storage: {
+        hddList: {
+          hdd: { id: '1', status: 'ok', capacity: '953869', freeSpace: '0' },
+        },
+      },
+    },
+    [ENDPOINTS.time]: {
+      Time: { localTime: '1970-05-12T00:23:18-07:00', timeMode: 'NTP' },
+    },
+  };
+}
+
+describe('HealthService', () => {
+  it('normalizes device, clock, storage, channels, and media', async () => {
+    const client = new StubClient(documents());
+    const service = new HealthService(client, {
+      now: () => Date.parse('2026-11-09T14:00:00Z'),
+      mediaCheck: async () => true,
+    });
+
+    const health = await service.get();
+
+    expect(client.calls).toHaveLength(5);
+    expect(health.degraded).toBe(false);
+    expect(health.accountLock).toBeNull();
+    expect(health.device).toEqual({
+      model: 'TEST-NVR-MODEL',
+      firmware: 'TEST-FIRMWARE build YYYYMMDD',
+      deviceType: 'IPC',
+    });
+    expect(health.clock).toMatchObject({
+      deviceTime: '1970-05-12T00:23:18-07:00',
+      serverTime: '2026-11-09T14:00:00.000Z',
+      ok: false,
+    });
+    expect(health.clock?.skewSeconds).toBeLessThan(-120);
+    expect(health.storage).toEqual({
+      status: 'ok',
+      capacityMb: 953869,
+      freeMb: 0,
+      usedMb: 953869,
+      workMode: null,
+      rolling: false,
+      ok: false,
+    });
+    expect(health.channels).toEqual([
+      { id: 1, name: 'Front Door', online: true, main: 101, sub: 102 },
+      { id: 2, name: 'Back Door', online: true, main: 201, sub: 202 },
+      { id: 3, name: 'Camera 3', online: false },
+      { id: 4, name: 'Camera 4', online: false },
+    ]);
+    expect(health.media).toEqual({
+      reachable: true,
+      checkedAt: '2026-11-09T14:00:00.000Z',
+    });
+    expect(health.warnings).toEqual([]);
+  });
+
+  it('caches the document for 10 seconds and coalesces concurrent calls', async () => {
+    const client = new StubClient(documents());
+    let now = 1_000_000;
+    const service = new HealthService(client, { now: () => now, ttlMs: 10_000 });
+
+    const [first, concurrent] = await Promise.all([service.get(), service.get()]);
+    expect(first).toBe(concurrent);
+    expect(client.calls).toHaveLength(5);
+
+    now += 5_000;
+    await service.get();
+    expect(client.calls).toHaveLength(5);
+
+    now += 6_000;
+    await service.get();
+    expect(client.calls).toHaveLength(10);
+  });
+
+  it('returns a degraded 200 document when the device is unreachable', async () => {
+    const client = new StubClient(documents(), new Set(Object.values(ENDPOINTS)));
+    const service = new HealthService(client, { mediaCheck: async () => false });
+
+    const health = await service.get();
+
+    expect(health.degraded).toBe(true);
+    expect(health.device).toBeNull();
+    expect(health.clock).toBeNull();
+    expect(health.storage).toBeNull();
+    expect(health.channels).toEqual([]);
+    expect(health.media?.reachable).toBe(false);
+    expect(health.warnings).toHaveLength(5);
+  });
+
+  it('reports a locked device account separately from an offline device', async () => {
+    const lockedClient: HealthClient = {
+      async get<T>(): Promise<T> {
+        throw new IsapiLockedError(900);
+      },
+    };
+    const health = await new HealthService(lockedClient).get();
+
+    expect(health.degraded).toBe(true);
+    expect(health.accountLock).toEqual({ retryAfterSeconds: 900 });
+    expect(health.device).toBeNull();
+  });
+
+  it('tolerates a single endpoint failure without degrading the device', async () => {
+    const client = new StubClient(documents(), new Set([ENDPOINTS.storage]));
+    const service = new HealthService(client);
+
+    const health = await service.get();
+
+    expect(health.degraded).toBe(false);
+    expect(health.device?.model).toBe('TEST-NVR-MODEL');
+    expect(health.storage).toBeNull();
+    expect(health.warnings).toEqual(['storage']);
+  });
+
+  it('reports media reachability independently of the NVR document', async () => {
+    const client = new StubClient(documents());
+    const service = new HealthService(client, { mediaCheck: async () => false });
+
+    const health = await service.get();
+
+    expect(health.degraded).toBe(false);
+    expect(health.device?.model).toBe('TEST-NVR-MODEL');
+    expect(health.media).toMatchObject({ reachable: false });
+    expect(health.warnings).toEqual([]);
+  });
+
+  it('treats a throwing media probe as unreachable', async () => {
+    const service = new HealthService(new StubClient(documents()), {
+      mediaCheck: async () => {
+        throw new Error('go2rtc down');
+      },
+    });
+
+    expect((await service.get()).media?.reachable).toBe(false);
+  });
+});

@@ -1,0 +1,193 @@
+import { existsSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { config as loadDotenv } from 'dotenv';
+import { z } from 'zod';
+
+/**
+ * Infrastructure configuration. These are image defaults and deployment
+ * options; none of them are required for a normal `docker run`. The operator's
+ * NVR settings live in `/data/config.json` and are merged in at boot.
+ */
+const baseEnvSchema = z.object({
+  NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
+  PORT: z.coerce.number().int().min(1).max(65535).default(3000),
+  LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']).default('info'),
+
+  SESSION_SECRET: z.string().min(16, 'SESSION_SECRET must be at least 16 characters'),
+
+  /**
+   * Mark session/CSRF cookies `Secure`. The supported deployment is plain HTTP
+   * on a trusted LAN (TLS is out of scope), where a Secure cookie would be
+   * discarded by browsers on any address other than localhost. Set
+   * `COOKIE_SECURE=true` only when an HTTPS-terminating proxy is in front.
+   */
+  COOKIE_SECURE: z
+    .enum(['true', 'false'])
+    .default('false')
+    .transform((value) => value === 'true'),
+
+  /**
+   * Login attempts accepted per client IP per minute. The default protects the
+   * NVR, which locks accounts after repeated failed authentications. Test
+   * suites raise it deliberately; never disable the limiter in production.
+   */
+  LOGIN_IP_LIMIT: z.coerce.number().int().min(1).max(1000).default(5),
+
+  GO2RTC_URL: z.string().url().default('http://localhost:1984'),
+  /**
+   * Browser-facing go2rtc origin. Unset means derive it per request from the
+   * forwarded `Host` as `http://<host>:1984`, so one image works on any host.
+   */
+  GO2RTC_PUBLIC_URL: z.string().url().optional(),
+  EXPORT_DIR: z.string().min(1).default('./.data/exports'),
+
+  /** Append-only JSONL audit log for every device write attempt. */
+  AUDIT_LOG_PATH: z.string().min(1).default('./.data/audit.jsonl'),
+  /** Rotate the audit log to `audit.jsonl.1` before it grows past this size. */
+  AUDIT_MAX_BYTES: z.coerce
+    .number()
+    .int()
+    .min(65_536)
+    .default(5 * 1024 * 1024),
+
+  /** ffmpeg/ffprobe binaries. Override when they are not on PATH. */
+  FFMPEG_PATH: z.string().min(1).default('ffmpeg'),
+  FFPROBE_PATH: z.string().min(1).default('ffprobe'),
+
+  /** Export limits. The reference NVR cannot handle more than one job. */
+  EXPORT_MAX_MINUTES: z.coerce.number().int().min(1).max(1440).default(60),
+  EXPORT_MAX_BYTES: z.coerce
+    .number()
+    .int()
+    .min(1_048_576)
+    .default(5 * 1024 * 1024 * 1024),
+  EXPORT_TTL_MS: z.coerce
+    .number()
+    .int()
+    .min(60_000)
+    .default(60 * 60_000),
+
+  /**
+   * NTP server suggested on the time page. The admin still reviews and saves
+   * it, so a public default does not silently reconfigure an isolated NVR.
+   */
+  NTP_SERVER: z.string().min(1).default('pool.ntp.org'),
+  NTP_PORT: z.coerce.number().int().min(1).max(65_535).default(123),
+
+  /** Operator settings persisted on the mapped volume. */
+  CONFIG_PATH: z.string().min(1).default('./.data/config.json'),
+});
+
+/** Operator-owned settings stored in `/data/config.json`. */
+export const deviceConfigSchema = z.object({
+  version: z.literal(1).default(1),
+  nvr: z.object({
+    host: z.string().trim().min(1, 'NVR host is required').max(255),
+    user: z.string().trim().min(1, 'NVR user is required').max(128),
+    password: z.string().min(1, 'NVR password is required').max(512),
+    httpPort: z.coerce.number().int().min(1).max(65_535).default(80),
+    rtspPort: z.coerce.number().int().min(1).max(65_535).default(554),
+  }),
+  updatedAt: z.string().optional(),
+});
+
+export type BaseConfig = z.infer<typeof baseEnvSchema>;
+export type DeviceConfig = z.output<typeof deviceConfigSchema>;
+export type AppConfig = BaseConfig & {
+  NVR_HOST: string;
+  NVR_USER: string;
+  NVR_PASS: string;
+  NVR_HTTP_PORT: number;
+  NVR_RTSP_PORT: number;
+  NTP_SERVER: string;
+  NTP_PORT: number;
+};
+
+/**
+ * Load the closest .env file. `pnpm --filter api dev` runs with the package as
+ * cwd, so the workspace root is two levels up. Running from the repo root also
+ * works.
+ */
+export function loadEnvFiles(): void {
+  const candidates = [resolve(process.cwd(), '.env'), resolve(process.cwd(), '../../.env')];
+  for (const path of candidates) {
+    if (existsSync(path)) {
+      loadDotenv({ path, override: false, quiet: true });
+      return;
+    }
+  }
+}
+
+function invalidEnvironment(error: z.ZodError): Error {
+  const details = error.issues
+    .map((issue) => `  - ${issue.path.join('.') || 'environment'}: ${issue.message}`)
+    .join('\n');
+  return new Error(`Invalid environment configuration:\n${details}\n\nCopy .env.example to .env.`);
+}
+
+export function loadBaseConfig(env: NodeJS.ProcessEnv = process.env): BaseConfig {
+  const result = baseEnvSchema.safeParse(env);
+  if (!result.success) throw invalidEnvironment(result.error);
+  return result.data;
+}
+
+/** Flatten stored operator settings into the shape the services already use. */
+export function toAppConfig(base: BaseConfig, device: DeviceConfig): AppConfig {
+  return {
+    ...base,
+    NVR_HOST: device.nvr.host,
+    NVR_USER: device.nvr.user,
+    NVR_PASS: device.nvr.password,
+    NVR_HTTP_PORT: device.nvr.httpPort,
+    NVR_RTSP_PORT: device.nvr.rtspPort,
+  };
+}
+
+/**
+ * Legacy host/test values. The container no longer requires these, but an
+ * existing deployment can seed the volume once. After the file exists it is the
+ * only operator configuration source.
+ */
+export function deviceConfigFromEnv(env: NodeJS.ProcessEnv = process.env): DeviceConfig | null {
+  const host = env.NVR_HOST?.trim();
+  const password = env.NVR_PASS;
+  if (!host || !password) return null;
+
+  const result = deviceConfigSchema.safeParse({
+    version: 1,
+    nvr: {
+      host,
+      user: env.NVR_USER?.trim() || 'admin',
+      password,
+      httpPort: env.NVR_HTTP_PORT ?? 80,
+      rtspPort: env.NVR_RTSP_PORT ?? 554,
+    },
+  });
+  return result.success ? result.data : null;
+}
+
+/**
+ * Compatibility loader for host development and unit fixtures. The container
+ * boot path uses `loadBaseConfig` plus the stored file instead.
+ */
+export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
+  const legacySchema = baseEnvSchema.extend({
+    NVR_HOST: z.string().trim().min(1, 'NVR_HOST is required'),
+    NVR_USER: z.string().trim().min(1, 'NVR_USER is required'),
+    NVR_PASS: z.string().min(1, 'NVR_PASS is required'),
+    NVR_HTTP_PORT: z.coerce.number().int().min(1).max(65_535).default(80),
+    NVR_RTSP_PORT: z.coerce.number().int().min(1).max(65_535).default(554),
+  });
+  const result = legacySchema.safeParse(env);
+  if (!result.success) throw invalidEnvironment(result.error);
+
+  const { NVR_HOST, NVR_USER, NVR_PASS, NVR_HTTP_PORT, NVR_RTSP_PORT, ...base } = result.data;
+  return {
+    ...base,
+    NVR_HOST,
+    NVR_USER,
+    NVR_PASS,
+    NVR_HTTP_PORT,
+    NVR_RTSP_PORT,
+  };
+}

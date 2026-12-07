@@ -1,0 +1,110 @@
+'use client';
+
+import { useQuery } from '@tanstack/react-query';
+import { apiFetch } from './api';
+import { EVENTS_POLL_MS, type EventsDocument } from './events';
+import type { LiveChannel, StreamsDocument } from './streams';
+import type { HealthDocument, SessionDocument } from './types';
+
+export interface QueryFreshness {
+  /** Effective timestamp to display: the document's own stamp when present. */
+  checkedAt: number | null;
+  stale: boolean;
+  reason: string | null;
+}
+
+/**
+ * Derive "checked at" and staleness from an existing query. This consumes the
+ * query's own timestamps and adds no timer or poll: a view is stale when its
+ * last refresh failed or its data is older than two poll intervals.
+ */
+export function queryFreshness(
+  query: { dataUpdatedAt: number; isError: boolean; isPlaceholderData?: boolean },
+  options: { timestamp?: string | null; pollMs: number; now?: number },
+): QueryFreshness {
+  const documentMs = options.timestamp ? Date.parse(options.timestamp) : Number.NaN;
+  const checkedAt = Number.isFinite(documentMs)
+    ? documentMs
+    : query.dataUpdatedAt > 0
+      ? query.dataUpdatedAt
+      : null;
+  const now = options.now ?? Date.now();
+  const ageMs = checkedAt === null ? null : Math.max(0, now - checkedAt);
+
+  if (query.isError) {
+    return {
+      checkedAt,
+      stale: true,
+      reason: 'The last refresh failed; showing the last known state.',
+    };
+  }
+  if (ageMs !== null && ageMs > options.pollMs * 2) {
+    return {
+      checkedAt,
+      stale: true,
+      reason: 'This view has not refreshed recently.',
+    };
+  }
+  return { checkedAt, stale: false, reason: null };
+}
+
+export const queryKeys = {
+  health: ['health'] as const,
+  session: ['session'] as const,
+  channels: ['channels'] as const,
+  streams: ['streams'] as const,
+  events: ['events'] as const,
+};
+
+export function useHealth() {
+  return useQuery({
+    queryKey: queryKeys.health,
+    queryFn: () => apiFetch<HealthDocument>('/api/health'),
+    refetchInterval: 30_000,
+    staleTime: 10_000,
+    retry: 1,
+    placeholderData: (previous) => previous,
+  });
+}
+
+export function useChannels() {
+  return useQuery({
+    queryKey: queryKeys.channels,
+    queryFn: () => apiFetch<LiveChannel[]>('/api/channels'),
+    refetchInterval: 60_000,
+    staleTime: 10_000,
+    retry: 1,
+    placeholderData: (previous) => previous,
+  });
+}
+
+export function useStreams() {
+  return useQuery({
+    queryKey: queryKeys.streams,
+    queryFn: () => apiFetch<StreamsDocument>('/api/streams'),
+    refetchInterval: 5 * 60_000,
+    staleTime: 60_000,
+    retry: 1,
+    placeholderData: (previous) => previous,
+  });
+}
+
+export function useSession() {
+  return useQuery({
+    queryKey: queryKeys.session,
+    queryFn: () => apiFetch<SessionDocument>('/api/session'),
+    staleTime: 5 * 60_000,
+    retry: false,
+  });
+}
+
+export function useEvents(minutes: number) {
+  return useQuery({
+    queryKey: [...queryKeys.events, minutes] as const,
+    queryFn: () => apiFetch<EventsDocument>(`/api/events?minutes=${minutes}`),
+    refetchInterval: EVENTS_POLL_MS,
+    staleTime: 15_000,
+    retry: 1,
+    placeholderData: (previous) => previous,
+  });
+}

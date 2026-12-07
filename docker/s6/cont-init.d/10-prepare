@@ -1,0 +1,6 @@
+#!/bin/sh
+# Create the writable layout before any service starts.
+set -eu
+
+mkdir -p /data/exports
+mkdir -p /var/log/s6/go2rtc /var/log/s6/api /var/log/s6/web

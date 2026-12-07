@@ -1,0 +1,250 @@
+# Releases
+
+This repository uses a trimmed Git Flow. `main` is production, `develop` is
+integration, and a version tag is the release event. The release tag publishes
+the container image to GHCR.
+
+The workflow files are the enforcement point. If this document and the
+workflows disagree, fix the workflow before tagging.
+
+> **Verification:** the tag-only publish workflow is implemented. Its first real
+> run is pending until a version tag is pushed.
+
+## Branch model
+
+| Branch                   | Created from | Merges into            | Purpose                                               |
+| ------------------------ | ------------ | ---------------------- | ----------------------------------------------------- |
+| `main`                   | -            | -                      | Production. Only release and hotfix merges land here. |
+| `develop`                | `main`       | -                      | Integration. Feature work lands here.                 |
+| `feature/<phase>-<slug>` | `develop`    | `develop`              | One phase or one change.                              |
+| `release/<major.minor>`  | `develop`    | `main`, then `develop` | Version bump and release fixes only.                  |
+| `hotfix/<version>`       | `main`       | `main`, then `develop` | Minimal production fix.                               |
+
+If you use the git-flow client, configure the clone for this repository's
+branches and no version-tag prefix:
+
+```bash
+git config gitflow.branch.master main
+git config gitflow.branch.develop develop
+git config gitflow.prefix.versiontag ""
+```
+
+That configuration is local to the clone and is not committed.
+
+Rules:
+
+- `main` and `develop` are protected; changes arrive through pull requests.
+- Features never branch from `main`.
+- A release branch accepts version bumps, documentation, and fixes only. No new
+  features.
+- Release and hotfix merges use `--no-ff` so the release boundary is visible.
+- Delete release and hotfix branches after the back-merge.
+
+## Versioning
+
+- Use SemVer: `MAJOR.MINOR.PATCH`.
+- The root `package.json` version is the source of truth. Keep the app package
+  versions in step when they are part of the release.
+- The Git tag is the root version with no prefix: `0.2.0`, not `v0.2.0`.
+- The publish workflow fails if the tag does not match `package.json` exactly.
+- Never move or delete a tag that has already published an image. Ship a new
+  patch instead.
+
+## Day-to-day work
+
+```bash
+git switch develop
+git pull --ff-only
+git switch -c feature/27-release-ci
+# implement and commit
+git push -u origin feature/27-release-ci
+```
+
+Open a pull request into `develop`. CI must pass before merge. Squash or merge
+the feature branch according to the pull request, then delete the branch.
+
+## Normal release
+
+1. Cut the release branch and bump the version.
+
+   ```bash
+   git switch develop
+   git pull --ff-only
+   git switch -c release/0.2
+   # edit the root package.json version to 0.2.0
+   git add package.json
+   git commit -m "chore: release 0.2.0"
+   ```
+
+2. Run the gate:
+
+   ```bash
+   pnpm install --frozen-lockfile
+   pnpm format:check
+   pnpm lint
+   pnpm --filter web typecheck
+   pnpm --filter api exec vitest run --exclude test/live.integration.test.ts
+   pnpm -r build
+   docker build -t hikvision-dashboard:release-check .
+   ```
+
+   Start the image with a fresh `/data` volume and confirm it becomes healthy,
+   `/login` returns 200, and `/api/setup` reports setup required. The full
+   commands and container settings are in [CONTRIBUTING.md](CONTRIBUTING.md).
+
+3. Push the branch and open a pull request into `main`.
+
+   ```bash
+   git push -u origin release/0.2
+   gh pr create --base main --head release/0.2 --title "Release 0.2.0"
+   ```
+
+4. Merge with a merge commit after the checks pass. Do not squash a release
+   branch.
+
+5. Tag the merge commit on `main`.
+
+   ```bash
+   git switch main
+   git pull --ff-only
+   git tag -a 0.2.0 -m "0.2.0"
+   git push origin 0.2.0
+   ```
+
+   The tag push runs the checks and then publishes the image. Do not tag before
+   the release pull request is merged.
+
+6. Watch **Actions → Publish image** finish. The image is
+   `ghcr.io/tylerwest/hikvision-dashboard`.
+
+7. Verify the published artifact.
+
+   ```bash
+   docker pull ghcr.io/tylerwest/hikvision-dashboard:0.2.0
+   docker image inspect ghcr.io/tylerwest/hikvision-dashboard:0.2.0 \
+     --format '{{json .RepoDigests}}'
+   docker run --rm --entrypoint ls \
+     ghcr.io/tylerwest/hikvision-dashboard:0.2.0 \
+     /usr/share/hikvision-dashboard/THIRD_PARTY_NOTICES.md
+   ```
+
+   Record the digest with the release.
+
+8. Create the GitHub release and include the digest.
+
+   ```bash
+   gh release create 0.2.0 --generate-notes --title "0.2.0"
+   ```
+
+9. Back-merge `main` into `develop` and clean up.
+
+   ```bash
+   git switch develop
+   git pull --ff-only
+   git merge --no-ff main
+   git push origin develop
+   git branch -d release/0.2
+   git push origin --delete release/0.2
+   ```
+
+10. If the Unraid template pins a version instead of `latest`, update it to the
+    new version or digest.
+
+## Hotfix release
+
+1. Branch from `main`.
+
+   ```bash
+   git switch main
+   git pull --ff-only
+   git switch -c hotfix/0.2.1
+   ```
+
+2. Apply the smallest fix and add a regression test. Do not include unrelated
+   changes.
+3. Run the release gate from the normal-release section.
+4. Open a pull request into `main`, merge with `--no-ff`, then tag the merge
+   commit:
+
+   ```bash
+   git switch main
+   git pull --ff-only
+   git tag -a 0.2.1 -m "0.2.1"
+   git push origin 0.2.1
+   ```
+
+5. Back-merge `main` into `develop` and delete the hotfix branch.
+
+Hotfix tags publish exactly like normal releases and move `latest` forward.
+
+## GHCR tags
+
+| Git event                                      | GHCR tags                               |
+| ---------------------------------------------- | --------------------------------------- |
+| Tag `0.2.0`                                    | `0.2.0`, `0.2`, `latest`, `sha-<short>` |
+| Manual dispatch on tag `0.2.0`                 | Same tags                               |
+| Pull request                                   | No image published                      |
+| Push to `main`, `develop`, or a feature branch | No image published                      |
+
+`latest` always points at the newest published release tag. Use `0.2.0` or the
+digest for reproducible deployments. A digest is the only immutable reference:
+
+```bash
+docker pull ghcr.io/tylerwest/hikvision-dashboard@sha256:<digest>
+```
+
+## CI gates
+
+Pull requests and pushes to `main`, `develop`, `release/**`, and `hotfix/**`
+run:
+
+- frozen install;
+- Prettier, ESLint, web typecheck, and the non-live API suite;
+- workspace build;
+- root Docker build, container health check, `/login`, and `/api/setup`.
+
+A numeric version tag such as `0.2.0` runs the same checks first, then verifies
+the tag against `package.json` and publishes. Live-device tests never run in CI.
+
+Documentation-only pull requests still run the full gate; there is no path
+filter that skips CI.
+
+## Manual publish
+
+Use **Actions → Publish image → Run workflow** only to rebuild an existing tag
+after a workflow failure. Select the tag ref, or run
+`gh workflow run publish.yml --ref 0.2.0`, not a branch. Re-running a failed job
+is safe when the tag and image have not changed. Do not use manual dispatch to
+publish a new version.
+
+## Rollback
+
+- Deploy the previous version tag or digest. Do not move `latest` backwards by
+  editing tags.
+- If the release itself is broken, ship a new patch from `main`.
+- If an image has not published successfully, the tag may be deleted and
+  recreated after the fix. Once an image is published, never reuse the tag.
+
+## One-time GitHub settings
+
+These are repository settings, not workflow code:
+
+- Protect `main` and `develop`: require a pull request and the CI checks, block
+  force-pushes, and block deletion.
+- Protect SemVer-style tags (`*.*.*`) against updates and deletion.
+- Set the default Actions token to read-only; the publish workflow grants
+  `packages: write` itself.
+- Make the GHCR package public, or keep it private and log the Unraid host in
+  with a token that has `read:packages`.
+- Enable private vulnerability reporting for [SECURITY.md](SECURITY.md).
+- Keep Dependabot enabled for Actions, pnpm, and Docker updates.
+
+## Troubleshooting
+
+| Symptom                          | Action                                                                                                  |
+| -------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| Tag/version check fails          | The tag does not match the root `package.json`. Delete the unpublished tag, fix the version, and retag. |
+| Checks fail on a tag             | Fix on `main` through a hotfix, then create a new patch tag. Do not move a published tag.               |
+| Publish cannot write the package | Confirm the workflow has `packages: write` and the repository allows Actions to create packages.        |
+| Unraid cannot pull the image     | Make the package public, or run `docker login ghcr.io` with `read:packages` on the host.                |
+| Wrong image on `latest`          | Deploy the intended version or digest. Publish a new patch; do not retag `latest` by hand.              |

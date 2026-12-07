@@ -1,0 +1,29 @@
+#!/bin/sh
+# Shared s6 run prefix. Usage: backoff-run <name> <command...>
+#
+# Delays a crash restart with exponential backoff, capped at 30s. The counter
+# is written by ./finish and reset after a minute of healthy uptime. Sleeping
+# here rather than in finish keeps `docker stop` fast: when the supervisor is
+# going down it never spawns this script again.
+set -eu
+
+NAME="${1:?service name required}"
+shift
+
+DIR=/run/s6-backoff
+mkdir -p "$DIR"
+
+COUNT=$(cat "$DIR/$NAME.count" 2>/dev/null || echo 0)
+case "$COUNT" in '' | *[!0-9]*) COUNT=0 ;; esac
+
+if [ "$COUNT" -gt 0 ]; then
+  EXP=$((COUNT - 1))
+  [ "$EXP" -gt 5 ] && EXP=5
+  DELAY=$((1 << EXP))
+  [ "$DELAY" -gt 30 ] && DELAY=30
+  printf 'supervise: %s restarting in %ss (attempt %s)\n' "$NAME" "$DELAY" "$COUNT" >&2
+  sleep "$DELAY"
+fi
+
+date +%s >"$DIR/$NAME.start"
+exec "$@"

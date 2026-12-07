@@ -1,0 +1,177 @@
+import { spawn } from 'node:child_process';
+import type { Readable } from 'node:stream';
+import type { AppConfig } from '../config.js';
+import { ENDPOINTS } from '../isapi/endpoints.js';
+import { devicePlaybackUriFor, redactRtsp, type PlaybackSourceInput } from '../lib/playback.js';
+import { segmentDownloadBody, type SegmentDownloadClient } from './download.js';
+
+export interface PlaybackMediaOpenResult {
+  /** Fragmented MP4 suitable for `MediaSource`. */
+  stream: Readable;
+  /** Kill ffmpeg, cancel the download, and release the single session slot. */
+  stop: () => void;
+}
+
+export interface PlaybackMediaLogger {
+  warn: (fields: object | string, message?: string) => void;
+  debug: (fields: object | string, message?: string) => void;
+}
+
+export interface PlaybackMediaServiceOptions {
+  config: AppConfig;
+  client: SegmentDownloadClient;
+  ffmpegPath: string;
+  logger?: PlaybackMediaLogger;
+  /** Test seam; defaults to `child_process.spawn`. */
+  spawnImpl?: typeof spawn;
+}
+
+/**
+ * Turns the IMKH response from `ContentMgmt/download` into a fragmented MP4
+ * stream. This is the playback path for firmware whose recorded-playback RTSP
+ * rejects Digest: the same download that exports already use is remuxed in
+ * flight and fed to the browser's MSE player.
+ *
+ * One session is allowed at a time. The NVR is sensitive to concurrent
+ * downloads and the browser only plays one recording per tab, so a second
+ * request cancels the first instead of stacking device load.
+ */
+export class PlaybackMediaService {
+  private readonly config: AppConfig;
+  private readonly client: SegmentDownloadClient;
+  private readonly ffmpegPath: string;
+  private readonly logger: PlaybackMediaServiceOptions['logger'];
+  private readonly spawnImpl: typeof spawn;
+  private active: { stop: () => void } | undefined;
+  private shutdown = false;
+
+  constructor(options: PlaybackMediaServiceOptions) {
+    this.config = options.config;
+    this.client = options.client;
+    this.ffmpegPath = options.ffmpegPath;
+    this.logger = options.logger;
+    this.spawnImpl = options.spawnImpl ?? spawn;
+  }
+
+  async open(request: PlaybackSourceInput): Promise<PlaybackMediaOpenResult> {
+    if (this.shutdown) {
+      throw new Error('playback media is shutting down');
+    }
+
+    // Stop the previous session before touching the device so the NVR never
+    // sees two open download requests.
+    this.active?.stop();
+
+    const playbackUri = devicePlaybackUriFor(this.config, request);
+    const response = await this.client.postBinary(
+      ENDPOINTS.recordDownload,
+      segmentDownloadBody(playbackUri),
+    );
+
+    const child = this.spawnImpl(this.ffmpegPath, ffmpegArguments(seekOffsetSeconds(request)), {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    const stream = child.stdout;
+    if (!stream) {
+      response.stream.destroy();
+      child.kill();
+      throw new Error('ffmpeg did not expose stdout');
+    }
+
+    let stopped = false;
+    let stderr = '';
+    const stop = () => {
+      if (stopped) return;
+      stopped = true;
+      response.stream.destroy();
+      child.stdin?.destroy();
+      child.kill();
+      if (this.active === session) this.active = undefined;
+    };
+    const session: { stop: () => void } = { stop };
+
+    response.stream.pipe(child.stdin!);
+    response.stream.on('error', (error) => {
+      this.logger?.warn(`playback download failed: ${redactRtsp(error.message)}`);
+      stop();
+      stream.destroy(error);
+    });
+    // ffmpeg exits as soon as the client disconnects; writing after that is a
+    // normal EPIPE, not a playback failure.
+    child.stdin?.on('error', () => undefined);
+    child.stderr?.setEncoding('utf8');
+    child.stderr?.on('data', (chunk: string) => {
+      stderr = `${stderr}${chunk}`.slice(-2_000);
+    });
+    child.on('error', (error) => {
+      if (stopped) return;
+      this.logger?.warn(`playback ffmpeg failed: ${redactRtsp(error.message)}`);
+      stop();
+      stream.destroy(error);
+    });
+    child.on('close', (code) => {
+      if (!stopped) {
+        stopped = true;
+        if (this.active === session) this.active = undefined;
+        if (code && code !== 0) {
+          const tail = redactRtsp(stderr.trim().split(/\r?\n/).slice(-2).join(' '));
+          this.logger?.warn(`playback ffmpeg exited ${code}: ${tail}`);
+          stream.destroy();
+        }
+      }
+    });
+
+    this.active = session;
+    this.logger?.debug(`playback media opened for channel ${request.channel}`);
+    return { stream, stop };
+  }
+
+  /** Stop the active session on API shutdown. */
+  cancelAll(): void {
+    this.shutdown = true;
+    this.active?.stop();
+    this.active = undefined;
+  }
+}
+
+/**
+ * `-f mpeg` is required because the IMKH body arrives on stdin and ffmpeg
+ * cannot probe a pipe reliably. The output flags produce a fragmented MP4 whose
+ * `moov` is first, which is what `MediaSource` expects.
+ *
+ * The device download always starts at the segment start, so a seek is applied
+ * as an output-side `-ss`: ffmpeg demuxes and discards packets before the
+ * requested offset while copying. Input-side seek fails on the non-seekable
+ * pipe. A zero offset keeps the existing arguments.
+ */
+export function ffmpegArguments(offsetSeconds = 0): string[] {
+  const args = ['-hide_banner', '-loglevel', 'error', '-f', 'mpeg', '-i', 'pipe:0'];
+  if (offsetSeconds > 0) {
+    args.push('-ss', String(Number(offsetSeconds.toFixed(3))));
+  }
+  args.push(
+    '-c',
+    'copy',
+    '-movflags',
+    'frag_keyframe+empty_moov+default_base_moof',
+    '-f',
+    'mp4',
+    'pipe:1',
+  );
+  return args;
+}
+
+/** Seconds between the segment start and the requested seek position. */
+function seekOffsetSeconds(request: PlaybackSourceInput): number {
+  const start = Date.parse(request.start);
+  const segmentStart = Date.parse(request.segmentStart ?? request.start);
+  if (!Number.isFinite(start) || !Number.isFinite(segmentStart)) return 0;
+  return Math.max(0, (start - segmentStart) / 1_000);
+}
+
+/** Narrow type used by routes/tests; keeps the child-process detail private. */
+export interface PlaybackMedia {
+  open(request: PlaybackSourceInput): Promise<PlaybackMediaOpenResult>;
+  cancelAll(): void;
+}

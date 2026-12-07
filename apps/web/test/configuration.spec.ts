@@ -1,0 +1,119 @@
+import { expect, test } from '@playwright/test';
+
+const WEB_URL = process.env.WEB_URL ?? 'http://127.0.0.1:3001';
+
+const CONFIG_DOC = {
+  config: {
+    version: 1,
+    nvr: {
+      host: '192.0.2.10',
+      user: 'admin',
+      httpPort: 80,
+      rtspPort: 554,
+      hasPassword: true,
+    },
+    updatedAt: '2026-12-04T12:00:00.000Z',
+  },
+  deployment: {
+    configPath: '/data/config.json',
+    apiPort: 3000,
+    go2rtcUrl: 'http://127.0.0.1:1984',
+    exportDir: '/data/exports',
+    auditLogPath: '/data/audit.jsonl',
+    nodeEnv: 'production',
+  },
+};
+
+/**
+ * The Configuration pane is a signed-in surface. Mock the API so this runs
+ * without a device; the live container pass verifies the real save.
+ */
+test.describe('system configuration', () => {
+  test('shows the stored settings and saves an edit', async ({ page, context }) => {
+    let savedBody: Record<string, unknown> | null = null;
+
+    await context.addCookies([{ name: 'sid', value: 'test-session', url: WEB_URL }]);
+
+    await page.route('**/api/setup', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: '{"required":false}',
+      });
+    });
+    await page.route('**/api/session', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          user: { name: 'admin' },
+          csrfToken: 'test-csrf',
+          expiresAt: '2026-12-05T12:00:00.000Z',
+        }),
+      });
+    });
+    await page.route('**/api/health', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          degraded: false,
+          checkedAt: '2026-12-04T12:00:00.000Z',
+          accountLock: null,
+          device: null,
+          clock: null,
+          storage: null,
+          channels: [],
+          media: { reachable: true, checkedAt: '2026-12-04T12:00:00.000Z' },
+          warnings: [],
+        }),
+      });
+    });
+    await page.route('**/api/config/test', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: '{"ok":true}',
+      });
+    });
+    await page.route('**/api/config', async (route) => {
+      if (route.request().method() === 'PUT') {
+        savedBody = route.request().postDataJSON() as Record<string, unknown>;
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: '{"restarting":true}',
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(CONFIG_DOC),
+      });
+    });
+
+    await page.goto('/system/configuration');
+    await expect(page.getByRole('heading', { name: 'Configuration' })).toBeVisible();
+    await expect(page.getByLabel('NTP server')).toHaveCount(0);
+    await expect(page.getByLabel('NTP port')).toHaveCount(0);
+    await expect(page.getByLabel('NVR address')).toHaveValue('192.0.2.10');
+    await expect(page.getByPlaceholder('Leave blank to keep the saved password')).toHaveValue('');
+    await expect(page.getByText('/data/config.json')).toBeVisible();
+
+    await page.getByLabel('NVR address').fill('198.51.100.7');
+    await page.getByRole('button', { name: 'Test connection' }).click();
+    await expect(page.getByText('Connection succeeded.')).toBeVisible();
+
+    await page.getByRole('button', { name: 'Save changes' }).click();
+    await expect(page).toHaveURL(/\/login/);
+
+    expect(savedBody).toMatchObject({
+      host: '198.51.100.7',
+      user: 'admin',
+      password: '',
+      httpPort: 80,
+      rtspPort: 554,
+    });
+  });
+});

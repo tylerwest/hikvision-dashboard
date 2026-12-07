@@ -1,0 +1,90 @@
+import type { FastifyInstance } from 'fastify';
+import { z } from 'zod';
+import type { PlaybackMedia } from '../jobs/playback-media.js';
+import { PlaybackError, type PlaybackService } from '../lib/playback.js';
+
+const startSchema = z.object({
+  channel: z.coerce.number().int().min(1).max(64),
+  start: z.string().min(1),
+  end: z.string().min(1),
+  segmentStart: z.string().min(1).optional(),
+  playbackUri: z.string().url().optional(),
+});
+
+const stopSchema = z.object({
+  stream: z.string().regex(/^pb_\d+_\d+$/),
+});
+
+export function registerPlaybackRoutes(
+  app: FastifyInstance,
+  playback: PlaybackService,
+  media: PlaybackMedia,
+): void {
+  app.post('/api/playback', async (request, reply) => {
+    const body = startSchema.safeParse(request.body);
+    if (!body.success) {
+      return reply.code(400).send({ error: 'invalid_request' });
+    }
+
+    try {
+      const session = await playback.start(body.data);
+      return reply.send(session);
+    } catch (error) {
+      if (error instanceof PlaybackError) {
+        const status =
+          error.code === 'register_failed' ? 502 : error.code === 'capacity_reached' ? 409 : 400;
+        request.log.warn({ code: error.code }, 'playback source rejected');
+        return reply.code(status).send({ error: error.code });
+      }
+      request.log.warn({ reason: 'unexpected playback failure' }, 'playback source failed');
+      return reply.code(502).send({ error: 'register_failed' });
+    }
+  });
+
+  app.delete('/api/playback/:stream', async (request, reply) => {
+    const params = stopSchema.safeParse(request.params);
+    if (!params.success) {
+      return reply.code(400).send({ error: 'invalid_request' });
+    }
+    await playback.stop(params.data.stream);
+    return reply.code(204).send();
+  });
+
+  /**
+   * Fragmented MP4 for MSE. This remuxes the ISAPI download of the session
+   * selected by `POST /api/playback`, which works on firmware that rejects
+   * recorded-playback RTSP. The stream carries no credentials and is bound to
+   * the authenticated session's lifetime.
+   */
+  app.get('/api/playback/:stream/media', async (request, reply) => {
+    const params = stopSchema.safeParse(request.params);
+    if (!params.success) {
+      return reply.code(400).send({ error: 'invalid_request' });
+    }
+
+    const source = playback.requestFor(params.data.stream);
+    if (!source) {
+      return reply.code(404).send({ error: 'playback_not_found' });
+    }
+
+    try {
+      const opened = await media.open(source);
+      reply
+        .type('video/mp4')
+        .header('Cache-Control', 'private, no-store')
+        .header('X-Content-Type-Options', 'nosniff');
+      reply.raw.on('close', opened.stop);
+      opened.stream.on('close', () => {
+        reply.raw.removeListener('close', opened.stop);
+        opened.stop();
+      });
+      return reply.send(opened.stream);
+    } catch (error) {
+      request.log.warn(
+        { reason: error instanceof Error ? error.message : String(error) },
+        'playback media failed',
+      );
+      return reply.code(502).send({ error: 'playback_unavailable' });
+    }
+  });
+}

@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /bin/sh /app/docker/s6/backoff-finish web "$@"

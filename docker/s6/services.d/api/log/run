@@ -1,0 +1,9 @@
+#!/command/with-contenv sh
+set -eu
+
+cd /
+mkdir -p /var/log/s6/api
+chown "${PUID:-99}:${PGID:-100}" /var/log/s6/api 2>/dev/null || true
+
+exec s6-setuidgid "${PUID:-99}:${PGID:-100}" \
+  s6-log -b 1 T n10 s10485760 /var/log/s6/api

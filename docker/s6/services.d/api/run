@@ -1,0 +1,9 @@
+#!/command/with-contenv sh
+set -eu
+
+export PATH="/usr/local/bin:/usr/bin:/bin:/command:${PATH:-}"
+cd /app
+exec 2>&1
+exec /bin/sh /app/docker/s6/backoff-run api \
+  s6-setuidgid "${PUID:-99}:${PGID:-100}" \
+  node apps/api/dist/index.js

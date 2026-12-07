@@ -1,0 +1,9 @@
+#!/command/with-contenv sh
+set -eu
+
+export PATH="/usr/local/bin:/usr/bin:/bin:/command:${PATH:-}"
+cd /app
+exec 2>&1
+exec /bin/sh /app/docker/s6/backoff-run go2rtc \
+  s6-setuidgid "${PUID:-99}:${PGID:-100}" \
+  /usr/local/bin/go2rtc -config "${GO2RTC_CONFIG:-/data/go2rtc.yaml}"

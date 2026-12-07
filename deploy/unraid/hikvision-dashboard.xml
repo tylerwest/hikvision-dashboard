@@ -1,0 +1,39 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>hikvision-dashboard</Name>
+  <Repository>ghcr.io/tylerwest/hikvision-dashboard:latest</Repository>
+  <Registry>https://github.com/tylerwest/hikvision-dashboard/pkgs/container/hikvision-dashboard</Registry>
+  <Network>bridge</Network>
+  <MyIP/>
+  <Shell>sh</Shell>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/tylerwest/hikvision-dashboard/issues</Support>
+  <Project>https://github.com/tylerwest/hikvision-dashboard</Project>
+  <Overview>Self-hosted dashboard for one Hikvision NVR: live view, recording search and playback, export, safe device writes, and read-only system pages. One image, one container, no Docker Compose. Keep the media port on the trusted LAN.</Overview>
+  <Category>HomeAutomation: Tools:</Category>
+  <WebUI>http://[IP]:[PORT:3001]/</WebUI>
+  <TemplateURL/>
+  <Icon/>
+  <!-- The image is published to GitHub Container Registry by CI. The package
+       must be public, or the Unraid host must log in to ghcr.io first. -->
+  <ExtraParams/>
+
+  <PostArgs/>
+  <CPUset/>
+  <DateInstalled/>
+  <DonateText/>
+  <DonateLink/>
+  <Requires/>
+
+  <!-- The browser must reach go2rtc directly: live video is browser-direct. -->
+  <Config Name="Web UI" Target="3001" Default="3001" Mode="tcp" Description="Dashboard (HTTP)." Type="Port" Display="always" Required="true" Mask="false"/>
+  <Config Name="Media signalling" Target="1984" Default="1984" Mode="tcp" Description="go2rtc HTTP API, WHEP/MSE/HLS. Keep this on the trusted LAN; do not expose it to the internet." Type="Port" Display="always" Required="true" Mask="false"/>
+  <Config Name="WebRTC TCP" Target="8555" Default="8555" Mode="tcp" Description="WebRTC media over TCP." Type="Port" Display="always" Required="true" Mask="false"/>
+  <Config Name="WebRTC UDP" Target="8555" Default="8555" Mode="udp" Description="WebRTC media over UDP (preferred)." Type="Port" Display="always" Required="true" Mask="false"/>
+
+  <Config Name="Data" Target="/data" Default="/mnt/user/appdata/hikvision-dashboard" Mode="rw" Description="NVR settings (config.json), exports, audit log, session secret, and go2rtc config. Treat as a secret: it holds the NVR password and credential-bearing stream URLs." Type="Path" Display="always" Required="true" Mask="false"/>
+
+  <Config Name="PUID" Target="PUID" Default="99" Mode="" Description="Owner UID for /data and the service processes." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="PGID" Target="PGID" Default="100" Mode="" Description="Owner GID for /data and the service processes." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="WebRTC candidates" Target="WEBRTC_CANDIDATES" Default="" Mode="" Description="Normally blank (go2rtc auto-detects). Set to &lt;unraid-LAN-IP&gt;:8555 if live view does not appear from another device under bridge networking." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+</Container>

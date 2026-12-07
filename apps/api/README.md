@@ -1,0 +1,540 @@
+﻿# API
+
+Fastify service that authenticates to the NVR with HTTP Digest, parses ISAPI XML,
+maps device errors, exposes a normalized health document, owns the dashboard
+session, serves channel/stream metadata, snapshot proxies, recording
+search, playback source registration, MP4 export jobs, read-only system data,
+and audited admin writes. It also registers go2rtc sources.
+Device credentials stay in the API process and are sent to go2rtc only when
+registering streams; the browser never receives them.
+
+## Install
+
+From the repository root:
+
+```bash
+pnpm install
+```
+
+## Deployment model
+
+This build talks to exactly one NVR and has exactly one account. Every signed-in
+request is that account. Device features the NVR lacks are permanently out of
+scope, not future work.
+
+The supported deployment is the single root `Dockerfile` container, published as
+`ghcr.io/tylerwest/hikvision-dashboard`. That image requires no environment
+variables: the setup wizard writes the NVR connection to `/data/config.json`,
+and `SESSION_SECRET` is generated into `/data`.
+
+s6-overlay supervises the API together with the web app and go2rtc. The API
+syncs go2rtc streams immediately, retries failures with backoff, and then
+refreshes every five minutes, so neither a cold go2rtc nor an offline NVR can
+stop the process from starting.
+
+## Environment
+
+Copy the example file and set the device credentials:
+
+```bash
+cp .env.example .env
+```
+
+The container image needs no NVR environment values. A fresh `/data` volume
+starts in setup mode on `/setup`; saving validates the credential and writes
+`/data/config.json`. `SESSION_SECRET` is generated once into
+`/data/session-secret`. For a host `pnpm` run, set `NVR_HOST`, `NVR_USER`,
+`NVR_PASS`, and a `SESSION_SECRET`; use a random value, for example:
+
+```bash
+openssl rand -hex 32
+```
+
+`.env` is gitignored. Never commit it or captured XML from the device.
+
+`COOKIE_SECURE` defaults to `false` because the supported deployment is plain
+HTTP on a trusted LAN. A `Secure` session cookie would be discarded by browsers
+at any address other than localhost, so only set it to `true` behind an
+HTTPS-terminating proxy.
+
+`LOGIN_IP_LIMIT` (default `5`) caps login attempts per client IP per minute.
+Keep the default in real deployments: the NVR locks its account after repeated
+failed authentications, so the limiter is the dashboard's first line of
+defence. The Playwright config raises it to `20` for the test API only; the
+suite itself performs at most four device authentications per run (see the
+login budget in `apps/web/README.md`).
+
+### ffmpeg dependency
+
+The API shells out to **ffmpeg**; the web app does not. The device stores
+recordings in the proprietary `IMKH` container, which browsers cannot play, and
+recorded-playback RTSP is rejected with `401` on this firmware. ffmpeg is
+therefore a required runtime remux/transcode/extract component, not a test-only
+tool. It is needed for:
+
+- **Exports** (`jobs/ffmpeg.ts`): remux the RTSP or downloaded `IMKH` segment
+  into MP4 with `-c copy`, retrying once with `libx264`/AAC when the device
+  profile cannot be stream-copied, and parse `-progress` output for job status.
+- **Browser playback bridge** (`jobs/playback-media.ts`): demux the IMKH download
+  from stdin and remux it to fragmented MP4 for MSE. A seek is applied as an
+  output-side `-ss` before `-c copy`, because the device download always starts
+  at the segment start (see “Playback sources”).
+- **Playback snapshots** (`jobs/playback-snapshot.ts` and
+  `FfmpegFrameExtractor`): decode one frame from the IMKH download (or a direct
+  RTSP source when no `playbackUri` is supplied) and pipe it out as MJPEG/JPEG.
+- **Diagnostics only:** `ffprobe` is used by the acceptance checks and manual
+  verification, not by the running API. `FFPROBE_PATH` is reserved config.
+
+Without ffmpeg, live view still works but exports fail at runtime, browser
+playback cannot start, and playback snapshots return `502 snapshot_unavailable`.
+Set `FFMPEG_PATH` to an absolute binary when `ffmpeg` is not on `PATH`; it
+defaults to `ffmpeg`. Inside the API image it is `/usr/bin/ffmpeg`.
+
+`EXPORT_DIR` (default `./.data/exports`) holds temporary `.imkh` files and
+completed MP4s. The root image bakes `EXPORT_DIR=/data/exports`; do not pass the
+repository `.env` with `--env-file` to the container, because its host-relative
+`EXPORT_DIR` overrides the image and exports fail with `EACCES`. `EXPORT_MAX_MINUTES` (default `60`), `EXPORT_MAX_BYTES`
+(default 5 GiB), and `EXPORT_TTL_MS` (default 1 hour) bound the queue. There is
+no concurrency setting: this NVR supports one export at a time.
+
+#### Running in a container
+
+The supported deployment is one container built from the repository-root
+`Dockerfile`, which bundles this API, the web app, ffmpeg, and go2rtc.
+`apps/api/Dockerfile` remains the API-only image used for the ffmpeg runtime
+probe below; it is not the deployment artifact. In both images, ffmpeg belongs
+**in the API image**, not on the Docker host:
+
+- `apps/api/Dockerfile` installs Debian's ffmpeg at build time and bakes
+  `FFMPEG_PATH=/usr/bin/ffmpeg` into the runtime stage. A host binary mounted
+  into the container is architecture-dependent and is not a substitute.
+- Pin the ffmpeg version and record `ffmpeg -version` in the deployment notes;
+  remux behaviour varies across releases. A live export was verified
+  with ffmpeg 8.1.3 on a temporary host build; the media bridge and snapshot
+  fallback were verified 2026-12-01 inside `hikvision-dashboard-api:dev` with Debian
+  ffmpeg 5.1.9.
+- Mount a writable volume for `EXPORT_DIR`. Size it for the IMKH download plus
+  the output plus headroom — the 5 GiB cap applies to each file, so peak use can
+  approach twice the cap.
+- Run the API as a non-root user that owns that volume, and do not bake `.env`
+  into the image. The container keeps the NVR settings in
+  `/data/config.json`; `CONFIG_PATH` only changes that location.
+- Use `GET /healthz` for the container healthcheck. It never contacts the NVR.
+  Do **not** probe `/api/health` from a healthcheck: that path fans out to the
+  device, and the NVR locks its account after repeated failed or excessive
+  logins.
+- `GET /readyz` is operator readiness, not liveness. It returns 200 when the
+  device document is reachable and 503 (`device_unreachable`, `device_locked`,
+  or `setup_required`) otherwise. A container can be healthy while `/readyz` is
+  503; that is the intended split.
+- Keep one API replica. Sessions, the nonce cache, and the export queue are
+  in-memory, and this device does not tolerate concurrent exporters.
+
+The credential-bearing playback URL is passed to ffmpeg as a process argument.
+Do not run the API with a shared PID namespace or any process-argument audit
+logging, and keep `EXPORT_DIR` private.
+
+## Run
+
+```bash
+pnpm --filter api dev
+```
+
+The API listens on `http://localhost:3000` (`PORT` overrides). The Next.js app
+runs on `http://localhost:3001` via `pnpm --filter web dev`; `pnpm dev` starts
+both. The web app rewrites `/api/*` to the API (`API_ORIGIN`, default
+`http://localhost:3000`) so the browser stays on one origin.
+
+## Endpoints
+
+| Route                                 | Auth         | Purpose                                                      |
+| ------------------------------------- | ------------ | ------------------------------------------------------------ |
+| `GET /healthz`                        | public       | Liveness. Returns `ok` without touching the NVR.             |
+| `GET /readyz`                         | public       | Readiness. 200 when the NVR is reachable, 503 when not.      |
+| `GET /api/setup`                      | public       | Whether first-run setup is required.                         |
+| `POST /api/setup`                     | public*      | First-run save; disabled once a valid config exists.         |
+| `POST /api/setup/test`                | public*      | Test first-run credentials without writing.                  |
+| `GET /api/config`                     | session      | Stored NVR settings and read-only deployment facts.          |
+| `POST /api/config/test`               | session+CSRF | Test edited connection settings without saving.              |
+| `PUT /api/config`                     | session+CSRF | Validate, save, clear media sources, and restart the API.    |
+| `POST /api/session`                   | public       | Validate credentials and create the session.                 |
+| `GET /api/session`                    | session      | Current user, CSRF token, and absolute expiry.               |
+| `DELETE /api/session`                 | session+CSRF | Destroy the session and clear `sid`/`_csrf`.                 |
+| `GET /api/health`                     | session      | Aggregated device, clock, storage, channel, and media state. |
+| `GET /api/channels`                   | session      | Channels with source IP, stream names/params, and state.     |
+| `GET /api/system/info`                | session      | Device identity, serial/MAC, uptime, CPU, and memory.        |
+| `GET /api/system/time`                | session      | Device time, skew, mode, and NTP servers.                    |
+| `GET /api/system/network`             | session      | IP/mask/gateway, DNS servers, MAC address, and UPnP state.   |
+| `GET /api/system/storage`             | session      | HDD status, capacity, used/free, SMART, work mode.           |
+| `GET /api/system/users`               | session      | Device user list.                                            |
+| `GET /api/warnings`                   | session      | Derived NTP, clock, storage, UPnP, media, offline warnings.  |
+| `GET /api/streams`                    | session      | Public go2rtc base URL and WHEP/MSE/HLS paths.               |
+| `GET /api/channels/:id/snapshot`      | session      | Proxied ISAPI JPEG snapshot.                                 |
+| `GET /api/recordings/days`            | session      | Recording days for a channel/month (`dailyDistribution`).    |
+| `GET /api/recordings`                 | session      | Recording search with pagination and ±1 day clock window.    |
+| `GET /api/recordings/snapshot`        | session      | JPEG extracted at a recording timestamp.                     |
+| `POST /api/playback`                  | session+CSRF | Register a `pb_*` go2rtc playback source.                    |
+| `GET /api/playback/:stream/media`     | session      | Fragmented MP4 for MSE, remuxed from the IMKH download.      |
+| `DELETE /api/playback/:stream`        | session+CSRF | Remove a playback source.                                    |
+| `POST /api/exports`                   | session+CSRF | Queue an MP4 export job.                                     |
+| `GET /api/exports`                    | session      | List export jobs.                                            |
+| `GET /api/exports/:id`                | session      | Job status and progress.                                     |
+| `GET /api/exports/:id/download`       | session      | Download the completed `video/mp4`.                          |
+| `GET /api/editors/:channel/:kind`     | admin        | Read a motion/privacy/line/field/OSD editor document.        |
+| `PUT /api/editors/:channel/:kind`     | admin+CSRF   | Validate, write, and verify an editor document.              |
+| `PUT /api/channels/:id`               | admin+CSRF   | Rename a proxy channel (full document, verified).            |
+| `PUT /api/channels/:id/streams/:kind` | admin+CSRF   | Change resolution/bitrate/fps for main or sub.               |
+| `GET /api/channels/:id/plan`          | admin        | Seven-day recording plan for a channel's track.              |
+| `PUT /api/channels/:id/plan`          | admin+CSRF   | Write and verify all seven recording days.                   |
+| `GET /api/recordings/tracks/:id/plan` | admin        | Same plan addressed by device track id.                      |
+| `PUT /api/recordings/tracks/:id/plan` | admin+CSRF   | Same plan addressed by device track id.                      |
+| `PUT /api/system/time/zone`           | admin+CSRF   | Write a firmware time-zone token and verify the read-back.   |
+| `PUT /api/system/time/ntp`            | admin+CSRF   | Save NTP server 1 and switch the device to NTP mode.         |
+| `POST /api/system/time/ntp/check`     | admin+CSRF   | UDP-probe the NTP server and report its offset/stratum.      |
+| `GET /api/system/timezones`           | session      | IANA time zones with their firmware tokens for the editor.   |
+| `PUT /api/system/network/upnp`        | admin+CSRF   | Enable or disable UPnP while preserving port mappings.       |
+| `GET /api/audit`                      | admin        | Paged write-attempt log with a change summary; no bodies.    |
+| `GET /api/events`                     | session      | Polled recent recordings; `minutes` selects the window.      |
+
+`*` The setup write/test endpoints are public only while no valid
+`/data/config.json` exists; once configured they return `409
+already_configured`. Setup and configuration saves never echo or log the NVR
+password.
+
+Every other `/api/*` request without a valid `sid` cookie returns
+`401 { "error": "unauthenticated" }`.
+
+### Login, session, and logout
+
+```bash
+# 1. Log in. The cookie jar holds only the opaque sid.
+curl -i -c cookies.txt -X POST http://localhost:3000/api/session \
+  -H 'content-type: application/json' \
+  -d "{\"username\":\"$NVR_USER\",\"password\":\"$NVR_PASS\"}"
+
+# 2. Read the user and CSRF token.
+curl -s -b cookies.txt http://localhost:3000/api/session | jq .
+
+# 3. Mutations require the token from step 2.
+curl -i -b cookies.txt -X DELETE http://localhost:3000/api/session \
+  -H "x-csrf-token: $CSRF_TOKEN"
+```
+
+The cookie is `HttpOnly`, `SameSite=Lax`, `Path=/`, and sliding for 8 hours.
+`Secure` is opt-in through `COOKIE_SECURE=true`; the default is `false` so a
+plain-HTTP LAN deployment keeps its session. The server enforces an 8-hour idle
+and 24-hour absolute lifetime. Sessions are in-memory; a restart logs the admin
+out. This deployment is deliberately single-instance.
+
+Login is limited to 5 attempts/minute/IP and 10 failed attempts/15 minutes per
+username, with a 300 ms delay on failure. A locked device account is reported as
+`423 device_locked` with `Retry-After` (observed lock window: 1800 s) and appears
+as `health.accountLock`; bad credentials still return the same
+`401 { "error": "invalid_credentials" }`. Never auto-retry a lock. Sessions are
+in-memory with an 8-hour idle and 24-hour absolute lifetime, and
+`GET /api/session` reports the effective expiry.
+
+`GET /api/health` returns:
+
+```json
+{
+  "degraded": false,
+  "checkedAt": "2026-11-09T14:00:00.000Z",
+  "device": { "model": "<device-model>", "firmware": "<firmware-version>", "deviceType": "IPC" },
+  "clock": {
+    "deviceTime": "2026-12-03T11:50:40-07:00",
+    "serverTime": "...",
+    "skewSeconds": 0,
+    "ok": true
+  },
+  "storage": {
+    "status": "ok",
+    "workMode": "quota",
+    "rolling": true,
+    "capacityMb": 953869,
+    "freeMb": 0,
+    "usedMb": 953869,
+    "ok": true
+  },
+  "channels": [{ "id": 1, "name": "Front Door", "online": true, "main": 101, "sub": 102 }],
+  "media": { "reachable": true, "checkedAt": "2026-11-09T14:00:00.000Z" },
+  "warnings": []
+}
+```
+
+The media probe is a short go2rtc request; a dead media plane sets
+`media.reachable: false` but leaves `degraded` untouched. `media` is `null` only
+when no probe is configured.
+
+The health call fans out to the ISAPI endpoints with a 5 s timeout per request
+and a 10 s result cache. `IsapiClient` serializes requests over one keep-alive
+connection because this firmware binds a Digest nonce to the connection that
+received it, so "parallel" fan-out is bounded but sequential. Long downloads
+(playback media, snapshots, exports) use a second `IsapiClient` with a
+two-socket pool; a playing segment therefore cannot block a snapshot or export.
+HTTP 200 is returned with `degraded: true` and `device: null` when the NVR is
+unreachable. Individual endpoint failures become entries in `warnings`; they do
+not fail the request. `clock.ok` is false when `|skewSeconds| > 120`;
+`storage.ok` is false when any disk is not `ok`, or when free space is zero and
+the work mode is not the confirmed rolling `quota` mode.
+
+## Live view
+
+- `GET /api/channels` maps online proxy channels to `chN_main` / `chN_sub`,
+  returns all channels, and caches metadata for 10 s.
+- `GET /api/streams` returns the public media base and WHEP/MSE/HLS paths;
+  credentials stay server-side.
+- `GET /api/channels/:id/snapshot` proxies the device picture endpoint with a
+  private 2 s cache and returns 404 for unknown or offline channels.
+- `LiveStreamsService` registers and removes go2rtc streams idempotently at
+  startup and every 5 minutes. Source URLs are never logged.
+- The go2rtc deployment, pinned version, and stream naming are defined in the
+  container configuration.
+
+The live view routes are verified against the reference NVR.
+
+## Read-only system
+
+- `SystemService` reads `/ISAPI/System/deviceInfo`, `/status`, `/time`,
+  `/Network/interfaces`, `/Network/UPnP`, `/ContentMgmt/Storage`, each disk's
+  `SMARTTest/status`, and `/Security/users`. Each section has its own 20 s cache
+  and in-flight deduplication; `invalidate()` clears all sections.
+- Parsers are tolerant: missing XML fields become `null`, and a failed status or
+  UPnP read does not fail the whole response. Transport failures still return
+  `502` so the UI can show a degraded page.
+- ISAPI XML is parsed with `parseTagValue: false`, so numeric-looking IDs stay
+  strings. HTTP 200 is not success: always check `ResponseStatus.statusCode` and
+  `subStatusCode`.
+- `GET /api/channels` now includes `sourceIp` and main/sub `streamParams`
+  (codec, resolution, bitrate, frame rate) from
+  `/ISAPI/Streaming/channels/{id}`. The stream-detail cache is 30 s, separate
+  from the 10 s online-status cache.
+- `GET /api/system/users` returns the device user list.
+- `GET /api/warnings` is a pure projection of health plus system reads. It emits
+  missing NTP server, clock skew, rolling-storage, UPnP, media-plane, and
+  offline-channel warnings, each with a `href` the UI can link to.
+- The read-only routes are `GET`; the audited writes are described below.
+
+The reference firmware reports `workMode=quota` and `freeSpace=0` with a valid
+capacity, so `SystemStorage` carries `workMode`, `rolling`, and `freeKnown`.
+`usedMb` is capacity minus reported free space. A healthy rolling (`quota`)
+volume with no reported free space is treated as full-but-overwriting, not
+unhealthy; unknown or non-rolling modes keep the free-space warning. The UI
+shows the exact MB value and the scaled GB/TB value. This firmware has no
+readable HTTPS-state endpoint, so the Network page does not show HTTPS state.
+`SystemNetwork` also carries the interface's `PrimaryDNS`/`SecondaryDNS` values;
+the firmware reports `0.0.0.0` when it has none.
+
+## Safe writes and drawing editors
+
+Every write uses one pipeline in `src/write/`:
+
+1. `GET` the full device document (`auditedWrite`).
+2. Hash it and compare with the optional `expectedHash` from the browser; a
+   mismatch returns `409 { error: "write_conflict" }` and nothing is written.
+3. Mutate only the allowed fields (unknown fields are preserved) and `PUT` the
+   full document once — there are no automatic retries.
+4. `GET` again and verify semantically; a mismatch returns `502
+write_verification_failed` and the UI rolls back.
+5. Record the attempt in the audit log, success or failure.
+
+`src/write/admin.ts` requires a signed-in session on every write route before
+body parsing. `requireAdmin` also gates the editor reads, the recording plan,
+and the audit log.
+
+- **Time zone** — `GET /api/system/timezones` returns the IANA list
+  (`America/Edmonton`, `Europe/Paris`, ...) with the POSIX token the firmware
+  stores. `PUT /api/system/time/zone` accepts one of those tokens, preserves the
+  full `<Time>` document, and verifies the read-back zone and local-time offset.
+  There is no manual clock write; NTP is the only clock-setting path.
+- **UPnP** — `PUT /api/system/network/upnp` reads the full UPnP document, sets
+  only `<enabled>`, preserves port mappings and unknown fields, and verifies the
+  read-back.
+- **NTP** — `PUT /api/system/time/ntp` writes `/ISAPI/System/time/ntpServers/1`
+  (`hostName`, `portNo`, derived `hostname`/`ipaddress`) and switches
+  `<timeMode>` to `NTP`, auditing both writes. If the slot has no document yet,
+  the write starts from a minimal `<NTPServer>` and still reads back for
+  verification. `POST /api/system/time/ntp/check` sends a real UDP NTP query
+  (3 s timeout) from the API host and rejects unsynchronized servers.
+  `NTP_SERVER`/`NTP_PORT` only supply the suggested default; the admin still
+  saves it.
+- **Channel name** — `PUT /api/channels/:id` changes only
+  `InputProxyChannel.name` and verifies it. This firmware accepts a rename for
+  an offline proxy channel but ignores it; verification catches that and returns
+  an error instead of a false success.
+- **Streams** — `PUT /api/channels/:id/streams/:kind` changes resolution,
+  bitrate, and frame rate inside the existing encoding profile, then verifies
+  the four values. Allowed resolutions are 2560×1440, 1920×1080, 1280×720, and
+  640×480; bitrate 32–8192 kbps; fps 1–25.
+- **Recording plan** — `GET|PUT /api/channels/:id/plan` resolves the device
+  track from the channel's first stream id. The writer preserves the schedule
+  block structure and every unedited `ScheduleAction` field, and verifies all
+  seven days.
+- **Editors** — `GET|PUT /api/editors/:channel/:kind` for `motion`, `privacy`,
+  `line`, `field`, and `osd`. Draft shapes are validated against the current
+  device document: point counts and bounds use the device's own coordinate scale
+  (`normalizedScreenSize` or `0..1000`), never a hardcoded scale. The motion
+  grid accepts the device's row-padded hex map: `rows * ceil(columns / 4)`
+  characters (108 for 18×22, not 99). The OSD draft carries `textOverlays`,
+  `dateTime`, and `channelName`; system-overlay Y is floored to the device's
+  32-pixel text row so the verified read-back matches the request.
+
+`src/audit/store.ts` keeps an in-process append-only log (JSONL) with id,
+timestamp, user, action, target, a bounded change summary, request/after
+SHA-256, HTTP status/sub-status, result, and error code/message. Credential-like
+keys are redacted and values truncated. Request bodies and credentials are never
+stored. `GET /api/audit?limit=&offset=` pages the newest-first log for admins,
+reading only a bounded tail (about 2,000 lines) and reporting the real `total`
+alongside the shown count. One rotated file (`audit.jsonl.1`) is kept.
+
+Tests: `pnpm --filter api test` covers conflict, validation, permission, audit,
+and every write/editor family against a fake ISAPI device.
+
+## Events and playback
+
+- **Events** — this firmware has no usable `alertStream`. `/api/events?minutes=`
+  searches a selectable 5/15/60-minute window (default 15), de-duplicates by
+  playback URI, and anchors the window to `health.clock.deviceTime` so archive
+  timestamps align with the device. Each item carries a `source` derived from the archive
+  metadata: `continuous`, `motion`, `alarm`, `manual`, or `unknown`. It is polled
+  data with up to 45 s of latency, never real-time push.
+- **Playback** — one source at a time. A second `POST /api/playback` while a
+  source is open returns `capacity_reached`; `DELETE /api/playback/:stream`
+  frees it. The Playback pane uses one main player and no multi-channel tiles.
+
+Health carries no capability flags; snapshots are always available.
+
+## Playback and export
+
+### Recording search
+
+- `POST /ISAPI/ContentMgmt/record/tracks/{100*channel+1}/dailyDistribution`
+  paints the calendar. `GET /api/recordings/days` returns
+  `{ days: number[], recordType }` and caches for 30 s.
+- `POST /ISAPI/ContentMgmt/search` uses the protocol's misspelled
+  `searchResultPostion`, follows `responseStatusStrg=MORE` in 40-result pages,
+  deduplicates by `playbackUri`, and caps at 2,000 results.
+- Every search expands its window by ±1 day because the device clock can drift from the server. The expanded window is returned in the response.
+- Items are normalized to
+  `{ channel, trackId, start, end, codec, playbackUri, name, size }`.
+- The device archive rotates. Do not hardcode the research fixture date; use
+  `health.clock.deviceTime` to pick the month.
+
+### Playback sources
+
+- `POST /api/playback` accepts
+  `{ channel, start, end, segmentStart?, playbackUri? }`, registers
+  `pb_<channel>_<startEpoch>` in go2rtc with the credential-bearing playback
+  URI, and returns only the stream name and window. `segmentStart` is the start
+  of the recording containing `start`; the API rejects a value after `start`,
+  outside the recording, or more than a day earlier.
+- Old `pb_*` sources for the same channel are removed before a seek. `DELETE`
+  removes the source; shutdown calls `stopAll()`.
+- **Playback RTSP is blocked on this firmware:** a valid URI returns `401` at
+  `OPTIONS`, and go2rtc logs `streams: wrong user/pass` while live view works.
+  See the private device research notes §4.2.
+- The browser therefore plays `GET /api/playback/:stream/media`, not the
+  go2rtc source. That route downloads the IMKH segment and remuxes it to
+  fragmented MP4, one session at a time. Verified live 2026-12-01 in the API
+  container: the first MP4 box was `ftyp` (fragmented MP4).
+- **Seek trimming:** the device ignores `starttime` while the search URI carries
+  `name`/`size`, so the download always starts at the segment start. The media
+  bridge builds the device URI from `segmentStart` and passes
+  `(start − segmentStart) / 1000` to ffmpeg as an output-side `-ss` before
+  `-c copy`. Verified on the container's ffmpeg 5.1.9: a 60 s MPEG-PS with
+  `-ss 10` after `-i` produced a 49 s file starting at 0. Input-side seek cannot
+  seek the non-seekable pipe and is not used. Stream copy starts on the first
+  keyframe after the requested time; observed first-frame lag was 1 s at 20 s,
+  60 s, and 383 s offsets, and 4 s for one late-in-segment click.
+- `GET /api/recordings/snapshot?channel=&at=&end=&playbackUri=` extracts a JPEG
+  with ffmpeg at `at`. With `playbackUri` it reads the IMKH download stream;
+  without it, it falls back to the blocked direct RTSP source. Verified live
+  2026-12-01: 115,025-byte JPEG with valid SOI/EOI markers.
+
+### Export jobs
+
+`POST /api/exports` accepts
+`{ channel, start, end, format: "mp4", playbackUri? }` and returns
+`202 { id, status: "queued" }`. Jobs move
+`queued → running → succeeded | failed | canceled`.
+
+- One job at a time; overlapping intervals return `409`.
+- Duration is capped at 60 minutes and output at 5 GiB.
+- When the request includes a `playbackUri` (the web app always sends it), the
+  worker downloads the `IMKH` segment with `POST /ISAPI/ContentMgmt/download`
+  and remuxes it. This is the primary path: probing recorded RTSP first would
+  spend a failed device authentication on every export. RTSP is tried only when
+  no `playbackUri` is supplied, or as a fallback if the download fails. The
+  `playbackUri` supplies the required `name`/`size`; it must target the
+  configured NVR and contain no credentials.
+- `GET /api/exports/:id` exposes status/progress only, never the RTSP URL.
+  `GET /api/exports/:id/download` returns `video/mp4` with
+  `channel<N>_<timestamp>.mp4`.
+- Temp `.imkh` files and failed MP4s are deleted; completed files expire after
+  the TTL. Startup and the cleanup timer reconcile `EXPORT_DIR`, deleting
+  finished `.mp4`/`.imkh` files by mtime. `onClose` cancels ffmpeg.
+
+A live 38-minute export through the fallback produced a 1.02 GB MP4 that
+`ffprobe` reads as H.264 2560×1440. Browser playback uses the same download
+source through the MSE bridge; the server-side bridge and playback snapshot were
+verified live from the API container on 2026-12-01, and a live Chromium run on
+2026-12-01 played the current archive, seeked, changed rates, frame-stepped,
+downloaded a snapshot, and exported an MP4 that `ffprobe` read as H.264
+2560×1440, 238.016 s. Frame step is one second (~25 frames) because device
+`starttime` values have second precision.
+
+## Test
+
+```bash
+pnpm --filter api test
+```
+
+The suite covers Digest parsing/response, nonce reuse and stale refresh, XML
+round-tripping, error mapping, client auth/timeouts/binary streaming, log
+redaction, health aggregation and degraded mode, the session store, login,
+session/CSRF round-trips, the auth guard, rate limits, failure delay,
+password/session leak regressions, channel parsing, stream routes, snapshot
+proxying, idempotent go2rtc registration, `dailyDistribution` and `CMSearch`
+parsing, pagination, deduplication, the ±1 day window, day/search caching,
+playback source registration, IMKH segment download, the IMKH→MSE media bridge,
+the IMKH→JPEG snapshot fallback, the export queue state machine, concurrency,
+limits, TTL cleanup, shutdown cancellation, the IMKH-first export path, the
+system parsers (info/status/time/network/storage/users), warning
+derivation, the no-write guarantee, event de-duplication and device-clock
+windows, and playback capacity.
+
+> **Do not test invalid credentials against the live NVR.** The device locks the
+> account after repeated failed logins. Failure-path tests must stub the
+> authenticator (as `buildTestApp` does) or inject a fake `createClient`.
+
+The live integration test runs only when `NVR_HOST` is set (it is read from the
+root `.env`). It asserts the reference model, online channels 1/2, offline
+channels 3/4, `clock.ok === false`, one recording through the days/search
+APIs, and the system reads (serial/MAC present, CPU/memory,
+`freeMb===0` with `freeKnown===false`, and the admin user). The recording month
+comes from the device clock because the archive rotates. It is skipped when
+`NVR_HOST` is unset.
+
+The two live tests each construct their own `IsapiClient`, so a live run makes
+at least two device authentications. The private media bridge/snapshot probe
+reuses **one** `IsapiClient`, so it makes one device authentication per run. It
+lives in the private archive and is not part of this repository.
+
+The root `.env` supplies the NVR credentials at runtime; the image never
+contains them. The NVR is sensitive to repeated logins and locks the account
+after repeated failures: run live suites/probes once per change, not in a watch
+loop, and never point them at invalid credentials.
+
+## Security notes
+
+- Digest only; the client never falls back to Basic.
+- No request bodies, Authorization headers, or passwords are logged.
+- pino redacts `authorization`, `password`, `pass`, `secret`, `NVR_PASS`,
+  `cookie`, and their nested variants.
+- Writes are sent as `application/xml`; non-idempotent POSTs are never retried
+  except for the single Digest challenge exchange.
+- The submitted password is used only for the `/ISAPI/Security/userCheck`
+  Digest request. It is never stored in the session or sent to the browser.
+- Mutations require `x-csrf-token`; missing or invalid tokens return 403.
+- Helmet sets a restrictive CSP and `Referrer-Policy: no-referrer`, and
+  `X-Powered-By` is not exposed.

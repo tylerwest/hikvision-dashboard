@@ -1,0 +1,472 @@
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import type { SegmentDownloadOptions, SegmentDownloader } from '../src/jobs/download.js';
+import {
+  ExportCanceledError,
+  type ExportRunOptions,
+  type ExportRunner,
+} from '../src/jobs/ffmpeg.js';
+import { ExportQueue, ExportRequestError } from '../src/jobs/export-queue.js';
+import { TEST_CONFIG, buildTestApp, loginWithCsrf } from './helpers.js';
+
+const MP4 = Buffer.from('fake-mp4-payload');
+
+type RunnerMode = 'success' | 'fail' | 'pending';
+
+class FakeRunner implements ExportRunner {
+  readonly calls: ExportRunOptions[] = [];
+  active = 0;
+  maxActive = 0;
+  mode: RunnerMode = 'success';
+  failRtsp = false;
+  bytes = MP4.length;
+  delayMs = 0;
+
+  async run(options: ExportRunOptions): Promise<{ bytes: number }> {
+    this.calls.push(options);
+    this.active += 1;
+    this.maxActive = Math.max(this.maxActive, this.active);
+    try {
+      options.onProgress?.({ percent: 50, outTimeSeconds: 1 });
+      if (this.failRtsp && options.input !== 'file') {
+        throw new Error('ffmpeg 401 for rtsp://admin:test-password@nvr/Streaming/tracks/101/');
+      }
+      if (this.mode === 'fail') {
+        throw new Error('ffmpeg failed for rtsp://admin:test-password@nvr/Streaming/tracks/101/');
+      }
+      if (this.mode === 'pending') {
+        await new Promise<void>((_resolve, reject) => {
+          const onAbort = () => reject(new ExportCanceledError());
+          if (options.signal?.aborted) {
+            onAbort();
+            return;
+          }
+          options.signal?.addEventListener('abort', onAbort, { once: true });
+        });
+      }
+      if (this.delayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, this.delayMs));
+      }
+      await writeFile(
+        options.outputPath,
+        this.bytes === MP4.length ? MP4 : Buffer.alloc(this.bytes, 1),
+      );
+      return { bytes: this.bytes };
+    } finally {
+      this.active -= 1;
+    }
+  }
+
+  cancel(): void {
+    // The queue aborts the signal, which the pending mode observes.
+  }
+}
+
+class FakeDownloader implements SegmentDownloader {
+  readonly calls: SegmentDownloadOptions[] = [];
+  bytes = Buffer.from('IMKH-segment-payload');
+  fail = false;
+
+  async download(options: SegmentDownloadOptions): Promise<{ bytes: number }> {
+    this.calls.push(options);
+    if (this.fail) throw new Error('download failed');
+    options.onProgress?.({ bytes: Math.floor(this.bytes.length / 2), total: this.bytes.length });
+    await writeFile(options.outputPath, this.bytes);
+    options.onProgress?.({ bytes: this.bytes.length, total: this.bytes.length });
+    return { bytes: this.bytes.length };
+  }
+}
+
+async function waitFor(
+  queue: ExportQueue,
+  id: string,
+  status: string,
+  timeoutMs = 3_000,
+): Promise<ReturnType<ExportQueue['get']>> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const job = queue.get(id);
+    if (job.status === status) return job;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error(`job ${id} did not reach ${status}; last=${queue.get(id).status}`);
+}
+
+describe('ExportQueue', () => {
+  let dir: string;
+
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'hik-export-'));
+  });
+
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  function queueWith(runner: FakeRunner, overrides: Record<string, unknown> = {}) {
+    return new ExportQueue({
+      config: { ...TEST_CONFIG, EXPORT_DIR: dir },
+      runner,
+      cleanupIntervalMs: 60 * 60_000,
+      ...overrides,
+    });
+  }
+
+  it('moves queued → running → succeeded with progress and a file', async () => {
+    const runner = new FakeRunner();
+    runner.delayMs = 20;
+    const queue = queueWith(runner);
+
+    const created = queue.create({
+      channel: 1,
+      start: '1970-05-11T23:44:22Z',
+      end: '1970-05-12T00:22:21Z',
+    });
+    expect(created).toMatchObject({ status: 'queued', progress: 0, format: 'mp4' });
+
+    const done = await waitFor(queue, created.id, 'succeeded');
+    expect(done.progress).toBe(100);
+    expect(done.bytes).toBe(MP4.length);
+    expect((await stat(join(dir, `${created.id}.mp4`))).size).toBe(MP4.length);
+    expect(runner.calls[0]?.source).toContain('rtsp://');
+    expect(runner.calls[0]?.source).toContain(TEST_CONFIG.NVR_PASS);
+    expect(queue.get(created.id)).not.toHaveProperty('filePath');
+    queue.cancelAll();
+  });
+
+  it('runs one job at a time', async () => {
+    const runner = new FakeRunner();
+    runner.delayMs = 30;
+    const queue = queueWith(runner);
+
+    const first = queue.create({
+      channel: 1,
+      start: '1970-05-11T00:00:00Z',
+      end: '1970-05-11T01:00:00Z',
+    });
+    const second = queue.create({
+      channel: 2,
+      start: '1970-05-11T02:00:00Z',
+      end: '1970-05-11T03:00:00Z',
+    });
+
+    await waitFor(queue, first.id, 'succeeded');
+    await waitFor(queue, second.id, 'succeeded');
+    expect(runner.maxActive).toBe(1);
+    queue.cancelAll();
+  });
+
+  it('uses the ISAPI download first when a playback URI is supplied', async () => {
+    const runner = new FakeRunner();
+    runner.failRtsp = true;
+    const downloader = new FakeDownloader();
+    const queue = queueWith(runner, { downloader });
+
+    const created = queue.create({
+      channel: 1,
+      start: '1970-06-03T01:53:29Z',
+      end: '1970-06-03T02:23:28Z',
+      playbackUri:
+        'rtsp://192.0.2.10/Streaming/tracks/101/?starttime=19700603T015329Z&endtime=19700603T022328Z&name=00000000020000000&size=816918136',
+    });
+
+    const done = await waitFor(queue, created.id, 'succeeded');
+    expect(done.bytes).toBe(MP4.length);
+    expect(downloader.calls).toHaveLength(1);
+    expect(downloader.calls[0]?.playbackUri).toContain('size=816918136');
+    expect(downloader.calls[0]?.expectedBytes).toBe(816918136);
+    // No RTSP attempt: that would spend a failed device authentication.
+    expect(runner.calls).toHaveLength(1);
+    expect(runner.calls[0]?.input).toBe('file');
+    await expect(stat(join(dir, `${created.id}.mp4.imkh`))).rejects.toThrow();
+    queue.cancelAll();
+  });
+
+  it('falls back to RTSP only when the ISAPI download fails', async () => {
+    const runner = new FakeRunner();
+    const downloader = new FakeDownloader();
+    downloader.fail = true;
+    const queue = queueWith(runner, { downloader });
+
+    const created = queue.create({
+      channel: 1,
+      start: '1970-06-03T01:53:29Z',
+      end: '1970-06-03T02:23:28Z',
+      playbackUri:
+        'rtsp://192.0.2.10/Streaming/tracks/101/?starttime=19700603T015329Z&endtime=19700603T022328Z&name=00000000020000000&size=816918136',
+    });
+
+    const done = await waitFor(queue, created.id, 'succeeded');
+    expect(done.bytes).toBe(MP4.length);
+    expect(downloader.calls).toHaveLength(1);
+    expect(runner.calls).toHaveLength(1);
+    expect(runner.calls[0]?.input).toBe('rtsp');
+    queue.cancelAll();
+  });
+
+  it('does not fall back to RTSP when the download exceeds the size cap', async () => {
+    const runner = new FakeRunner();
+    const downloader = new FakeDownloader();
+    const queue = queueWith(runner, { downloader, maxBytes: 10 });
+
+    const created = queue.create({
+      channel: 1,
+      start: '1970-06-03T01:53:29Z',
+      end: '1970-06-03T02:23:28Z',
+      playbackUri:
+        'rtsp://192.0.2.10/Streaming/tracks/101/?starttime=19700603T015329Z&endtime=19700603T022328Z&name=00000000020000000&size=816918136',
+    });
+
+    const failed = await waitFor(queue, created.id, 'failed');
+    expect(failed.error).toContain('GB limit');
+    expect(runner.calls).toHaveLength(0);
+    queue.cancelAll();
+  });
+
+  it('rejects a playback URI for another host before queueing', () => {
+    const queue = queueWith(new FakeRunner());
+    expect(() =>
+      queue.create({
+        channel: 1,
+        start: '1970-06-03T01:53:29Z',
+        end: '1970-06-03T02:23:28Z',
+        playbackUri: 'rtsp://evil.example/Streaming/tracks/101/',
+      }),
+    ).toThrow(ExportRequestError);
+    queue.cancelAll();
+  });
+
+  it('rejects exports longer than the configured maximum', () => {
+    const queue = queueWith(new FakeRunner(), { maxDurationSeconds: 60 });
+    expect(() =>
+      queue.create({
+        channel: 1,
+        start: '1970-05-11T00:00:00Z',
+        end: '1970-05-11T00:02:00Z',
+      }),
+    ).toThrow(ExportRequestError);
+    queue.cancelAll();
+  });
+
+  it('rejects an overlapping export in any state before completion', () => {
+    const runner = new FakeRunner();
+    runner.delayMs = 30;
+    const queue = queueWith(runner);
+    queue.create({
+      channel: 1,
+      start: '1970-05-11T00:00:00Z',
+      end: '1970-05-11T01:00:00Z',
+    });
+
+    expect(() =>
+      queue.create({
+        channel: 2,
+        start: '1970-05-11T00:30:00Z',
+        end: '1970-05-11T01:30:00Z',
+      }),
+    ).toThrow(/overlap/);
+    queue.cancelAll();
+  });
+
+  it('records a failed state and redacts credentials', async () => {
+    const runner = new FakeRunner();
+    runner.mode = 'fail';
+    const queue = queueWith(runner);
+    const created = queue.create({
+      channel: 1,
+      start: '1970-05-11T00:00:00Z',
+      end: '1970-05-11T01:00:00Z',
+    });
+
+    const failed = await waitFor(queue, created.id, 'failed');
+    expect(failed.error).toContain('rtsp://***@');
+    expect(failed.error).not.toContain(TEST_CONFIG.NVR_PASS);
+    queue.cancelAll();
+  });
+
+  it('rejects a file above the size cap and deletes it', async () => {
+    const runner = new FakeRunner();
+    runner.bytes = 1_024;
+    const queue = queueWith(runner, { maxBytes: 100 });
+    const created = queue.create({
+      channel: 1,
+      start: '1970-05-11T00:00:00Z',
+      end: '1970-05-11T01:00:00Z',
+    });
+
+    const failed = await waitFor(queue, created.id, 'failed');
+    expect(failed.error).toContain('GB limit');
+    await expect(stat(join(dir, `${created.id}.mp4`))).rejects.toThrow();
+    queue.cancelAll();
+  });
+
+  it('cleans up finished temp files after the TTL', async () => {
+    let now = 1_000_000;
+    const runner = new FakeRunner();
+    const queue = queueWith(runner, { now: () => now, ttlMs: 60_000 });
+    const created = queue.create({
+      channel: 1,
+      start: '1970-05-11T00:00:00Z',
+      end: '1970-05-11T01:00:00Z',
+    });
+    await waitFor(queue, created.id, 'succeeded');
+
+    now += 60_001;
+    await queue.cleanup();
+    expect(() => queue.get(created.id)).toThrow(/not found/);
+    await expect(stat(join(dir, `${created.id}.mp4`))).rejects.toThrow();
+    queue.cancelAll();
+  });
+
+  it('cancels a running job and removes queued jobs on shutdown', async () => {
+    const runner = new FakeRunner();
+    runner.mode = 'pending';
+    const queue = queueWith(runner);
+    const running = queue.create({
+      channel: 1,
+      start: '1970-05-11T00:00:00Z',
+      end: '1970-05-11T01:00:00Z',
+    });
+    const queued = queue.create({
+      channel: 2,
+      start: '1970-05-11T02:00:00Z',
+      end: '1970-05-11T03:00:00Z',
+    });
+    await waitFor(queue, running.id, 'running');
+
+    queue.cancelAll();
+    expect(queue.get(running.id).status).toBe('canceled');
+    expect(queue.get(queued.id).status).toBe('canceled');
+  });
+});
+
+describe('export routes', () => {
+  let dir: string;
+
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'hik-export-route-'));
+  });
+
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it('creates, reports progress, and downloads a video/mp4 file', async () => {
+    const runner = new FakeRunner();
+    runner.delayMs = 20;
+    const queue = new ExportQueue({
+      config: { ...TEST_CONFIG, EXPORT_DIR: dir },
+      runner,
+      cleanupIntervalMs: 60 * 60_000,
+    });
+    const built = buildTestApp({ exportQueue: queue, authenticate: async () => true });
+    const { sid, csrfCookie, csrfToken } = await loginWithCsrf(built.app);
+
+    const created = await built.app.inject({
+      method: 'POST',
+      url: '/api/exports',
+      cookies: { sid, _csrf: csrfCookie },
+      headers: { 'x-csrf-token': csrfToken },
+      payload: {
+        channel: 1,
+        start: '1970-05-11T23:44:22Z',
+        end: '1970-05-12T00:22:21Z',
+        playbackUri:
+          'rtsp://192.0.2.10/Streaming/tracks/101/?starttime=19700511T234422Z&endtime=19700512T002221Z&name=00000000020000000&size=1019216112',
+      },
+    });
+    expect(created.statusCode).toBe(202);
+    const createdBody = created.json() as { id: string; status: string };
+    expect(createdBody.status).toBe('queued');
+    expect(created.body).not.toContain(TEST_CONFIG.NVR_PASS);
+    expect(created.body).not.toContain('/Streaming/tracks/');
+
+    const done = await waitFor(queue, createdBody.id, 'succeeded');
+    expect(done.progress).toBe(100);
+
+    const statusResponse = await built.app.inject({
+      method: 'GET',
+      url: `/api/exports/${createdBody.id}`,
+      cookies: { sid },
+    });
+    expect(statusResponse.statusCode).toBe(200);
+    expect(statusResponse.json()).toMatchObject({ status: 'succeeded', progress: 100 });
+    expect(statusResponse.body).not.toContain('rtsp://');
+
+    const download = await built.app.inject({
+      method: 'GET',
+      url: `/api/exports/${createdBody.id}/download`,
+      cookies: { sid },
+    });
+    expect(download.statusCode).toBe(200);
+    expect(download.headers['content-type']).toBe('video/mp4');
+    expect(download.headers['content-disposition']).toContain('channel1_');
+    expect(download.rawPayload).toEqual(MP4);
+    expect(await readFile(join(dir, `${createdBody.id}.mp4`))).toEqual(MP4);
+
+    await built.app.close();
+  });
+
+  it('returns 409 before a download is ready and 404 for unknown ids', async () => {
+    const runner = new FakeRunner();
+    runner.mode = 'pending';
+    const queue = new ExportQueue({
+      config: { ...TEST_CONFIG, EXPORT_DIR: dir },
+      runner,
+      cleanupIntervalMs: 60 * 60_000,
+    });
+    queue.create({
+      channel: 1,
+      start: '1970-05-11T00:00:00Z',
+      end: '1970-05-11T01:00:00Z',
+    });
+    const built = buildTestApp({ exportQueue: queue, authenticate: async () => true });
+    const { sid } = await loginWithCsrf(built.app);
+
+    const unknown = await built.app.inject({
+      method: 'GET',
+      url: '/api/exports/00000000-0000-4000-8000-000000000000',
+      cookies: { sid },
+    });
+    expect(unknown.statusCode).toBe(404);
+
+    const jobs = queue.list();
+    const running = jobs[0]!;
+    const notReady = await built.app.inject({
+      method: 'GET',
+      url: `/api/exports/${running.id}/download`,
+      cookies: { sid },
+    });
+    expect(notReady.statusCode).toBe(409);
+
+    await built.app.close();
+  });
+
+  it('validates export length through the route', async () => {
+    const queue = new ExportQueue({
+      config: { ...TEST_CONFIG, EXPORT_DIR: dir },
+      runner: new FakeRunner(),
+      maxDurationSeconds: 60,
+      cleanupIntervalMs: 60 * 60_000,
+    });
+    const built = buildTestApp({ exportQueue: queue, authenticate: async () => true });
+    const { sid, csrfCookie, csrfToken } = await loginWithCsrf(built.app);
+
+    const response = await built.app.inject({
+      method: 'POST',
+      url: '/api/exports',
+      cookies: { sid, _csrf: csrfCookie },
+      headers: { 'x-csrf-token': csrfToken },
+      payload: {
+        channel: 1,
+        start: '1970-05-11T00:00:00Z',
+        end: '1970-05-11T02:00:00Z',
+      },
+    });
+    expect(response.statusCode).toBe(422);
+
+    await built.app.close();
+  });
+});

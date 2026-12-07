@@ -1,0 +1,54 @@
+import { apiFetch } from './api';
+import type { ConnectionInput } from './setup';
+
+export interface PublicDeviceConfig {
+  version: 1;
+  nvr: {
+    host: string;
+    user: string;
+    httpPort: number;
+    rtspPort: number;
+    hasPassword: true;
+  };
+  updatedAt?: string;
+}
+
+export interface DeploymentFacts {
+  configPath: string;
+  apiPort: number;
+  go2rtcUrl: string;
+  exportDir: string;
+  auditLogPath: string;
+  nodeEnv: string;
+}
+
+export interface ConfigurationDocument {
+  config: PublicDeviceConfig;
+  deployment: DeploymentFacts;
+}
+
+export function fetchConfiguration(): Promise<ConfigurationDocument> {
+  return apiFetch<ConfigurationDocument>('/api/config');
+}
+
+export function testConfiguration(
+  input: ConnectionInput,
+  csrfToken: string,
+): Promise<{ ok: true }> {
+  return apiFetch<{ ok: true }>('/api/config/test', {
+    method: 'POST',
+    body: JSON.stringify(input),
+    csrfToken,
+  });
+}
+
+export function saveConfiguration(
+  input: ConnectionInput,
+  csrfToken: string,
+): Promise<{ restarting: boolean }> {
+  return apiFetch('/api/config', {
+    method: 'PUT',
+    body: JSON.stringify(input),
+    csrfToken,
+  });
+}

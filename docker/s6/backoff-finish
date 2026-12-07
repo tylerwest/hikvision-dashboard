@@ -1,0 +1,34 @@
+#!/bin/sh
+# Shared s6 finish script. Usage: backoff-finish <name> <exit-code> <signal>
+#
+# Records a crash so the next ./run can delay its restart. The delay lives in
+# ./run, not here: finish scripts also run during `docker stop`, and sleeping
+# here would make a clean stop wait for a restart that never happens.
+#
+# A clean exit (0) or a stop signal (TERM/INT) clears the counter. A run that
+# stayed up for a minute is healthy, so the backoff starts over.
+set -eu
+
+NAME="${1:?service name required}"
+CODE="${2:-0}"
+SIGNAL="${3:-}"
+DIR=/run/s6-backoff
+mkdir -p "$DIR" 2>/dev/null || true
+
+if [ "$CODE" = "0" ] || [ "$SIGNAL" = "15" ] || [ "$SIGNAL" = "2" ]; then
+  rm -f "$DIR/$NAME.count" "$DIR/$NAME.start"
+  exit 0
+fi
+
+START=$(cat "$DIR/$NAME.start" 2>/dev/null || echo 0)
+case "$START" in '' | *[!0-9]*) START=0 ;; esac
+COUNT=$(cat "$DIR/$NAME.count" 2>/dev/null || echo 0)
+case "$COUNT" in '' | *[!0-9]*) COUNT=0 ;; esac
+
+NOW=$(date +%s)
+if [ "$START" -gt 0 ] && [ $((NOW - START)) -ge 60 ]; then
+  COUNT=0
+fi
+
+printf '%s\n' "$((COUNT + 1))" >"$DIR/$NAME.count"
+exit 0

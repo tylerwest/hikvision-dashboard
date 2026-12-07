@@ -1,0 +1,672 @@
+import { expect, test, type Page } from '@playwright/test';
+import { healthDocument } from './fixtures/health';
+
+const WEB_URL = process.env.WEB_URL ?? 'http://127.0.0.1:3001';
+const WEB_HOST = new URL(WEB_URL).hostname;
+
+const HEALTH_DOC = healthDocument({
+  checkedAt: '2026-11-30T18:00:00.000Z',
+  skewSeconds: -1784300000,
+});
+
+const CHANNELS_DOC = [
+  {
+    id: 1,
+    name: 'Front Door',
+    online: true,
+    streams: { main: 'ch1_main', sub: 'ch1_sub' },
+    snapshotUrl: '/api/channels/1/snapshot',
+  },
+  {
+    id: 2,
+    name: 'Back Door',
+    online: true,
+    streams: { main: 'ch2_main', sub: 'ch2_sub' },
+    snapshotUrl: '/api/channels/2/snapshot',
+  },
+];
+
+const STREAMS_DOC = {
+  publicBase: WEB_URL,
+  whepPath: '/media/webrtc',
+  msePath: '/media/stream.mp4',
+  hlsPath: '/media/stream.m3u8',
+};
+
+const SEGMENT = {
+  channel: 1,
+  trackId: 101,
+  start: '1970-05-11T23:44:22Z',
+  end: '1970-05-12T00:22:21Z',
+  codec: 'H.264-BP',
+  playbackUri:
+    'rtsp://192.0.2.10/Streaming/tracks/101/?starttime=19700511T234422Z&endtime=19700512T002221Z&name=00000000020000000&size=1019216112',
+  name: '00000000020000000',
+  size: 1019216112,
+};
+
+const SECOND_SEGMENT = {
+  ...SEGMENT,
+  start: '1970-05-11T22:00:00Z',
+  end: '1970-05-11T22:30:00Z',
+  playbackUri:
+    'rtsp://192.0.2.10/Streaming/tracks/101/?starttime=19700511T220000Z&endtime=19700511T223000Z&name=2&size=3',
+};
+
+const FORWARD_SEGMENT = {
+  ...SEGMENT,
+  start: '1970-05-11T22:00:10Z',
+  end: '1970-05-11T23:00:00Z',
+  playbackUri:
+    'rtsp://192.0.2.10/Streaming/tracks/101/?starttime=19700511T220010Z&endtime=19700511T230000Z&name=5&size=6',
+};
+
+const SHORT_SEGMENT = {
+  ...SEGMENT,
+  start: '1970-05-11T22:00:00Z',
+  end: '1970-05-11T22:00:10Z',
+  playbackUri:
+    'rtsp://192.0.2.10/Streaming/tracks/101/?starttime=19700511T220000Z&endtime=19700511T220010Z&name=7&size=8',
+};
+
+const NEIGHBOUR_SEGMENT = {
+  ...SEGMENT,
+  start: '1970-05-13T01:00:00Z',
+  end: '1970-05-13T01:10:00Z',
+  playbackUri:
+    'rtsp://192.0.2.10/Streaming/tracks/101/?starttime=19700513T010000Z&endtime=19700513T011000Z&name=3&size=4',
+};
+
+const JPEG = Buffer.concat([
+  Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]),
+  Buffer.alloc(200, 0),
+  Buffer.from([0xff, 0xd9]),
+]);
+
+const MP4 = Buffer.from('mock-mp4-export');
+
+/** Horizontal position of a time in the un-zoomed day, as a 0–1 ratio. */
+const DAY_START_MS = Date.parse('1970-05-11T00:00:00Z');
+function dayRatio(iso: string): number {
+  return (Date.parse(iso) - DAY_START_MS) / 86_400_000;
+}
+
+/** Click the timeline at a wall-clock time; the track owns the pointer events. */
+/** Wait for the drag label to show a time within two seconds of `iso`. */
+async function expectDragClockNear(page: Page, iso: string) {
+  const target = new Date(iso);
+  const targetSeconds =
+    target.getUTCHours() * 3600 + target.getUTCMinutes() * 60 + target.getUTCSeconds();
+  await expect
+    .poll(async () => {
+      const text = (await page.locator('.timeline-drag-time').textContent()) ?? '';
+      const match = /^(\d{2}):(\d{2}):(\d{2})$/.exec(text);
+      if (!match) return Number.POSITIVE_INFINITY;
+      const seconds = Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3]);
+      return Math.abs(seconds - targetSeconds);
+    })
+    .toBeLessThanOrEqual(2);
+}
+
+async function clickTimeline(page: Page, iso: string) {
+  const track = page.locator('.timeline-track');
+  const box = await track.boundingBox();
+  if (!box) throw new Error('timeline is not visible');
+  await track.click({ position: { x: box.width * dayRatio(iso), y: box.height / 2 } });
+}
+
+async function installMockEnvironment(
+  page: Page,
+  items: Array<Record<string, unknown>> = [SEGMENT, SECOND_SEGMENT, NEIGHBOUR_SEGMENT],
+) {
+  const playbackRequests: string[] = [];
+  let exportPolls = 0;
+
+  await page.addInitScript(() => {
+    class MockRTCPeerConnection extends EventTarget {
+      iceGatheringState: RTCIceGatheringState = 'complete';
+      connectionState: RTCPeerConnectionState = 'new';
+      localDescription: RTCSessionDescription | null = null;
+      ontrack: ((event: RTCTrackEvent) => void) | null = null;
+      onconnectionstatechange: (() => void) | null = null;
+
+      addTransceiver() {
+        return {} as RTCRtpTransceiver;
+      }
+
+      async createOffer() {
+        return { type: 'offer' as const, sdp: 'v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\n' };
+      }
+
+      async setLocalDescription(desc: RTCSessionDescriptionInit) {
+        this.localDescription = desc as RTCSessionDescription;
+      }
+
+      async setRemoteDescription() {
+        const canvas = document.createElement('canvas');
+        canvas.width = 64;
+        canvas.height = 36;
+        const context = canvas.getContext('2d');
+        context?.fillRect(0, 0, 64, 36);
+        const stream = canvas.captureStream(10);
+        const track = stream.getVideoTracks()[0];
+        if (track && this.ontrack) {
+          this.ontrack({ track, streams: [stream] } as unknown as RTCTrackEvent);
+        }
+        this.connectionState = 'connected';
+        this.onconnectionstatechange?.();
+        this.dispatchEvent(new Event('connectionstatechange'));
+      }
+
+      close() {
+        this.connectionState = 'closed';
+      }
+    }
+
+    (window as unknown as { RTCPeerConnection: typeof RTCPeerConnection }).RTCPeerConnection =
+      MockRTCPeerConnection as unknown as typeof RTCPeerConnection;
+  });
+
+  await page.context().addCookies([
+    {
+      name: 'sid',
+      value: 'mock-session-id',
+      domain: WEB_HOST,
+      path: '/',
+      httpOnly: true,
+      sameSite: 'Lax',
+    },
+  ]);
+
+  await page.route('**/api/session', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        user: { name: 'admin' },
+        csrfToken: 'mock-csrf',
+        expiresAt: '2026-12-01T18:00:00.000Z',
+      }),
+    }),
+  );
+  await page.route('**/api/health', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify(HEALTH_DOC),
+    }),
+  );
+  await page.route('**/api/channels', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify(CHANNELS_DOC),
+    }),
+  );
+  await page.route('**/api/streams', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify(STREAMS_DOC),
+    }),
+  );
+  await page.route('**/api/recordings/days*', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ days: [11, 12], recordType: 'time' }),
+    }),
+  );
+  await page.route(/\/api\/recordings\?/, (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        items,
+        window: { start: '1970-05-10T00:00:00Z', end: '1970-05-13T23:59:59Z' },
+        cursor: null,
+      }),
+    }),
+  );
+  await page.route('**/api/playback', (route) => {
+    if (route.request().method() === 'POST') {
+      playbackRequests.push(route.request().postData() ?? '');
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          stream: `pb_1_${playbackRequests.length}`,
+          channel: 1,
+          start: SEGMENT.start,
+          end: SEGMENT.end,
+          createdAt: '2026-11-30T18:00:00.000Z',
+        }),
+      });
+    }
+    return route.fulfill({ status: 204, body: '' });
+  });
+  await page.route(/\/api\/playback\/pb_/, (route) => route.fulfill({ status: 204, body: '' }));
+  await page.route('**/media/webrtc*', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/sdp',
+      body: 'v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\n',
+    }),
+  );
+  await page.route('**/api/recordings/snapshot*', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'image/jpeg',
+      body: JPEG,
+    }),
+  );
+  await page.route('**/api/exports', (route) => {
+    if (route.request().method() !== 'POST') {
+      return route.fulfill({ status: 405, body: '' });
+    }
+    return route.fulfill({
+      status: 202,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        id: '11111111-1111-4111-8111-111111111111',
+        channel: 1,
+        start: SEGMENT.start,
+        end: SEGMENT.end,
+        format: 'mp4',
+        status: 'running',
+        progress: 10,
+        bytes: null,
+        error: null,
+        createdAt: '2026-11-30T18:00:00.000Z',
+        startedAt: '2026-11-30T18:00:01.000Z',
+        finishedAt: null,
+      }),
+    });
+  });
+  await page.route(/\/api\/exports\/[0-9a-f-]+$/, (route) => {
+    exportPolls += 1;
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        id: '11111111-1111-4111-8111-111111111111',
+        channel: 1,
+        start: SEGMENT.start,
+        end: SEGMENT.end,
+        format: 'mp4',
+        status: exportPolls >= 2 ? 'succeeded' : 'running',
+        progress: exportPolls >= 2 ? 100 : 50,
+        bytes: exportPolls >= 2 ? MP4.length : null,
+        error: null,
+        createdAt: '2026-11-30T18:00:00.000Z',
+        startedAt: '2026-11-30T18:00:01.000Z',
+        finishedAt: exportPolls >= 2 ? '2026-11-30T18:00:05.000Z' : null,
+      }),
+    });
+  });
+  await page.route('**/api/exports/11111111-1111-4111-8111-111111111111/download', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'video/mp4',
+      headers: { 'content-disposition': 'attachment; filename="channel1_19700511234422.mp4"' },
+      body: MP4,
+    }),
+  );
+
+  return { playbackRequests };
+}
+
+test.describe('Playback UI (mocked device)', () => {
+  test.use({ storageState: { cookies: [], origins: [] } });
+
+  test.skip(
+    ({ browserName }) => browserName !== 'chromium',
+    'Mocked playback checks run on Chromium',
+  );
+
+  test('browses recorded days, controls playback, snapshots, and exports', async ({ page }) => {
+    const { playbackRequests } = await installMockEnvironment(page);
+
+    await page.goto('/playback');
+
+    await expect(page.getByRole('heading', { name: 'Playback', exact: true })).toBeVisible();
+    await expect(page.locator('.freshness').first()).toContainText('Updated');
+    const calendarTitle = page.locator('.calendar-month');
+    await expect(calendarTitle).toHaveText('May 1970');
+
+    // The device's current day is selected on load and its newest segment
+    // starts playing without a click.
+    const currentDay = page.getByRole('gridcell', { name: /12.*has recordings/ });
+    await expect(currentDay).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.locator('.recording-item')).toHaveCount(1);
+    await expect(page.locator('.recording-item').first()).toContainText('23:44:22');
+    await expect.poll(() => playbackRequests.length).toBe(1);
+    expect(JSON.parse(playbackRequests[0] ?? '{}')).toMatchObject({
+      start: SEGMENT.start,
+      segmentStart: SEGMENT.start,
+    });
+    await expect(page.locator('.transport-play')).toHaveAttribute('aria-label', 'Pause');
+
+    await page.getByRole('button', { name: 'Next month' }).click();
+    await expect(calendarTitle).toHaveText('June 1970');
+    await page.getByRole('button', { name: 'Previous month' }).click();
+    await expect(calendarTitle).toHaveText('May 1970');
+
+    const day = page.getByRole('gridcell', { name: /11.*has recordings/ });
+    await expect(day).toBeEnabled();
+    await day.click();
+
+    const segments = page.locator('.recording-item');
+    // The device search widens by a day; the neighbouring-day segment is not
+    // part of this day's list.
+    await expect(segments).toHaveCount(2);
+    // Newest first: 23:44 comes before 22:00.
+    await expect(segments.first()).toContainText('23:44:22');
+    await expect(segments.first()).toContainText('CH 1');
+    await expect(segments.nth(1)).toContainText('22:00:00');
+    await expect(page.getByRole('heading', { name: 'Multi-channel playback' })).toHaveCount(0);
+    await expect.poll(() => playbackRequests.length).toBe(2);
+    expect(JSON.parse(playbackRequests[1] ?? '{}')).toMatchObject({
+      start: SEGMENT.start,
+      segmentStart: SEGMENT.start,
+    });
+
+    // The timeline opens zoomed around the autoplaying segment; Reset restores
+    // the full day so both recordings are visible.
+    await expect(page.locator('.timeline-segment')).toHaveCount(1);
+    await page.getByRole('button', { name: 'Reset' }).click();
+    await expect(page.locator('.timeline-segment')).toHaveCount(2);
+
+    // Bars are proportional to their duration, not forced to a large minimum.
+    const trackBox = await page.locator('.timeline-track').boundingBox();
+    const barBox = await page.locator('.timeline-segment').first().boundingBox();
+    if (!trackBox || !barBox) throw new Error('timeline is not visible');
+    expect(barBox.width).toBeLessThan(trackBox.width * 0.1);
+
+    // Pausing and resuming an open source does not start another session.
+    await page.locator('.transport-play').click();
+    await expect(page.locator('.transport-play')).toHaveAttribute('aria-label', 'Play');
+    await page.locator('.transport-play').click();
+    await expect(page.locator('.transport-play')).toHaveAttribute('aria-label', 'Pause');
+    await expect.poll(() => playbackRequests.length).toBe(2);
+
+    // A drag can start on one bar and end inside another segment; it must
+    // seek to the segment under the pointer rather than clamp to the selected
+    // one.
+    const bars = page.locator('.timeline-segment');
+    await page.locator('.timeline-track').scrollIntoViewIfNeeded();
+    const firstBar = await bars.nth(0).boundingBox();
+    const secondBar = await bars.nth(1).boundingBox();
+    if (!firstBar || !secondBar) throw new Error('timeline bars are not visible');
+    await page.mouse.move(firstBar.x + firstBar.width / 2, firstBar.y + firstBar.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(secondBar.x + secondBar.width / 2, secondBar.y + secondBar.height / 2, {
+      steps: 8,
+    });
+    await page.mouse.up();
+    await expect.poll(() => playbackRequests.length).toBe(3);
+    expect(JSON.parse(playbackRequests[2] ?? '{}')).toMatchObject({
+      playbackUri: SECOND_SEGMENT.playbackUri,
+    });
+
+    // Clicking a timeline position restarts the source at that time inside the
+    // segment, not at the segment's first frame.
+    await clickTimeline(page, '1970-05-11T22:15:00Z');
+    await expect.poll(() => playbackRequests.length).toBe(4);
+    const clicked = JSON.parse(playbackRequests[3] ?? '{}');
+    expect(clicked.segmentStart).toBe(SECOND_SEGMENT.start);
+    expect(Date.parse(clicked.start)).toBeGreaterThan(Date.parse(SECOND_SEGMENT.start));
+    expect(Date.parse(clicked.start)).toBeLessThan(Date.parse(SECOND_SEGMENT.end));
+
+    // Frame stepping restarts the short-lived source at a new position.
+    await page.getByRole('button', { name: 'Next frame' }).click();
+    await expect.poll(() => playbackRequests.length).toBe(5);
+    expect(playbackRequests[4]).toContain('playbackUri');
+
+    // The timeline slider responds to arrow keys.
+    const clockBeforeKey = await page.locator('.transport-clock').textContent();
+    await page.locator('.timeline-track').focus();
+    await page.locator('.timeline-track').press('ArrowRight');
+    await expect.poll(() => playbackRequests.length).toBe(6);
+    await expect(page.locator('.transport-clock')).not.toHaveText(clockBeforeKey ?? '');
+
+    // Speed selection is forwarded to the media element.
+    await page.getByLabel('Playback speed').selectOption('2');
+    await expect(page.getByLabel('Playback speed')).toHaveValue('2');
+
+    // Wheel zoom changes the window and enables Zoom out; a drag seeks to the
+    // recording under the pointer. Anchor the zoom near the evening segments so
+    // they stay in view, then drag onto the first bar.
+    const track = page.locator('.timeline-track');
+    const preZoomBox = await track.boundingBox();
+    if (!preZoomBox) throw new Error('timeline is not visible');
+    await track.hover({ position: { x: preZoomBox.width * 0.9, y: 60 } });
+    await page.mouse.wheel(0, -120);
+    await expect(page.getByRole('button', { name: 'Zoom out' })).toBeEnabled();
+    await track.scrollIntoViewIfNeeded();
+    const box = await track.boundingBox();
+    const zoomedBar = await page.locator('.timeline-segment').first().boundingBox();
+    if (!box || !zoomedBar) throw new Error('timeline is not visible');
+    // Drag along the bottom strip: below the segment bars (bottom: 12px) and
+    // inside the viewport so the pointer is not clamped.
+    const dragY = box.y + box.height - 6;
+    await page.mouse.move(box.x + box.width * 0.1, dragY);
+    await page.mouse.down();
+    await page.mouse.move(zoomedBar.x + zoomedBar.width / 2, dragY, { steps: 5 });
+    await page.mouse.up();
+    await expect.poll(() => playbackRequests.length).toBe(7);
+
+    // Snapshot downloads a JPEG through the proxied route.
+    const snapshotDownload = page.waitForEvent('download');
+    await page.getByRole('button', { name: 'Snapshot current frame' }).click();
+    const snapshot = await snapshotDownload;
+    expect(snapshot.suggestedFilename()).toMatch(/^channel1_.*\.jpg$/);
+
+    // Per-segment download creates the whole-segment export and downloads it
+    // automatically when the queue reports success.
+    const exportDownload = page.waitForEvent('download', { timeout: 15_000 });
+    await page
+      .getByRole('button', { name: /Download segment CH 1/ })
+      .first()
+      .click();
+    await expect(page.locator('.export-status')).toHaveText('succeeded', { timeout: 15_000 });
+    const video = await exportDownload;
+    expect(video.suggestedFilename()).toMatch(/\.mp4$/);
+  });
+
+  test('shows the timestamp while dragging and seeks on release', async ({ page }) => {
+    const { playbackRequests } = await installMockEnvironment(page);
+
+    await page.goto('/playback');
+    await page.getByRole('gridcell', { name: /11.*has recordings/ }).click();
+    await expect.poll(() => playbackRequests.length).toBe(2);
+    await page.getByRole('button', { name: 'Reset' }).click();
+
+    const track = page.locator('.timeline-track');
+    await track.scrollIntoViewIfNeeded();
+    const box = await track.boundingBox();
+    if (!box) throw new Error('timeline is not visible');
+    const y = box.y + box.height / 2;
+
+    await page.mouse.move(box.x + box.width * dayRatio('1970-05-11T22:15:00Z'), y);
+    await page.mouse.down();
+
+    // The time appears as soon as the drag starts and follows the pointer.
+    const label = page.locator('.timeline-drag-time');
+    await expect(label).toBeVisible();
+    await expectDragClockNear(page, '1970-05-11T22:15:00Z');
+
+    await page.mouse.move(box.x + box.width * dayRatio('1970-05-11T23:50:00Z'), y, {
+      steps: 8,
+    });
+    await expectDragClockNear(page, '1970-05-11T23:50:00Z');
+
+    // The label stays inside the track at both edges rather than being clipped.
+    await page.mouse.move(box.x + 1, y);
+    await expect.poll(() => label.textContent()).toMatch(/^00:\d{2}:\d{2}$/);
+    const leftLabelBox = await label.boundingBox();
+    if (!leftLabelBox) throw new Error('drag timestamp is not visible at the left edge');
+    expect(leftLabelBox.x).toBeGreaterThanOrEqual(box.x);
+
+    await page.mouse.move(box.x + box.width - 1, y);
+    await expect.poll(() => label.textContent()).toMatch(/^23:\d{2}:\d{2}$/);
+    const rightLabelBox = await label.boundingBox();
+    if (!rightLabelBox) throw new Error('drag timestamp is not visible at the right edge');
+    expect(rightLabelBox.x + rightLabelBox.width).toBeLessThanOrEqual(box.x + box.width);
+
+    await page.mouse.move(box.x + box.width * dayRatio('1970-05-11T23:50:00Z'), y);
+    await expectDragClockNear(page, '1970-05-11T23:50:00Z');
+    await page.mouse.up();
+    await expect(label).toHaveCount(0);
+    // Releasing still seeks exactly once to the time that was shown.
+    await expect.poll(() => playbackRequests.length).toBe(3);
+    const released = JSON.parse(playbackRequests[2] ?? '{}');
+    expect(released.segmentStart).toBe(SEGMENT.start);
+    expect(Math.abs(Date.parse(released.start) - Date.parse('1970-05-11T23:50:00Z'))).toBeLessThan(
+      5_000,
+    );
+  });
+
+  test('steps ten seconds and seeks to the clicked time', async ({ page }) => {
+    const { playbackRequests } = await installMockEnvironment(page);
+
+    await page.goto('/playback');
+    await page.getByRole('gridcell', { name: /11.*has recordings/ }).click();
+    await expect(page.locator('.recording-item')).toHaveCount(2);
+    await page.getByRole('button', { name: 'Reset' }).click();
+
+    // The current day autoplays, then the selected day autoplays its newest
+    // segment from the first frame.
+    await expect.poll(() => playbackRequests.length).toBe(2);
+    expect(JSON.parse(playbackRequests[1] ?? '{}')).toMatchObject({
+      start: SEGMENT.start,
+      segmentStart: SEGMENT.start,
+    });
+
+    // +10s moves the source ten seconds inside the same segment.
+    await page.getByRole('button', { name: 'Forward 10 seconds' }).click();
+    await expect.poll(() => playbackRequests.length).toBe(3);
+    const skipped = JSON.parse(playbackRequests[2] ?? '{}');
+    expect(Date.parse(skipped.start) - Date.parse(SEGMENT.start)).toBe(10_000);
+    expect(skipped.segmentStart).toBe(SEGMENT.start);
+
+    // Clicking a timeline bar seeks to that x position inside the bar.
+    await clickTimeline(page, '1970-05-11T22:15:00Z');
+    await expect.poll(() => playbackRequests.length).toBe(4);
+    const clicked = JSON.parse(playbackRequests[3] ?? '{}');
+    expect(clicked.segmentStart).toBe(SECOND_SEGMENT.start);
+    expect(Date.parse(clicked.start)).toBeGreaterThan(Date.parse(SECOND_SEGMENT.start));
+    expect(Date.parse(clicked.start)).toBeLessThan(Date.parse(SECOND_SEGMENT.end));
+  });
+
+  test('crosses into the previous recording when skipping back at its start', async ({ page }) => {
+    const { playbackRequests } = await installMockEnvironment(page);
+
+    await page.goto('/playback');
+    await page.getByRole('gridcell', { name: /11.*has recordings/ }).click();
+    await expect(page.locator('.recording-item')).toHaveCount(2);
+
+    // The current day and the selected day both autoplay their newest segment.
+    await expect.poll(() => playbackRequests.length).toBe(2);
+
+    // −10 s from the segment start falls in the gap after the previous
+    // recording; the previous recording's end is the nearest playable time.
+    await page.getByRole('button', { name: 'Back 10 seconds' }).click();
+    await expect.poll(() => playbackRequests.length).toBe(3);
+    const back = JSON.parse(playbackRequests[2] ?? '{}');
+    expect(back.segmentStart).toBe(SECOND_SEGMENT.start);
+    expect(back.start).toBe('1970-05-11T22:29:59Z');
+  });
+
+  test('crosses into the next recording when skipping forward at its end', async ({ page }) => {
+    const { playbackRequests } = await installMockEnvironment(page, [
+      SEGMENT,
+      SHORT_SEGMENT,
+      FORWARD_SEGMENT,
+    ]);
+
+    await page.goto('/playback');
+    await page.getByRole('gridcell', { name: /11.*has recordings/ }).click();
+    // Select the ten-second recording; it ends where the next one starts.
+    await page.locator('.recording-item', { hasText: '22:00:00–22:00:10' }).click();
+    await expect.poll(() => playbackRequests.length).toBe(3);
+
+    // +10 s from its start lands in the next recording.
+    await page.getByRole('button', { name: 'Forward 10 seconds' }).click();
+    await expect.poll(() => playbackRequests.length).toBe(4);
+    const forward = JSON.parse(playbackRequests[3] ?? '{}');
+    expect(forward.segmentStart).toBe(FORWARD_SEGMENT.start);
+    expect(forward.start).toBe('1970-05-11T22:00:10Z');
+  });
+
+  test('falls back to the newest recorded day when the device day is empty', async ({ page }) => {
+    await installMockEnvironment(page);
+    // The device clock says May 14, but the archive only reaches May 12.
+    const health = healthDocument({
+      checkedAt: '2026-11-30T18:00:00.000Z',
+      skewSeconds: -1784300000,
+    });
+    health.clock.deviceTime = '1970-05-14T00:30:00-07:00';
+    await page.route('**/api/health', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(health),
+      }),
+    );
+
+    await page.goto('/playback');
+    await expect(page.getByRole('gridcell', { name: /12.*has recordings/ })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    await expect(page.locator('.recording-item')).toHaveCount(1);
+    await expect(page.locator('.recording-item').first()).toHaveAttribute('aria-pressed', 'true');
+  });
+
+  test('opens a deep-linked channel and time from an event', async ({ page }) => {
+    const { playbackRequests } = await installMockEnvironment(page);
+
+    await page.goto(
+      '/playback?channel=2&start=1970-05-12T00:10:00.000Z&end=1970-05-12T00:22:21.000Z&autoplay=1',
+    );
+
+    await expect(page.locator('.calendar-month')).toHaveText('May 1970');
+    await expect(page.locator('select[aria-label="Playback channel"]').first()).toHaveValue('2');
+    await expect(page.locator('.transport-clock')).toHaveText('00:10:00');
+    await expect(page.locator('.recording-item').first()).toHaveAttribute('aria-pressed', 'true');
+    await expect.poll(() => playbackRequests.length).toBe(1);
+    expect(JSON.parse(playbackRequests[0] ?? '{}')).toMatchObject({
+      start: '1970-05-12T00:10:00Z',
+      segmentStart: SEGMENT.start,
+      playbackUri: SEGMENT.playbackUri,
+    });
+  });
+
+  test('jumps to the newest recording and recovers from an empty archive', async ({ page }) => {
+    await installMockEnvironment(page);
+
+    await page.goto('/playback');
+    await page.getByRole('button', { name: 'Latest' }).click();
+
+    await expect(page.locator('.calendar-month')).toHaveText('May 1970');
+    await expect(page.locator('.transport-clock')).toHaveText('23:44:22');
+
+    // An empty archive walk ends with a clear next action, not a blank grid.
+    // Reload so the earlier month cache does not answer the new search.
+    await page.route('**/api/recordings/days*', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ days: [], recordType: 'time' }),
+      }),
+    );
+    await page.reload();
+    await expect(page.getByRole('button', { name: 'Latest' })).toBeVisible();
+    await page.getByRole('button', { name: 'Latest' }).click();
+    await expect(page.getByRole('heading', { name: 'No recordings found' })).toBeVisible({
+      timeout: 30_000,
+    });
+    await expect(page.getByRole('button', { name: 'Check again' })).toBeVisible();
+  });
+});
