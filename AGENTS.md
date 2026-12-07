@@ -123,4 +123,6 @@ private paths are intentional.
     branch prefixes, and keep `main` and `develop` for merges only. **Never push**:
     commit locally, report the branch and commit, and let the developer push.
 
+21. **Always use Conventional Commits** for every commit message (`type(scope): summary`).
+
 **Important Note:** Prioritize brevity and concise thinking to preserve token usage.
