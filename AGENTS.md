@@ -118,4 +118,9 @@ private paths are intentional.
     lessons in the phase's progress log or handoff so the next phase starts from
     accurate information, not the old plan.
 
+20. **Follow the Git Flow procedure in `RELEASES.md` for fixes, features, and
+    releases.** Branch from `develop` (or `main` for a hotfix), use the documented
+    branch prefixes, and keep `main` and `develop` for merges only. **Never push**:
+    commit locally, report the branch and commit, and let the developer push.
+
 **Important Note:** Prioritize brevity and concise thinking to preserve token usage.
