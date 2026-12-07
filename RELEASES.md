@@ -40,6 +40,28 @@ Rules:
 - Release and hotfix merges use `--no-ff` so the release boundary is visible.
 - Delete release and hotfix branches after the back-merge.
 
+## Branch protection
+
+Repository rulesets (Settings → Rules → Rulesets) enforce this model. The branch
+rulesets are active and have no bypass actors, so repository administrators are
+bound by them too.
+
+| Ruleset   | Targets              | Rules                                                                                                                                                                                                                                                       |
+| --------- | -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `develop` | `refs/heads/develop` | Require a pull request (0 approvals, resolved threads, squash merges only); require linear history; require the `checks`, `web-e2e`, and `image` status checks with branches up to date; block force pushes and deletion.                                   |
+| `main`    | `refs/heads/main`    | Require a pull request (0 approvals, resolved threads, merge commits only); require the same three status checks with branches up to date; block force pushes and deletion. Linear history is not required because release and hotfix merges use `--no-ff`. |
+| `tags`    | `refs/tags/[0-9]*`   | Restrict creation to the Maintain role; block force updates and deletion.                                                                                                                                                                                   |
+
+`develop` is the repository default branch, so pull requests target it unless a
+different base is chosen. Release and hotfix pull requests must select `main`.
+
+The required check names are the CI job names: `checks` and `web-e2e` from
+`ci.yml`, and `image` from `container.yml`. Renaming a job requires updating the
+ruleset in the same change.
+
+Zero required approvals keeps a single-maintainer repository unblocked. Raise it
+to one and enable stale-approval dismissal if a second reviewer joins.
+
 ## Versioning
 
 - Use SemVer: `MAJOR.MINOR.PATCH`.
@@ -229,9 +251,10 @@ publish a new version.
 
 These are repository settings, not workflow code:
 
-- Protect `main` and `develop`: require a pull request and the CI checks, block
-  force-pushes, and block deletion.
-- Protect SemVer-style tags (`*.*.*`) against updates and deletion.
+- Keep `develop` as the default branch so pull requests target integration work.
+- Protect `main` and `develop` with the rulesets described in
+  [Branch protection](#branch-protection).
+- Protect release tags (`[0-9]*`): restrict creation and deletion.
 - Set the default Actions token to read-only; the publish workflow grants
   `packages: write` itself.
 - Make the GHCR package public, or keep it private and log the Unraid host in
