@@ -70,10 +70,11 @@ starting work.
    and raw ISAPI XML.
 
 8. **Follow the Git Flow procedure in `RELEASES.md` for fixes, features, and
-   releases.** Feel free to create feature, fix, and chore branches from
-   `develop` (or `main` for a hotfix), use the documented branch prefixes, and
-   keep `main` and `develop` for merges only. Commit locally, then **always ask
-   before pushing**. After the push is approved, feel free to open a PR.
+   releases.** **Create a feature, fix, or chore branch from `develop` (or
+   `main` for a hotfix) before editing any file**, use the documented branch
+   prefixes, and keep `main` and `develop` for merges only. Commit locally, then
+   **always ask before pushing**. After the push is approved, feel free to open
+   a PR.
 
 9. **Always use Conventional Commits** for every commit message (`type(scope): summary`).
 
