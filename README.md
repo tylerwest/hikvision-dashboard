@@ -1,4 +1,4 @@
-﻿# ![Hikvision Dashboard icon](assets/icon-32.png) Hikvision Dashboard
+﻿# ![Hikvision Dashboard icon](apps/web/public/icons/icon-32.png) Hikvision Dashboard
 
 [![Build & test](https://github.com/tylerwest/hikvision-dashboard/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/tylerwest/hikvision-dashboard/actions/workflows/ci.yml)
 [![Container](https://github.com/tylerwest/hikvision-dashboard/actions/workflows/container.yml/badge.svg?branch=main)](https://github.com/tylerwest/hikvision-dashboard/actions/workflows/container.yml)
