@@ -21,7 +21,7 @@ first.
 
 - `Repository` is `ghcr.io/tylerwest/hikvision-dashboard:latest`; Unraid's
   update check pulls a newer image when the tag moves.
-- To pin a release, replace `:latest` with a version tag such as `:0.2.0` or a
+- To pin a release, replace `:latest` with a version tag such as `:0.1.0` or a
   digest.
 - The template exposes no NVR address or password. The first-run wizard stores
   them in `/data/config.json`.
