@@ -1,0 +1,89 @@
+﻿name: Container
+
+on:
+  push:
+    branches: [main, develop, 'release/**', 'hotfix/**']
+  pull_request:
+  workflow_call:
+    inputs:
+      push:
+        description: Push the built image to GHCR.
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: container-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/metadata-action@v6
+        id: meta
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=raw,value=latest
+            type=ref,event=tag
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,format=short
+
+      - name: Build for smoke test
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: hikvision-dashboard:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test the container
+        run: |
+          docker run -d --name hikvision-dashboard-ci \
+            -p 3001:3001 -p 1984:1984 -p 8555:8555/tcp -p 8555:8555/udp \
+            -v "${{ github.workspace }}/.data/ci:/data" \
+            hikvision-dashboard:ci
+          for _ in $(seq 1 60); do
+            status=$(docker inspect --format '{{.State.Health.Status}}' hikvision-dashboard-ci || true)
+            [ "$status" = "healthy" ] && break
+            sleep 2
+          done
+          docker inspect --format '{{.State.Health.Status}}' hikvision-dashboard-ci
+          curl -fsS http://127.0.0.1:3001/login > /dev/null
+          curl -fsS http://127.0.0.1:3001/api/setup | grep -q '"required":true'
+
+      - if: always()
+        run: docker logs --tail 100 hikvision-dashboard-ci || true
+
+      - if: always()
+        run: docker rm -f hikvision-dashboard-ci || true
+
+      - name: Log in to GHCR
+        if: ${{ inputs.push }}
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish image
+        if: ${{ inputs.push }}
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          provenance: true
+          sbom: true

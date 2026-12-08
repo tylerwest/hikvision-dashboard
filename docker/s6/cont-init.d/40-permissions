@@ -1,0 +1,11 @@
+#!/bin/sh
+# Match the operator's PUID/PGID, same contract as the old entrypoint.
+# Missing paths are tolerated so a partial image still starts and reports.
+set -eu
+
+PUID="${PUID:-99}"
+PGID="${PGID:-100}"
+
+chown -R "$PUID:$PGID" /data 2>/dev/null || true
+chown -R "$PUID:$PGID" /app/web/.next /app/apps/api 2>/dev/null || true
+chown -R "$PUID:$PGID" /var/log/s6 2>/dev/null || true

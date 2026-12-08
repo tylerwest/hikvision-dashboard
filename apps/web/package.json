@@ -1,0 +1,29 @@
+{
+  "name": "web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "next dev -p 3001",
+    "build": "next build",
+    "start": "next start -p 3001",
+    "typecheck": "tsc --noEmit",
+    "test": "playwright test",
+    "test:ci": "playwright test --project=chromium --no-deps test/proxy.spec.ts test/pwa.spec.ts test/setup.spec.ts test/login.spec.ts test/system.spec.ts test/events.spec.ts test/playback.spec.ts test/configuration.spec.ts test/editors.spec.ts test/mobile.spec.ts test/live-behavior.spec.ts",
+    "test:watch": "playwright test --ui"
+  },
+  "dependencies": {
+    "@tanstack/react-query": "^5.107.1",
+    "hls.js": "^1.7.4",
+    "next": "^16.4.5",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.65.0",
+    "@types/node": "^26.6.6",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "typescript": "5.9.3"
+  }
+}

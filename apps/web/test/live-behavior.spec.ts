@@ -1,0 +1,293 @@
+import { expect, test, type Page } from '@playwright/test';
+import { healthDocument } from './fixtures/health';
+
+const WEB_URL = process.env.WEB_URL ?? 'http://127.0.0.1:3001';
+const WEB_HOST = new URL(WEB_URL).hostname;
+
+const HEALTH_DOC = healthDocument({
+  checkedAt: '2026-11-26T18:00:00.000Z',
+  skewSeconds: -1784300000,
+});
+
+const CHANNELS_DOC = [
+  {
+    id: 1,
+    name: 'Front Door',
+    online: true,
+    streams: { main: 'ch1_main', sub: 'ch1_sub' },
+    snapshotUrl: '/api/channels/1/snapshot',
+  },
+  {
+    id: 2,
+    name: 'Back Door',
+    online: true,
+    streams: { main: 'ch2_main', sub: 'ch2_sub' },
+    snapshotUrl: '/api/channels/2/snapshot',
+  },
+  {
+    id: 3,
+    name: 'Camera 3',
+    online: false,
+    streams: { main: null, sub: null },
+    snapshotUrl: '/api/channels/3/snapshot',
+  },
+  {
+    id: 4,
+    name: 'Camera 4',
+    online: false,
+    streams: { main: null, sub: null },
+    snapshotUrl: '/api/channels/4/snapshot',
+  },
+];
+
+const STREAMS_DOC = {
+  publicBase: WEB_URL,
+  whepPath: '/media/webrtc',
+  msePath: '/media/stream.mp4',
+  hlsPath: '/media/stream.m3u8',
+};
+
+async function installMockBrowserEnvironment(page: Page) {
+  await page.clock.install();
+
+  await page.addInitScript(() => {
+    // Allow tests to toggle visibilityState deterministically without losing focus.
+    let hidden = false;
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      get: () => (hidden ? 'hidden' : 'visible'),
+    });
+    (window as unknown as { __setHidden: (next: boolean) => void }).__setHidden = (
+      next: boolean,
+    ) => {
+      hidden = next;
+      document.dispatchEvent(new Event('visibilitychange'));
+    };
+
+    class MockRTCPeerConnection extends EventTarget {
+      iceGatheringState: RTCIceGatheringState = 'complete';
+      connectionState: RTCPeerConnectionState = 'new';
+      localDescription: RTCSessionDescription | null = null;
+      ontrack: ((event: RTCTrackEvent) => void) | null = null;
+      onconnectionstatechange: (() => void) | null = null;
+
+      addTransceiver() {
+        return {} as RTCRtpTransceiver;
+      }
+
+      async createOffer() {
+        return { type: 'offer' as const, sdp: 'v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\n' };
+      }
+
+      async setLocalDescription(desc: RTCSessionDescriptionInit) {
+        this.localDescription = desc as RTCSessionDescription;
+      }
+
+      async setRemoteDescription() {
+        const canvas = document.createElement('canvas');
+        canvas.width = 64;
+        canvas.height = 36;
+        const ctx = canvas.getContext('2d');
+        ctx?.fillRect(0, 0, 64, 36);
+        const stream = canvas.captureStream(10);
+        const track = stream.getVideoTracks()[0];
+        if (track && this.ontrack) {
+          this.ontrack({ track, streams: [stream] } as unknown as RTCTrackEvent);
+        }
+        this.connectionState = 'connected';
+        this.onconnectionstatechange?.();
+        this.dispatchEvent(new Event('connectionstatechange'));
+      }
+
+      close() {
+        this.connectionState = 'closed';
+      }
+    }
+
+    (window as unknown as { RTCPeerConnection: typeof RTCPeerConnection }).RTCPeerConnection =
+      MockRTCPeerConnection as unknown as typeof RTCPeerConnection;
+  });
+
+  await page.context().addCookies([
+    {
+      name: 'sid',
+      value: 'mock-session-id',
+      domain: WEB_HOST,
+      path: '/',
+      httpOnly: true,
+      sameSite: 'Lax',
+    },
+  ]);
+
+  await page.route('**/api/session', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        user: { name: 'admin' },
+        csrfToken: 'mock-csrf',
+        expiresAt: '2026-11-27T18:00:00.000Z',
+      }),
+    }),
+  );
+  await page.route('**/api/health', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify(HEALTH_DOC),
+    }),
+  );
+  await page.route('**/api/channels', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify(CHANNELS_DOC),
+    }),
+  );
+  await page.route('**/api/streams', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify(STREAMS_DOC),
+    }),
+  );
+}
+
+test.describe('Live UI behaviors (mocked media)', () => {
+  // Everything here is mocked, including the session. Start from an empty
+  // cookie jar so the suite never depends on (or spends) a device login.
+  test.use({ storageState: { cookies: [], origins: [] } });
+
+  test.skip(
+    ({ browserName }) => browserName !== 'chromium',
+    'Mocked player checks run on Chromium',
+  );
+
+  test('supports grid layouts, stop/start, idle teardown/resume, and snapshot error toast', async ({
+    page,
+  }) => {
+    await installMockBrowserEnvironment(page);
+
+    await page.route('**/media/webrtc*', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/sdp',
+        body: 'v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\n',
+      }),
+    );
+    await page.route('**/api/channels/1/snapshot*', (route) =>
+      route.fulfill({
+        status: 502,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'snapshot_unavailable' }),
+      }),
+    );
+
+    await page.goto('/');
+
+    const tile1 = page.locator('[data-channel-id="1"]');
+    const tile2 = page.locator('[data-channel-id="2"]');
+    const tile3 = page.locator('[data-channel-id="3"]');
+    const tile4 = page.locator('[data-channel-id="4"]');
+
+    await expect(tile1).toHaveAttribute('data-state', 'playing');
+    await expect(tile2).toHaveAttribute('data-state', 'playing');
+    await expect(tile3).toHaveAttribute('data-state', 'offline');
+    await expect(tile4).toHaveAttribute('data-state', 'offline');
+    await expect(tile3.locator('video')).toHaveCount(0);
+
+    // The health strip reports storage state and channels. Device identity is
+    // deliberately not asserted against a specific real device.
+    const strip = page.locator('.health-strip');
+    await expect(strip).toContainText('GB used');
+    await expect(strip).toContainText('2 / 4 online');
+    await expect(strip).not.toContainText('Clock');
+    await expect(strip).not.toContainText('Compared with the server');
+    await expect(strip).not.toContainText('placeholder');
+    await expect(strip.locator('.health-warning')).toHaveCount(1);
+
+    // Grid layout switching: 1x1 renders only the focused tile; 2x2 restores all 4.
+    await page.getByRole('button', { name: '1×1' }).click();
+    await expect(tile1).toBeVisible();
+    await expect(tile2).toHaveCount(0);
+    await page.getByRole('button', { name: '3×3' }).click();
+    await expect(page.locator('.grid-empty')).toHaveCount(5);
+    await page.getByRole('button', { name: '2×2' }).click();
+    await expect(tile2).toBeVisible();
+
+    // Snapshot failure shows an error toast without breaking the playing tile.
+    await tile1.getByRole('button', { name: 'Snapshot' }).click();
+    await expect(page.getByRole('status')).toContainText('Snapshot failed with HTTP 502');
+    await expect(tile1).toHaveAttribute('data-state', 'playing');
+
+    // Stop releases the tile; Start re-attaches it.
+    await tile1.getByRole('button', { name: 'Stop' }).click();
+    await expect(tile1).toHaveAttribute('data-state', 'stopped');
+    await tile1.getByRole('button', { name: 'Start' }).first().click();
+    await expect(tile1).toHaveAttribute('data-state', 'playing');
+
+    // Hiding the tab for 30 s tears down active tiles; returning resumes them.
+    await page.evaluate(() =>
+      (window as unknown as { __setHidden: (next: boolean) => void }).__setHidden(true),
+    );
+    await page.clock.runFor(29_500);
+    await expect(tile1).toHaveAttribute('data-state', 'playing');
+    await page.clock.runFor(1_000);
+    await expect(tile1).toHaveAttribute('data-state', 'paused');
+    await expect(tile2).toHaveAttribute('data-state', 'paused');
+    await expect(tile3).toHaveAttribute('data-state', 'offline');
+
+    await page.evaluate(() =>
+      (window as unknown as { __setHidden: (next: boolean) => void }).__setHidden(false),
+    );
+    await expect(tile1).toHaveAttribute('data-state', 'playing');
+    await expect(tile2).toHaveAttribute('data-state', 'playing');
+  });
+
+  test('backs off 1/2/4/8/16/30 s for 6 attempts and recovers on manual Retry', async ({
+    page,
+  }) => {
+    await installMockBrowserEnvironment(page);
+
+    let failMedia = true;
+    await page.route('**/media/webrtc*', (route) => {
+      if (failMedia) {
+        return route.fulfill({ status: 503, body: 'unavailable' });
+      }
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/sdp',
+        body: 'v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\n',
+      });
+    });
+    await page.route('**/media/stream.mp4*', (route) =>
+      route.fulfill({ status: 503, body: 'unavailable' }),
+    );
+    await page.route('**/media/stream.m3u8*', (route) =>
+      route.fulfill({ status: 503, body: 'unavailable' }),
+    );
+
+    await page.goto('/');
+
+    const tile1 = page.locator('[data-channel-id="1"]');
+    await expect(tile1).toContainText('Reconnecting in 1 s');
+    await page.clock.runFor(1_100);
+    await expect(tile1).toContainText('Reconnecting in 2 s');
+    await page.clock.runFor(2_100);
+    await expect(tile1).toContainText('Reconnecting in 4 s');
+    await page.clock.runFor(4_100);
+    await expect(tile1).toContainText('Reconnecting in 8 s');
+    await page.clock.runFor(8_100);
+    await expect(tile1).toContainText('Reconnecting in 16 s');
+    await page.clock.runFor(16_100);
+    await expect(tile1).toContainText('Reconnecting in 30 s');
+    await page.clock.runFor(30_100);
+
+    await expect(tile1).toHaveAttribute('data-state', 'error');
+    await expect(tile1.getByRole('button', { name: 'Retry' }).first()).toBeVisible();
+
+    failMedia = false;
+    await tile1.getByRole('button', { name: 'Retry' }).first().click();
+    await expect(tile1).toHaveAttribute('data-state', 'playing');
+  });
+});

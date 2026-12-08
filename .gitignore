@@ -1,0 +1,66 @@
+# Private engineering archive - never publish
+/private/
+
+# Defense in depth: private docs and research must never come back
+/docs/
+/implementation/
+/research/
+
+# Credentials and local runtime data
+.env
+.env.*
+!.env.example
+.data/
+**/.data/
+.auth/
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Node
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+
+# Next.js
+.next/
+next-env.d.ts
+
+# Playwright
+test-results/
+playwright-report/
+blob-report/
+
+# Browser captures (HAR files contain cookies and session tokens)
+*.har
+capture.json
+
+# Local tooling caches
+.eslintcache
+.pnpm-store/
+.turbo/
+
+# OS/editor noise
+.DS_Store
+Thumbs.db
+*.log
+.vscode/
+.idea/
+*.swp
+
+# Scratch and merge leftovers
+*.orig
+*.rej
+*.bak
+*.tmp
+
+# Local database files
+*.db
+*.sqlite
+*.sqlite3
+
+# Runtime state if written outside .data
+/audit.jsonl
+/session-secret

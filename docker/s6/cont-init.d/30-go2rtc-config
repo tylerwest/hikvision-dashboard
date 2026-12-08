@@ -1,0 +1,5 @@
+#!/command/with-contenv sh
+# Create /data/go2rtc.yaml on first start and apply optional WebRTC candidates.
+set -eu
+
+node /app/docker/render-go2rtc.mjs "${GO2RTC_CONFIG:-/data/go2rtc.yaml}"

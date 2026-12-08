@@ -1,0 +1,567 @@
+import { expect, test, type Page } from '@playwright/test';
+import { healthDocument } from './fixtures/health';
+
+const WEB_URL = process.env.WEB_URL ?? 'http://127.0.0.1:3001';
+const WEB_HOST = new URL(WEB_URL).hostname;
+
+const HEALTH_DOC = healthDocument();
+
+const INFO_DOC = {
+  deviceName: 'Network Video Recorder',
+  model: 'TEST-NVR-MODEL',
+  firmware: 'TEST-FIRMWARE',
+  firmwareReleasedDate: 'build YYYYMMDD',
+  encoder: 'TEST-ENCODER',
+  encoderReleasedDate: 'build TEST-ENCODER-DATE',
+  deviceType: 'IPC',
+  serialNumber: 'TEST-SERIAL-0000',
+  macAddress: '02:00:00:00:00:00',
+  address: '192.0.2.10',
+  uptimeSeconds: 11_319_632,
+  cpu: { description: 'ARMv7 Processor rev 1 (v7l)', utilization: 3 },
+  memory: { description: 'DDR Memory', usageMb: 158.554688, availableMb: 11.324219 },
+};
+
+const TIME_DOC = {
+  timeMode: 'NTP',
+  localTime: '1970-05-12T00:23:18-07:00',
+  timeZone: 'CST+7:00:00',
+  serverTime: '2026-12-01T12:00:00.000Z',
+  skewSeconds: -1_795_812_000,
+  ok: false,
+  ntpServers: [],
+  ntpConfigured: false,
+  recommendedNtp: { hostName: 'pool.ntp.org', portNo: 123 },
+};
+
+const NETWORK_DOC = {
+  ipAddress: '192.0.2.10',
+  subnetMask: '255.255.255.0',
+  gateway: '192.0.2.254',
+  primaryDns: '192.0.2.53',
+  secondaryDns: '0.0.0.0',
+  addressingType: 'dynamic',
+  macAddress: '02:00:00:00:00:00',
+  upnpEnabled: true,
+};
+
+const STORAGE_DOC = {
+  hdd: [
+    {
+      id: 1,
+      name: 'hdda',
+      status: 'ok',
+      type: 'SATA',
+      capacityMb: 953869,
+      freeMb: 0,
+      property: 'RW',
+      smart: {
+        temperatureC: 37,
+        powerOnDays: 890,
+        selfEvaluation: 'ok',
+        overallEvaluation: 'functional',
+        selfTestStatus: 'not_tested',
+      },
+    },
+  ],
+  workMode: 'quota',
+  rolling: true,
+  capacityMb: 953869,
+  freeMb: 0,
+  usedMb: 953869,
+  freeKnown: false,
+  ok: true,
+};
+
+const USERS_DOC = [{ id: 1, userName: 'admin', userLevel: 'Administrator', inherent: true }];
+
+const WARNINGS_DOC = [
+  {
+    id: 'ntp',
+    severity: 'warn',
+    message: 'The device is in NTP mode but no NTP server is configured.',
+    href: '/system/time',
+  },
+  {
+    id: 'upnp',
+    severity: 'warn',
+    message: 'UPnP is enabled. Disable it unless the device must map its own ports.',
+    href: '/system/network',
+  },
+  { id: 'offline', severity: 'info', message: '2 channels offline.', href: '/channels' },
+];
+
+const TIMEZONES_DOC = [
+  {
+    id: 'America/Edmonton',
+    group: 'North America',
+    label: 'America/Edmonton',
+    token: 'CST+6:00:00',
+  },
+  { id: 'UTC', group: 'UTC', label: 'UTC', token: 'UTC+0:00:00' },
+];
+
+const CHANNELS_DOC = [
+  {
+    id: 1,
+    name: 'Front Door',
+    online: true,
+    sourceIp: '192.0.2.6',
+    streams: { main: 'ch1_main', sub: 'ch1_sub' },
+    streamParams: {
+      main: { codec: 'H.264', width: 2560, height: 1440, bitrateKbps: 4096, frameRate: null },
+      sub: { codec: 'H.264', width: 640, height: 480, bitrateKbps: 512, frameRate: null },
+    },
+    snapshotUrl: '/api/channels/1/snapshot',
+  },
+  {
+    id: 2,
+    name: 'Back Door',
+    online: true,
+    sourceIp: '192.0.2.3',
+    streams: { main: 'ch2_main', sub: 'ch2_sub' },
+    streamParams: {
+      main: { codec: 'H.264', width: 2560, height: 1440, bitrateKbps: 4096, frameRate: null },
+      sub: { codec: 'H.264', width: 640, height: 480, bitrateKbps: 512, frameRate: null },
+    },
+    snapshotUrl: '/api/channels/2/snapshot',
+  },
+  {
+    id: 3,
+    name: 'Camera 3',
+    online: false,
+    sourceIp: '192.0.2.4',
+    streams: { main: null, sub: null },
+    streamParams: { main: null, sub: null },
+    snapshotUrl: '/api/channels/3/snapshot',
+  },
+  {
+    id: 4,
+    name: 'Camera 4',
+    online: false,
+    sourceIp: '192.0.2.5',
+    streams: { main: null, sub: null },
+    streamParams: { main: null, sub: null },
+    snapshotUrl: '/api/channels/4/snapshot',
+  },
+];
+
+async function installSystemMocks(page: Page) {
+  await page.context().addCookies([
+    {
+      name: 'sid',
+      value: 'mock-session-id',
+      domain: WEB_HOST,
+      path: '/',
+      httpOnly: true,
+      sameSite: 'Lax',
+    },
+  ]);
+
+  await page.route('**/api/session', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        user: { name: 'admin' },
+        csrfToken: 'mock-csrf',
+        expiresAt: '2026-12-02T12:00:00.000Z',
+      }),
+    }),
+  );
+  await page.route('**/api/health', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify(HEALTH_DOC),
+    }),
+  );
+  await page.route('**/api/channels', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify(CHANNELS_DOC),
+    }),
+  );
+  await page.route('**/api/streams', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        publicBase: WEB_URL,
+        whepPath: '/media/webrtc',
+        msePath: '/media/stream.mp4',
+        hlsPath: '/media/stream.m3u8',
+      }),
+    }),
+  );
+  await page.route('**/api/system/info', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify(INFO_DOC),
+    }),
+  );
+  await page.route('**/api/system/time', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify(TIME_DOC),
+    }),
+  );
+  await page.route('**/api/system/timezones', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify(TIMEZONES_DOC),
+    }),
+  );
+  await page.route('**/api/system/network', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify(NETWORK_DOC),
+    }),
+  );
+  await page.route('**/api/system/storage', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify(STORAGE_DOC),
+    }),
+  );
+  await page.route('**/api/system/users', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify(USERS_DOC),
+    }),
+  );
+  await page.route('**/api/warnings', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify(WARNINGS_DOC),
+    }),
+  );
+}
+
+test.describe('Read-only system pages (mocked device)', () => {
+  test.use({ storageState: { cookies: [], origins: [] } });
+
+  test.skip(
+    ({ browserName }) => browserName !== 'chromium',
+    'Mocked system checks run on Chromium',
+  );
+
+  test('renders system, time, network, storage, channels, and users for an admin', async ({
+    page,
+  }) => {
+    await installSystemMocks(page);
+
+    await page.goto('/system');
+    await expect(page.getByRole('heading', { name: 'System', level: 1 })).toBeVisible();
+    await expect(page.locator('.freshness').first()).toContainText('Checked');
+    await expect(page.getByText('TEST-NVR-MODEL').first()).toBeVisible();
+    await expect(page.getByText('TEST-FIRMWARE').first()).toBeVisible();
+    await expect(page.getByText('TEST-SERIAL-0000')).toBeVisible();
+    await expect(page.getByText('02:00:00:00:00:00')).toBeVisible();
+    await expect(page.getByText('3%')).toBeVisible();
+    await expect(page.getByText('131d 0h').first()).toBeVisible();
+    await expect(page.locator('.warning-item')).toHaveCount(3);
+    await expect(page.getByText('UPnP is enabled.')).toBeVisible();
+    await expect(page.getByText('2 channels offline.')).toBeVisible();
+    await expect(page.getByText('no NTP server is configured')).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'System pages' })).toHaveCount(0);
+
+    await page.getByRole('link', { name: 'Time', exact: true }).click();
+    await expect(page.getByRole('heading', { name: 'Time', level: 1 })).toBeVisible();
+    await expect(page.locator('.freshness').first()).toContainText('Checked');
+    await expect(page.getByText('1970-05-12 00:23:18 (UTC-07:00)')).toBeVisible();
+    await expect(page.getByText('NTP', { exact: true })).toBeVisible();
+    await expect(page.getByText('CST+7:00:00').first()).toBeVisible();
+    await expect(page.getByText('Not configured')).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'NTP server' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Time zone' })).toBeVisible();
+    await expect(page.locator('.warning-item')).toHaveCount(3);
+
+    await page.goto('/system/network');
+    await expect(page.getByRole('heading', { name: 'Network', level: 1 })).toBeVisible();
+    await expect(page.locator('.freshness').first()).toContainText('Checked');
+    await expect(page.getByText('192.0.2.10')).toBeVisible();
+    await expect(page.getByText('255.255.255.0')).toBeVisible();
+    await expect(page.getByText('192.0.2.254')).toBeVisible();
+    await expect(page.getByText('192.0.2.53')).toBeVisible();
+    await expect(page.getByText('Not configured')).toBeVisible();
+    await expect(page.getByTestId('dns-missing')).toHaveCount(0);
+    await expect(page.getByText('02:00:00:00:00:00')).toBeVisible();
+    await expect(page.getByText('Enabled', { exact: true })).toBeVisible();
+    await expect(page.locator('.warning-callout')).toContainText('UPnP is enabled.');
+    await expect(page.getByRole('heading', { name: 'HTTPS' })).toHaveCount(0);
+
+    await page.goto('/system/storage');
+    await expect(page.getByRole('heading', { name: 'Storage', level: 1 })).toBeVisible();
+    await expect(page.locator('.freshness').first()).toContainText('Checked');
+    await expect(page.getByText('953,869 MB (931.5 GB)').first()).toBeVisible();
+    await expect(
+      page.getByText('Old recordings are overwritten automatically when the disk fills'),
+    ).toBeVisible();
+    await expect(page.getByText('Healthy', { exact: true })).toBeVisible();
+    await expect(
+      page.getByText('functional · 37 °C · 890 days on · self-test not tested'),
+    ).toBeVisible();
+    await expect(page.getByText('quota')).toBeVisible();
+    await expect(page.getByRole('cell', { name: 'hdda' })).toBeVisible();
+
+    await page.goto('/channels');
+    await expect(page.getByRole('heading', { name: 'Channels', level: 1 })).toBeVisible();
+    await expect(page.locator('.freshness').first()).toContainText('Checked');
+    await expect(page.locator('.channel-card')).toHaveCount(4);
+    await expect(page.getByText('H.264 2560×1440 · 4096 kbps')).toHaveCount(2);
+    await expect(page.getByText('192.0.2.6')).toBeVisible();
+    await expect(page.getByRole('link', { name: 'Open snapshot' })).toHaveCount(2);
+    await expect(page.locator('.channel-card-offline')).toHaveCount(2);
+
+    await page.goto('/system/users');
+    await expect(page.getByRole('heading', { name: 'Users', level: 1 })).toBeVisible();
+    await expect(page.locator('.freshness').first()).toContainText('Checked');
+    await expect(page.getByRole('cell', { name: 'admin', exact: true })).toBeVisible();
+    await expect(page.getByRole('cell', { name: 'Administrator', exact: true })).toBeVisible();
+
+    // Read-only pages stay clean of write controls.
+    for (const route of ['/system', '/system/storage', '/system/users']) {
+      await page.goto(route);
+      await expect(page.locator('form')).toHaveCount(0);
+      await expect(
+        page.getByRole('button', { name: /save|apply|edit|delete|disable upnp|reboot/i }),
+      ).toHaveCount(0);
+    }
+
+    await page.goto('/system/time');
+    await expect(page.getByRole('heading', { name: 'Set device clock' })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Fix 1970 clock now' })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Save time zone' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Save NTP server' })).toBeVisible();
+
+    await page.goto('/channels');
+    await expect(page.getByRole('button', { name: 'Edit channel' })).toHaveCount(4);
+  });
+
+  test('uses the same buttons on online and offline channel cards', async ({ page }) => {
+    await installSystemMocks(page);
+    await page.goto('/channels');
+
+    const cards = page.locator('.channel-card');
+    await expect(cards).toHaveCount(4);
+
+    const onlineCard = cards.filter({ hasText: 'Front Door' });
+    const offlineCard = cards.filter({ hasText: 'Camera 3' });
+
+    const snapshot = onlineCard.getByRole('link', { name: 'Open snapshot' });
+    await expect(snapshot).toHaveAttribute('target', '_blank');
+    await expect(snapshot).toHaveAttribute('rel', 'noreferrer');
+
+    await expect(offlineCard.getByRole('button', { name: 'Open snapshot' })).toBeDisabled();
+    await expect(offlineCard.getByRole('button', { name: 'Edit channel' })).toBeDisabled();
+    await expect(offlineCard.getByRole('button', { name: 'Open live view' })).toBeDisabled();
+    await expect(page.getByText('Offline channels have no snapshot.')).toHaveCount(0);
+  });
+
+  test('opens the focused channel in the live grid', async ({ page }) => {
+    await installSystemMocks(page);
+    await page.goto('/channels');
+
+    await page
+      .locator('.channel-card', { hasText: 'Back Door' })
+      .getByRole('link', { name: 'Open live view' })
+      .click();
+
+    await expect(page).toHaveURL(/\/\?channel=2$/);
+    await expect(page.locator('.video-tile.tile-focused')).toHaveAttribute('data-channel-id', '2');
+  });
+
+  test('stays usable with an unavailable device and no warnings feed', async ({ page }) => {
+    await installSystemMocks(page);
+    await page.route('**/api/system/info', (route) =>
+      route.fulfill({
+        status: 502,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'device_unreachable' }),
+      }),
+    );
+    await page.route('**/api/warnings', (route) =>
+      route.fulfill({
+        status: 502,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'device_unreachable' }),
+      }),
+    );
+
+    await page.goto('/system');
+    await expect(page.getByRole('heading', { name: 'System', level: 1 })).toBeVisible();
+    await expect(
+      page.getByRole('heading', { name: 'System information unavailable' }),
+    ).toBeVisible();
+    await expect(page.getByText(/Warnings are unavailable/)).toBeVisible();
+    await expect(page.getByRole('link', { name: 'Time', exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Try again' })).toBeVisible();
+  });
+
+  test('shows serial, MAC, and device address on the system card', async ({ page }) => {
+    await installSystemMocks(page);
+
+    await page.goto('/system');
+    await expect(page.getByRole('heading', { name: 'System', level: 1 })).toBeVisible();
+    await expect(page.getByText('TEST-SERIAL-0000')).toBeVisible();
+    await expect(page.getByText('02:00:00:00:00:00')).toBeVisible();
+    await expect(page.getByText('192.0.2.10')).toBeVisible();
+  });
+
+  test('separates a dead media plane from a dead NVR', async ({ page }) => {
+    await installSystemMocks(page);
+    await page.route('**/api/health', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(
+          healthDocument({
+            media: { reachable: false, checkedAt: '2026-12-01T12:00:00.000Z' },
+          }),
+        ),
+      }),
+    );
+
+    await page.goto('/system');
+
+    await expect(page.locator('.connection-label')).toHaveText('Media offline');
+    await expect(page.getByRole('status')).toContainText(
+      'The media server is unreachable. Live and playback video will not play.',
+    );
+  });
+
+  test('shows the clock warning from the warnings feed', async ({ page }) => {
+    await installSystemMocks(page);
+    await page.route('**/api/warnings', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify([
+          {
+            id: 'clock',
+            severity: 'warn',
+            message: 'The device clock is off by 305 seconds.',
+            href: '/system/time',
+          },
+        ]),
+      }),
+    );
+
+    await page.goto('/system');
+
+    await expect(page.locator('.warning-item')).toContainText(
+      'The device clock is off by 305 seconds.',
+    );
+    await expect(page.getByRole('link', { name: 'Review' })).toHaveAttribute(
+      'href',
+      '/system/time',
+    );
+  });
+
+  test('reports a degraded device and a failed API without the same label', async ({ page }) => {
+    await installSystemMocks(page);
+    await page.route('**/api/health', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(healthDocument({ degraded: true, warnings: ['deviceInfo'] })),
+      }),
+    );
+    await page.goto('/system');
+    await expect(page.locator('.connection-label')).toHaveText('Device offline');
+
+    await page.route('**/api/health', (route) =>
+      route.fulfill({ status: 500, contentType: 'application/json', body: '{}' }),
+    );
+    await page.reload();
+    await expect(page.locator('.connection-label')).toHaveText('API error');
+    await expect(page.getByRole('status')).toContainText('Check the container log.');
+  });
+
+  test('says some checks failed when a non-core probe fails', async ({ page }) => {
+    await installSystemMocks(page);
+    await page.route('**/api/health', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(healthDocument({ warnings: ['storage'] })),
+      }),
+    );
+
+    await page.goto('/system');
+
+    await expect(page.locator('.connection-label')).toHaveText('Some checks failed');
+    await expect(page.getByRole('status')).toContainText('storage');
+  });
+
+  test('shows when the view was last checked', async ({ page }) => {
+    await installSystemMocks(page);
+
+    await page.goto('/system');
+
+    await expect(page.locator('.freshness')).toContainText('Checked');
+    await expect(page.locator('.freshness')).not.toContainText('Stale');
+  });
+
+  test('dismisses one warning across reloads and reappears when it changes', async ({ page }) => {
+    await installSystemMocks(page);
+    await page.goto('/system');
+
+    await expect(page.locator('.warning-item')).toHaveCount(3);
+    await page.getByRole('button', { name: /Dismiss warning: UPnP is enabled/ }).click();
+    await expect(page.locator('.warning-item')).toHaveCount(2);
+
+    await page.reload();
+    await expect(page.locator('.warning-item')).toHaveCount(2);
+
+    // The same id with a new message is a new warning, not the dismissed one.
+    await page.unroute('**/api/warnings');
+    await page.route('**/api/warnings', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify([
+          ...WARNINGS_DOC.filter((warning) => warning.id !== 'upnp'),
+          {
+            id: 'upnp',
+            severity: 'warn',
+            message: 'UPnP was re-enabled on the device.',
+            href: '/system/network',
+          },
+        ]),
+      }),
+    );
+    await page.reload();
+    await expect(page.getByText('UPnP was re-enabled on the device.')).toBeVisible();
+  });
+
+  test('says when the device reports no DNS server', async ({ page }) => {
+    await installSystemMocks(page);
+    await page.unroute('**/api/system/network');
+    await page.route('**/api/system/network', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          ...NETWORK_DOC,
+          primaryDns: '0.0.0.0',
+          secondaryDns: '0.0.0.0',
+        }),
+      }),
+    );
+
+    await page.goto('/system/network');
+
+    await expect(page.getByText('Not configured')).toHaveCount(2);
+    await expect(page.getByTestId('dns-missing')).toContainText('pool.ntp.org cannot resolve');
+  });
+});

@@ -1,0 +1,72 @@
+/** Mirrors the recording and export contracts. */
+
+export interface RecordingDaysDocument {
+  days: number[];
+  recordType: string;
+}
+
+export interface RecordingItem {
+  channel: number;
+  trackId: number;
+  start: string;
+  end: string;
+  codec: string;
+  /** Device playback URI. It never contains credentials. */
+  playbackUri: string;
+  name: string | null;
+  size: number | null;
+}
+
+export interface RecordingsDocument {
+  items: RecordingItem[];
+  window?: { start: string; end: string };
+  cursor: null;
+}
+
+export interface PlaybackSession {
+  stream: string;
+  channel: number;
+  start: string;
+  end: string;
+  createdAt: string;
+  /** Same-origin fragmented MP4 used when recorded RTSP is unavailable. */
+  mediaPath?: string;
+}
+
+export type ExportStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'canceled';
+
+export interface ExportJob {
+  id: string;
+  channel: number;
+  start: string;
+  end: string;
+  format: 'mp4';
+  status: ExportStatus;
+  progress: number;
+  bytes: number | null;
+  error: string | null;
+  createdAt: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+}
+
+export function recordingDurationSeconds(item: RecordingItem): number {
+  const start = Date.parse(item.start);
+  const end = Date.parse(item.end);
+  return Number.isNaN(start) || Number.isNaN(end) ? 0 : Math.max(0, (end - start) / 1_000);
+}
+
+export function recordingLabel(item: RecordingItem): string {
+  const start = item.start.slice(11, 19);
+  const end = item.end.slice(11, 19);
+  return `CH ${item.channel} · ${start}–${end}`;
+}
+
+export function isTerminalExport(status: ExportStatus): boolean {
+  return status === 'succeeded' || status === 'failed' || status === 'canceled';
+}
+
+export function exportFilename(job: ExportJob): string {
+  const stamp = job.start.replace(/[:]/g, '').replace(/-/g, '');
+  return `channel${job.channel}_${stamp}.mp4`;
+}

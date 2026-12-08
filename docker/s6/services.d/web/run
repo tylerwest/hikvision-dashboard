@@ -1,0 +1,12 @@
+#!/command/with-contenv sh
+set -eu
+
+export PATH="/usr/local/bin:/usr/bin:/bin:/command:${PATH:-}"
+export PORT="${WEB_PORT:-3001}"
+export HOSTNAME=0.0.0.0
+
+cd /app
+exec 2>&1
+exec /bin/sh /app/docker/s6/backoff-run web \
+  s6-setuidgid "${PUID:-99}:${PGID:-100}" \
+  node web/apps/web/server.js

@@ -1,0 +1,13 @@
+node_modules/
+dist/
+.next/
+coverage/
+.data/
+pnpm-lock.yaml
+/README.md
+private/
+implementation/
+research/
+*.xml
+*.bin
+*.csv

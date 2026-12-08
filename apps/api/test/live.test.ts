@@ -1,0 +1,117 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { AppConfig } from '../src/config.js';
+import type { ChannelInfo, ChannelService } from '../src/lib/channels.js';
+import type { Go2RtcClient } from '../src/lib/go2rtc.js';
+import { LiveStreamsService } from '../src/lib/live.js';
+
+const CONFIG = {
+  NVR_HOST: '192.0.2.10',
+  NVR_USER: 'admin',
+  NVR_PASS: 'not-a-real-password',
+  NVR_RTSP_PORT: 554,
+} as AppConfig;
+
+const CHANNEL = {
+  id: 1,
+  name: 'Front',
+  online: true,
+  sourceIp: '192.0.2.6',
+  streamIds: [101, 102],
+  streams: { main: 'ch1_main', sub: 'ch1_sub' },
+  streamParams: {},
+  snapshotUrl: '/ISAPI/Streaming/channels/101/picture',
+} as unknown as ChannelInfo;
+
+function buildService(sync: () => Promise<unknown>) {
+  const channels = {
+    list: vi.fn().mockResolvedValue([CHANNEL]),
+  } as unknown as ChannelService;
+  const go2rtc = {
+    syncStreams: vi.fn(sync),
+  } as unknown as Go2RtcClient;
+  const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn() };
+  const service = new LiveStreamsService({
+    channels,
+    go2rtc,
+    config: CONFIG,
+    logger,
+    intervalMs: 300_000,
+    retryBaseMs: 2_000,
+    retryMaxMs: 60_000,
+  });
+  return { service, go2rtc, logger };
+}
+
+describe('LiveStreamsService retry loop', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('syncs immediately, then on the steady interval after success', async () => {
+    const { service, go2rtc } = buildService(() => Promise.resolve({}));
+
+    service.startPeriodic();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(go2rtc.syncStreams).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(299_999);
+    expect(go2rtc.syncStreams).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(go2rtc.syncStreams).toHaveBeenCalledTimes(2);
+
+    service.stopPeriodic();
+  });
+
+  it('retries failures with exponential backoff and caps the delay', async () => {
+    const sync = vi.fn().mockRejectedValue(new Error('go2rtc down'));
+    const { service, logger } = buildService(sync);
+
+    service.startPeriodic();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sync).toHaveBeenCalledTimes(1);
+    expect(logger.warn).toHaveBeenLastCalledWith(
+      { reason: 'go2rtc down', retryInMs: 2_000 },
+      'go2rtc sync failed; retrying',
+    );
+
+    await vi.advanceTimersByTimeAsync(1_999);
+    expect(sync).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(sync).toHaveBeenCalledTimes(2);
+
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(sync).toHaveBeenCalledTimes(3);
+    expect(logger.warn).toHaveBeenLastCalledWith(
+      { reason: 'go2rtc down', retryInMs: 8_000 },
+      'go2rtc sync failed; retrying',
+    );
+
+    // Further failures grow but never exceed the 60 s cap.
+    for (let i = 0; i < 6; i += 1) {
+      await vi.advanceTimersByTimeAsync(60_000);
+    }
+    expect(logger.warn).toHaveBeenLastCalledWith(
+      { reason: 'go2rtc down', retryInMs: 60_000 },
+      'go2rtc sync failed; retrying',
+    );
+
+    service.stopPeriodic();
+  });
+
+  it('stops scheduling once stopPeriodic is called', async () => {
+    const { service, go2rtc } = buildService(() => Promise.resolve({}));
+
+    service.startPeriodic();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(go2rtc.syncStreams).toHaveBeenCalledTimes(1);
+
+    service.stopPeriodic();
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(go2rtc.syncStreams).toHaveBeenCalledTimes(1);
+  });
+});
