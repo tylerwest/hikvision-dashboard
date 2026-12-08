@@ -48,7 +48,8 @@ the Fastify service so cookies and CSRF stay same-origin:
 - `API_ORIGIN` (default `http://127.0.0.1:3000` in the container; local dev
   defaults to `http://localhost:3000`) is read by `proxy.ts` at request time
   for the `/api/*` rewrite.
-- `NEXT_PUBLIC_APP_VERSION` overrides the footer version (default `0.1.0`).
+- `NEXT_PUBLIC_APP_VERSION` overrides the footer version (default is the
+  `apps/web/package.json` version, inlined at build time).
 
 `pnpm dev` starts the API and web app together.
 
