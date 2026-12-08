@@ -13,7 +13,7 @@
   <Category>HomeAutomation: Tools:</Category>
   <WebUI>http://[IP]:[PORT:3001]/</WebUI>
   <TemplateURL/>
-  <Icon/>
+  <Icon>https://raw.githubusercontent.com/tylerwest/hikvision-dashboard/main/deploy/unraid/icon.png</Icon>
   <!-- The image is published to GitHub Container Registry by CI. The package
        must be public, or the Unraid host must log in to ghcr.io first. -->
   <ExtraParams/>

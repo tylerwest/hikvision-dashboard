@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Hikvision Dashboard">
-  <rect width="64" height="64" rx="12" fill="#0f172a" />
+  <rect width="64" height="64" rx="12" fill="#0b1120" />
   <rect x="10" y="22" width="28" height="20" rx="4" fill="#38bdf8" />
   <path d="M42 28l12-6v20l-12-6v-8Z" fill="#0ea5e9" />
 </svg>
