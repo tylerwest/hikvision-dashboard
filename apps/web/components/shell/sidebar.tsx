@@ -26,9 +26,7 @@ export function Sidebar() {
   return (
     <aside className="sidebar">
       <div className="sidebar-brand">
-        <span className="brand-mark small" aria-hidden="true">
-          HD
-        </span>
+        <img className="brand-mark small" src="/icons/icon-64.png" alt="" width={32} height={32} />
         <div>
           <p className="sidebar-product">Hikvision Dashboard</p>
           <p className="sidebar-subtitle">NVR dashboard</p>

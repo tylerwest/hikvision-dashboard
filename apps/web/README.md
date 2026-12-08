@@ -342,20 +342,3 @@ that signing out does not remove the cached shell. `test/proxy.spec.ts` covers
 the anonymous redirect and the CSP media origin.
 
 Use `pnpm --filter web typecheck` for a standalone TypeScript check.
-
-## UX walkthroughs
-
-Walkthrough captures are private engineering evidence. The specs live in
-`scripts/walkthroughs/` (excluded from the default suite) and write to
-`private/docs/walkthroughs/`, which is gitignored and never published.
-
-Run a capture against the running container, with no host dev server:
-
-```powershell
-$env:CAPTURE_WALKTHROUGH='1'
-$env:PLAYWRIGHT_EXTERNAL_SERVER='1'
-$env:WEB_URL='http://127.0.0.1:3001'
-pnpm --filter web exec playwright test -c playwright.walkthrough.config.ts scripts/walkthroughs/<name>.spec.ts
-```
-
-The captures are read-only.

@@ -124,9 +124,7 @@ export function SetupWizard() {
   return (
     <main className="login-screen">
       <section className="login-card setup-card" aria-labelledby="setup-title">
-        <div className="brand-mark" aria-hidden="true">
-          HD
-        </div>
+        <img className="brand-mark" src="/icons/icon-192.png" alt="" width={42} height={42} />
         <p className="eyebrow">Hikvision Dashboard</p>
         <h1 id="setup-title">Connect the NVR</h1>
         <p className="muted login-intro">

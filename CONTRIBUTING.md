@@ -6,8 +6,7 @@ two-way audio are out of scope.
 ## Before you start
 
 - Read the root README and the app READMEs.
-- New features start as a written phase plan, not an ad-hoc patch. Open an issue
-  first so scope and verification can be agreed.
+- Open an issue before coding so scope and verification can be agreed.
 
 ## Setup
 
@@ -53,7 +52,8 @@ and publishes the image to `ghcr.io/tylerwest/hikvision-dashboard`; a `main`
 push does not publish. See [RELEASES.md](RELEASES.md) for the branch and release
 procedure.
 
-Do not commit `.env`, `.data/`, `private/`, device captures, or credentials.
+Do not commit `.env`, `.data/`, local engineering artifacts, device captures, or
+credentials.
 
 ## Tests
 
@@ -80,7 +80,7 @@ Live specs need a real NVR and go2rtc; they skip when either is missing. Set
 ## Style
 
 - TypeScript, Prettier, ESLint, and the existing module boundaries.
-- Keep operator copy short and factual. No phase labels, roadmap text, or
+- Keep operator copy short and factual. No internal labels, roadmap text, or
   "coming soon" in the shipped UI.
 - Every device write is read back and audited.
 - Never log or display passwords, session secrets, cookies, or raw ISAPI XML.

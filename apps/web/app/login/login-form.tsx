@@ -106,9 +106,7 @@ function LoginFormInner({ hasSessionCookie }: { hasSessionCookie: boolean }) {
   return (
     <main className="login-screen">
       <section className="login-card" aria-labelledby="login-title">
-        <div className="brand-mark" aria-hidden="true">
-          HD
-        </div>
+        <img className="brand-mark" src="/icons/icon-192.png" alt="" width={42} height={42} />
         <p className="eyebrow">Hikvision Dashboard</p>
         <h1 id="login-title">Sign in to the dashboard</h1>
         <p className="muted login-intro">
