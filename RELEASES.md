@@ -214,12 +214,16 @@ Hotfix tags publish exactly like normal releases and move `latest` forward.
 
 ## GHCR tags
 
-| Git event                                      | GHCR tags                               |
-| ---------------------------------------------- | --------------------------------------- |
-| Tag `0.2.0`                                    | `0.2.0`, `0.2`, `latest`, `sha-<short>` |
-| Manual dispatch on tag `0.2.0`                 | Same tags                               |
-| Pull request                                   | No image published                      |
-| Push to `main`, `develop`, or a feature branch | No image published                      |
+| Git event                                      | GHCR tags                |
+| ---------------------------------------------- | ------------------------ |
+| Tag `0.2.0`                                    | `0.2.0`, `0.2`, `latest` |
+| Manual dispatch on tag `0.2.0`                 | Same tags                |
+| Pull request                                   | No image published       |
+| Push to `main`, `develop`, or a feature branch | No image published       |
+
+Only version tags are published, so the package page's install command always
+shows `latest` or a release number. Commit identity is in the image's `revision`
+label and the digest, not in a tag.
 
 `latest` always points at the newest published release tag. Use `0.2.0` or the
 digest for reproducible deployments. A digest is the only immutable reference:
