@@ -14,6 +14,7 @@ workflows disagree, fix the workflow before tagging.
 | `main`                  | -            | -                      | Production. Only release and hotfix merges land here. |
 | `develop`               | `main`       | -                      | Integration. Feature work lands here.                 |
 | `feature/<slug>`        | `develop`    | `develop`              | One feature or change.                                |
+| `fix/<slug>`            | `develop`    | `develop`              | A non-release bug fix.                                |
 | `chore/<slug>`          | `develop`    | `develop`              | Housekeeping such as a `main` back-merge or docs.     |
 | `release/<major.minor>` | `develop`    | `main`, then `develop` | Version bump and release fixes only.                  |
 | `hotfix/<version>`      | `main`       | `main`, then `develop` | Minimal production fix.                               |
