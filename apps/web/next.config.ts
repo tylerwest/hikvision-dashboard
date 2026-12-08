@@ -1,9 +1,13 @@
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { NextConfig } from 'next';
 
 const packageRoot = path.dirname(fileURLToPath(import.meta.url));
 const workspaceRoot = path.resolve(packageRoot, '../..');
+const { version } = JSON.parse(readFileSync(path.join(packageRoot, 'package.json'), 'utf8')) as {
+  version: string;
+};
 
 // Deployment-specific origins (the /api rewrite destination and the CSP media
 // origin) are resolved per request in `proxy.ts`, so one build works on any
@@ -13,6 +17,11 @@ const nextConfig: NextConfig = {
   poweredByHeader: false,
   allowedDevOrigins: ['127.0.0.1', 'localhost'],
   agentRules: false,
+  // Inlined at build time so the footer always matches package.json unless the
+  // deployment explicitly overrides it.
+  env: {
+    NEXT_PUBLIC_APP_VERSION: process.env.NEXT_PUBLIC_APP_VERSION ?? version,
+  },
   // The container image ships the standalone server without the workspace
   // node_modules or a build toolchain.
   output: 'standalone',

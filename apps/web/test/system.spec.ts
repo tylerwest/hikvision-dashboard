@@ -1,5 +1,17 @@
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { expect, test, type Page } from '@playwright/test';
 import { healthDocument } from './fixtures/health';
+
+const webVersion = (
+  JSON.parse(
+    readFileSync(
+      path.join(path.dirname(fileURLToPath(import.meta.url)), '../package.json'),
+      'utf8',
+    ),
+  ) as { version: string }
+).version;
 
 const WEB_URL = process.env.WEB_URL ?? 'http://127.0.0.1:3001';
 const WEB_HOST = new URL(WEB_URL).hostname;
@@ -261,6 +273,7 @@ test.describe('Read-only system pages (mocked device)', () => {
 
     await page.goto('/system');
     await expect(page.getByRole('heading', { name: 'System', level: 1 })).toBeVisible();
+    await expect(page.locator('footer')).toContainText(`Hikvision Dashboard ${webVersion}`);
     await expect(page.locator('.freshness').first()).toContainText('Checked');
     await expect(page.getByText('TEST-NVR-MODEL').first()).toBeVisible();
     await expect(page.getByText('TEST-FIRMWARE').first()).toBeVisible();
