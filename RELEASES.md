@@ -7,9 +7,6 @@ the container image to GHCR.
 The workflow files are the enforcement point. If this document and the
 workflows disagree, fix the workflow before tagging.
 
-> **Verification:** the tag-only publish workflow is implemented. Its first real
-> run is pending until a version tag is pushed.
-
 ## Branch model
 
 | Branch                   | Created from | Merges into            | Purpose                                               |
@@ -17,6 +14,7 @@ workflows disagree, fix the workflow before tagging.
 | `main`                   | -            | -                      | Production. Only release and hotfix merges land here. |
 | `develop`                | `main`       | -                      | Integration. Feature work lands here.                 |
 | `feature/<phase>-<slug>` | `develop`    | `develop`              | One phase or one change.                              |
+| `chore/<slug>`           | `develop`    | `develop`              | Housekeeping such as a `main` back-merge or docs.     |
 | `release/<major.minor>`  | `develop`    | `main`, then `develop` | Version bump and release fixes only.                  |
 | `hotfix/<version>`       | `main`       | `main`, then `develop` | Minimal production fix.                               |
 
@@ -46,11 +44,11 @@ Repository rulesets (Settings → Rules → Rulesets) enforce this model. The br
 rulesets are active and have no bypass actors, so repository administrators are
 bound by them too.
 
-| Ruleset   | Targets              | Rules                                                                                                                                                                                                                                                       |
-| --------- | -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `develop` | `refs/heads/develop` | Require a pull request (0 approvals, resolved threads, squash merges only); require linear history; require the `checks`, `web-e2e`, and `image` status checks with branches up to date; block force pushes and deletion.                                   |
-| `main`    | `refs/heads/main`    | Require a pull request (0 approvals, resolved threads, merge commits only); require the same three status checks with branches up to date; block force pushes and deletion. Linear history is not required because release and hotfix merges use `--no-ff`. |
-| `tags`    | `refs/tags/[0-9]*`   | Restrict creation to the Maintain role; block force updates and deletion.                                                                                                                                                                                   |
+| Ruleset   | Targets              | Rules                                                                                                                                                                                                                |
+| --------- | -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `develop` | `refs/heads/develop` | Require a pull request (0 approvals, resolved threads, squash or merge commits); require the `checks`, `web-e2e`, and `image` status checks with branches up to date; block force pushes and deletion.               |
+| `main`    | `refs/heads/main`    | Require a pull request (0 approvals, resolved threads, merge commits only); require the same three status checks with branches up to date; block force pushes and deletion. Release and hotfix merges use `--no-ff`. |
+| `tags`    | `refs/tags/[0-9]*`   | Restrict creation to the Maintain role; block force updates and deletion.                                                                                                                                            |
 
 `develop` is the repository default branch, so pull requests target it unless a
 different base is chosen. Release and hotfix pull requests must select `main`.
@@ -160,11 +158,24 @@ the feature branch according to the pull request, then delete the branch.
 
 9. Back-merge `main` into `develop` and clean up.
 
+   `develop` rejects direct pushes, so the back-merge is a pull request. The
+   `develop` ruleset allows merge commits for exactly this case.
+
    ```bash
    git switch develop
    git pull --ff-only
+   git switch -c chore/back-merge-0.2.0
    git merge --no-ff main
-   git push origin develop
+   git push -u origin chore/back-merge-0.2.0
+   gh pr create --base develop --head chore/back-merge-0.2.0 \
+     --title "chore: back-merge 0.2.0"
+   ```
+
+   Merge that pull request with a merge commit, then delete the branches.
+
+   ```bash
+   git switch develop
+   git pull --ff-only
    git branch -d release/0.2
    git push origin --delete release/0.2
    ```
@@ -195,7 +206,8 @@ the feature branch according to the pull request, then delete the branch.
    git push origin 0.2.1
    ```
 
-5. Back-merge `main` into `develop` and delete the hotfix branch.
+5. Back-merge `main` into `develop` through a pull request, as in the normal
+   release, then delete the hotfix branch.
 
 Hotfix tags publish exactly like normal releases and move `latest` forward.
 
