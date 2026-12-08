@@ -432,7 +432,6 @@ Health carries no capability flags; snapshots are always available.
   removes the source; shutdown calls `stopAll()`.
 - **Playback RTSP is blocked on this firmware:** a valid URI returns `401` at
   `OPTIONS`, and go2rtc logs `streams: wrong user/pass` while live view works.
-  See the private device research notes §4.2.
 - The browser therefore plays `GET /api/playback/:stream/media`, not the
   go2rtc source. That route downloads the IMKH segment and remuxes it to
   fragmented MP4, one session at a time. Verified live 2026-12-01 in the API
@@ -516,9 +515,7 @@ comes from the device clock because the archive rotates. It is skipped when
 `NVR_HOST` is unset.
 
 The two live tests each construct their own `IsapiClient`, so a live run makes
-at least two device authentications. The private media bridge/snapshot probe
-reuses **one** `IsapiClient`, so it makes one device authentication per run. It
-lives in the private archive and is not part of this repository.
+at least two device authentications.
 
 The root `.env` supplies the NVR credentials at runtime; the image never
 contains them. The NVR is sensitive to repeated logins and locks the account

@@ -49,9 +49,6 @@ const externalServer = process.env.PLAYWRIGHT_EXTERNAL_SERVER === '1';
 
 export default defineConfig({
   testDir: './test',
-  // Walkthrough captures live in ./scripts/walkthroughs and run only through
-  // playwright.walkthrough.config.ts, never in the normal suite.
-  testIgnore: /walkthrough-/,
   timeout: 60_000,
   expect: { timeout: 15_000 },
   fullyParallel: false,

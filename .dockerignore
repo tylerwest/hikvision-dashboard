@@ -38,15 +38,13 @@ node_modules
 **/*.tsbuildinfo
 **/next-env.d.ts
 
-# Test and walkthrough artifacts (never needed to build or run)
+# Test artifacts (never needed to build or run)
 **/test-results
 **/playwright-report
 **/blob-report
 apps/api/test
 apps/web/test
-apps/web/scripts
 apps/web/playwright.config.ts
-apps/web/playwright.walkthrough.config.ts
 
 # Private and non-runtime documentation
 private

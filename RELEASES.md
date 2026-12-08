@@ -9,14 +9,14 @@ workflows disagree, fix the workflow before tagging.
 
 ## Branch model
 
-| Branch                   | Created from | Merges into            | Purpose                                               |
-| ------------------------ | ------------ | ---------------------- | ----------------------------------------------------- |
-| `main`                   | -            | -                      | Production. Only release and hotfix merges land here. |
-| `develop`                | `main`       | -                      | Integration. Feature work lands here.                 |
-| `feature/<phase>-<slug>` | `develop`    | `develop`              | One phase or one change.                              |
-| `chore/<slug>`           | `develop`    | `develop`              | Housekeeping such as a `main` back-merge or docs.     |
-| `release/<major.minor>`  | `develop`    | `main`, then `develop` | Version bump and release fixes only.                  |
-| `hotfix/<version>`       | `main`       | `main`, then `develop` | Minimal production fix.                               |
+| Branch                  | Created from | Merges into            | Purpose                                               |
+| ----------------------- | ------------ | ---------------------- | ----------------------------------------------------- |
+| `main`                  | -            | -                      | Production. Only release and hotfix merges land here. |
+| `develop`               | `main`       | -                      | Integration. Feature work lands here.                 |
+| `feature/<slug>`        | `develop`    | `develop`              | One feature or change.                                |
+| `chore/<slug>`          | `develop`    | `develop`              | Housekeeping such as a `main` back-merge or docs.     |
+| `release/<major.minor>` | `develop`    | `main`, then `develop` | Version bump and release fixes only.                  |
+| `hotfix/<version>`      | `main`       | `main`, then `develop` | Minimal production fix.                               |
 
 If you use the git-flow client, configure the clone for this repository's
 branches and no version-tag prefix:
