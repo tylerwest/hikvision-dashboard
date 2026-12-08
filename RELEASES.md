@@ -105,12 +105,13 @@ the feature branch according to the pull request, then delete the branch.
    pnpm --filter web typecheck
    pnpm --filter api exec vitest run --exclude test/live.integration.test.ts
    pnpm -r build
+   pnpm --filter web test:ci
    docker build -t hikvision-dashboard:release-check .
    ```
 
-   Start the image with a fresh `/data` volume and confirm it becomes healthy,
-   `/login` returns 200, and `/api/setup` reports setup required. The full
-   commands and container settings are in [CONTRIBUTING.md](CONTRIBUTING.md).
+   Run the image with a fresh `/data` volume on ports 3001, 1984, and 8555 and
+   confirm it becomes healthy, `/login` returns 200, and `/api/setup` reports
+   setup required. `container.yml` runs the same smoke test in CI.
 
 3. Push the branch and open a pull request into `main`.
 
@@ -234,6 +235,7 @@ run:
 
 - frozen install;
 - Prettier, ESLint, web typecheck, and the non-live API suite;
+- the credential-free Playwright browser gate;
 - workspace build;
 - root Docker build, container health check, `/login`, and `/api/setup`.
 
