@@ -59,13 +59,14 @@ export interface ThumbnailProgressDocument {
 }
 
 /** Starts (or reports) the preview index for one recorded segment. */
-export function thumbnailIndexUrl(item: RecordingItem): string {
+export function thumbnailIndexUrl(item: RecordingItem, atMs?: number): string {
   const params = new URLSearchParams({
     channel: String(item.channel),
     segmentStart: item.start,
     segmentEnd: item.end,
     playbackUri: item.playbackUri,
   });
+  if (atMs !== undefined) params.set('at', new Date(atMs).toISOString());
   return `/api/recordings/thumbnails?${params.toString()}`;
 }
 

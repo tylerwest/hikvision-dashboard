@@ -23,6 +23,8 @@ export interface PlaybackMediaServiceOptions {
   client: SegmentDownloadClient;
   ffmpegPath: string;
   logger?: PlaybackMediaLogger;
+  /** Called before a new device download opens (stops a preview pass). */
+  beforeOpen?: () => void;
   /** Test seam; defaults to `child_process.spawn`. */
   spawnImpl?: typeof spawn;
 }
@@ -42,8 +44,10 @@ export class PlaybackMediaService {
   private readonly client: SegmentDownloadClient;
   private readonly ffmpegPath: string;
   private readonly logger: PlaybackMediaServiceOptions['logger'];
+  private readonly beforeOpen: (() => void) | undefined;
   private readonly spawnImpl: typeof spawn;
   private active: { stop: () => void } | undefined;
+  private opening = false;
   private thumbnailSink: ((stream: Readable, segment: ThumbnailSegment) => void) | undefined;
   private shutdown = false;
 
@@ -52,6 +56,7 @@ export class PlaybackMediaService {
     this.client = options.client;
     this.ffmpegPath = options.ffmpegPath;
     this.logger = options.logger;
+    this.beforeOpen = options.beforeOpen;
     this.spawnImpl = options.spawnImpl ?? spawn;
   }
 
@@ -64,9 +69,9 @@ export class PlaybackMediaService {
     this.thumbnailSink = sink;
   }
 
-  /** Whether a playback download is open right now. */
+  /** Whether a playback download is open or about to open right now. */
   isActive(): boolean {
-    return this.active !== undefined;
+    return this.active !== undefined || this.opening;
   }
 
   async open(request: PlaybackSourceInput): Promise<PlaybackMediaOpenResult> {
@@ -74,15 +79,31 @@ export class PlaybackMediaService {
       throw new Error('playback media is shutting down');
     }
 
+    // Free the device before opening the player's download: a preview index
+    // pass would otherwise serialize in front of the very seek the user wants.
+    try {
+      this.beforeOpen?.();
+    } catch (error) {
+      this.logger?.warn(`playback beforeOpen failed: ${redactRtsp(String(error))}`);
+    }
+
     // Stop the previous session before touching the device so the NVR never
     // sees two open download requests.
     this.active?.stop();
 
     const playbackUri = devicePlaybackUriFor(this.config, request);
-    const response = await this.client.postBinary(
-      ENDPOINTS.recordDownload,
-      segmentDownloadBody(playbackUri),
-    );
+    this.opening = true;
+    let response: Awaited<ReturnType<SegmentDownloadClient['postBinary']>>;
+    try {
+      response = await this.client.postBinary(
+        ENDPOINTS.recordDownload,
+        segmentDownloadBody(playbackUri),
+      );
+    } finally {
+      // The preview indexer must stay off the device from here until the
+      // session is registered below, so it cannot slip a pass into the gap.
+      this.opening = false;
+    }
 
     const child = this.spawnImpl(this.ffmpegPath, ffmpegArguments(seekOffsetSeconds(request)), {
       stdio: ['pipe', 'pipe', 'pipe'],

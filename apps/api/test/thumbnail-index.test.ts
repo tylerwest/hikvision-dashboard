@@ -31,13 +31,17 @@ const JPEG = (marker: number) =>
 
 class StubDownloadClient implements SegmentDownloadClient {
   readonly calls: Array<{ path: string; body: string }> = [];
-  readonly source = new PassThrough();
+  readonly sources: PassThrough[] = [];
   fail = false;
 
   async postBinary(path: string, body: string): Promise<BinaryResponse> {
     if (this.fail) throw new Error('device refused');
     this.calls.push({ path, body });
-    return { stream: this.source, contentType: 'Opaque/data' };
+    // A fresh stream per request, so a preempted pass and its replacement do
+    // not share one pipe.
+    const source = new PassThrough();
+    this.sources.push(source);
+    return { stream: source, contentType: 'Opaque/data' };
   }
 }
 
@@ -169,6 +173,102 @@ describe('ThumbnailIndexService', () => {
     expect(progress.state).toBe('partial');
     expect(progress.complete).toBe(false);
     expect(progress.frames).toHaveLength(1);
+  });
+
+  it('generates the frame nearest the hovered position first', async () => {
+    const dir = await tempDir();
+    dirs.push(dir);
+    const client = new StubDownloadClient();
+    const child = fakeChild();
+    const spawnImpl = vi.fn(() => child) as unknown as typeof spawn;
+    const service = new ThumbnailIndexService({
+      config: TEST_CONFIG,
+      client,
+      ffmpegPath: 'ffmpeg',
+      dir,
+      spawnImpl,
+    });
+
+    // The pointer sits at +10 s, the second frame of the segment.
+    await service.ensure(SEGMENT, Date.parse('1970-06-03T01:53:39Z'));
+    await waitForSpawn(spawnImpl);
+
+    for (const [marker, pts] of [
+      [1, 0],
+      [2, 250],
+      [3, 500],
+    ] as const) {
+      child.stdout.write(JPEG(marker));
+      child.stderr.write(`Parsed_showinfo_5 @ 0000] n:0 pts:${pts} pts_time:${pts / 25}\n`);
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    child.emit('close', 0);
+
+    const progress = await waitForComplete(service, SEGMENT);
+    // The +0 s frame is skipped so the hovered frame is the first written.
+    expect(progress.frames.map((frame) => frame.at)).toEqual([
+      '1970-06-03T01:53:39Z',
+      '1970-06-03T01:53:49Z',
+    ]);
+  });
+
+  it('preempts the previous standalone pass when the pointer moves', async () => {
+    const dir = await tempDir();
+    dirs.push(dir);
+    const client = new StubDownloadClient();
+    const first = fakeChild();
+    const second = fakeChild();
+    const children = [first, second];
+    let spawned = 0;
+    const spawnImpl = vi.fn(() => children[spawned++]) as unknown as typeof spawn;
+    const service = new ThumbnailIndexService({
+      config: TEST_CONFIG,
+      client,
+      ffmpegPath: 'ffmpeg',
+      dir,
+      spawnImpl,
+    });
+
+    await service.ensure(SEGMENT);
+    await waitForSpawn(spawnImpl);
+
+    const other: ThumbnailSegment = {
+      ...SEGMENT,
+      segmentStart: '1970-06-03T01:54:59Z',
+      segmentEnd: '1970-06-03T02:04:59Z',
+    };
+    await service.ensure(other, Date.parse('1970-06-03T01:57:00Z'));
+
+    expect(first.kill).toHaveBeenCalled();
+    expect(client.calls).toHaveLength(2);
+    expect(client.calls[1]?.body).toContain('starttime=19700603T015459Z');
+    await waitForSpawn(spawnImpl, 2);
+  });
+
+  it('lets a playback tee take the device from a standalone pass', async () => {
+    const dir = await tempDir();
+    dirs.push(dir);
+    const client = new StubDownloadClient();
+    const first = fakeChild();
+    const second = fakeChild();
+    const children = [first, second];
+    let spawned = 0;
+    const spawnImpl = vi.fn(() => children[spawned++]) as unknown as typeof spawn;
+    const service = new ThumbnailIndexService({
+      config: TEST_CONFIG,
+      client,
+      ffmpegPath: 'ffmpeg',
+      dir,
+      spawnImpl,
+    });
+
+    await service.ensure(SEGMENT);
+    await waitForSpawn(spawnImpl);
+
+    service.consume(new PassThrough(), SEGMENT);
+    expect(first.kill).toHaveBeenCalled();
+    await waitForSpawn(spawnImpl, 2);
+    expect(service.isIndexing(SEGMENT)).toBe(true);
   });
 
   it('does not open a download while another device read is active', async () => {
@@ -308,18 +408,21 @@ describe('thumbnail routes', () => {
         SEGMENT.segmentStart,
       )}&segmentEnd=${encodeURIComponent(SEGMENT.segmentEnd)}&playbackUri=${encodeURIComponent(
         SEGMENT.playbackUri!,
-      )}`,
+      )}&at=${encodeURIComponent('1970-06-03T01:53:39Z')}`,
       cookies: { sid },
     });
 
     expect(response.statusCode).toBe(200);
     expect(response.json()).toEqual({ state: 'indexing', frames: [], complete: false });
-    expect(thumbnails.ensure).toHaveBeenCalledWith({
-      channel: 1,
-      segmentStart: SEGMENT.segmentStart,
-      segmentEnd: SEGMENT.segmentEnd,
-      playbackUri: SEGMENT.playbackUri,
-    });
+    expect(thumbnails.ensure).toHaveBeenCalledWith(
+      {
+        channel: 1,
+        segmentStart: SEGMENT.segmentStart,
+        segmentEnd: SEGMENT.segmentEnd,
+        playbackUri: SEGMENT.playbackUri,
+      },
+      Date.parse('1970-06-03T01:53:39Z'),
+    );
     await built.app.close();
   });
 

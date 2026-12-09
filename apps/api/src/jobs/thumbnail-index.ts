@@ -98,6 +98,15 @@ export class ThumbnailIndexService {
   private activeKey: string | null = null;
   private activeChild: ReturnType<typeof spawn> | null = null;
   private activeStream: Readable | null = null;
+  /** True when the active pass reads a tee of the playback download. */
+  private activeTee = false;
+  /** Source time the current pass should reach first; null keeps every frame. */
+  private activePriorityAtMs: number | null = null;
+  /** The newest standalone request waiting for the device. */
+  private pending: { segment: ThumbnailSegment; atMs: number | null } | null = null;
+  /** Bumped by `cancel()` so a download that resolves late is discarded. */
+  private generation = 0;
+  private cancelled = false;
 
   constructor(options: ThumbnailIndexOptions) {
     this.config = options.config;
@@ -117,15 +126,45 @@ export class ThumbnailIndexService {
   }
 
   /**
-   * Start indexing when nothing else is running. Returns the state the caller
-   * should render; never waits for the pass to finish.
+   * Start, re-target, or preempt a pass. The newest pointer position wins:
+   * a pass for another segment is cancelled, and a running pass keeps its
+   * priority target updated so the frame nearest the pointer is emitted first.
+   * Never waits for a pass to finish. `atMs`, when given, is the hovered time.
    */
-  async ensure(segment: ThumbnailSegment): Promise<ThumbnailProgress> {
+  async ensure(segment: ThumbnailSegment, atMs?: number): Promise<ThumbnailProgress> {
+    const key = keyFor(segment);
+    const startMs = Date.parse(segment.segmentStart);
+    const endMs = Date.parse(segment.segmentEnd);
+    const priorityAt = Number.isFinite(atMs)
+      ? Math.min(Math.max(atMs as number, startMs), endMs)
+      : null;
     const manifest = await this.readManifest(segment);
     if (manifest?.complete) return progressOf(manifest, 'complete');
-    if (this.activeKey === keyFor(segment)) return progressOf(manifest, 'indexing');
-    if (this.activeKey !== null) return progressOf(manifest, manifest ? 'partial' : 'busy');
-    if (this.isDeviceBusy()) return progressOf(manifest, manifest ? 'partial' : 'busy');
+
+    if (this.activeKey === key) {
+      if (priorityAt !== null) this.activePriorityAtMs = priorityAt;
+      return progressOf(manifest, 'indexing');
+    }
+    if (this.activeKey !== null) {
+      // A playback tee owns the device until playback ends; a standalone pass
+      // can yield to the newest request.
+      if (this.activeTee || this.isDeviceBusy()) {
+        this.pending = { segment, atMs: priorityAt };
+        return progressOf(manifest, manifest ? 'partial' : 'busy');
+      }
+      this.cancel();
+    } else if (this.isDeviceBusy()) {
+      this.pending = { segment, atMs: priorityAt };
+      return progressOf(manifest, manifest ? 'partial' : 'busy');
+    }
+
+    // Claim the single slot before the first await so two requests cannot open
+    // two downloads. Each claim is tagged so a late response can be discarded.
+    const generation = this.generation;
+    this.activeKey = key;
+    this.activeTee = false;
+    this.activePriorityAtMs = priorityAt;
+    this.cancelled = false;
 
     let response: Awaited<ReturnType<SegmentDownloadClient['postBinary']>>;
     try {
@@ -141,6 +180,10 @@ export class ThumbnailIndexService {
         segmentDownloadBody(playbackUri),
       );
     } catch (error) {
+      if (this.generation === generation) {
+        this.activeKey = null;
+        this.activePriorityAtMs = null;
+      }
       this.logger?.warn({
         reason: redactRtsp(error instanceof Error ? error.message : String(error)),
         channel: segment.channel,
@@ -148,21 +191,39 @@ export class ThumbnailIndexService {
       return progressOf(manifest, 'error');
     }
 
-    this.run(response.stream, segment);
+    if (this.generation !== generation) {
+      response.stream.destroy();
+      return progressOf(manifest, manifest?.complete ? 'complete' : 'partial');
+    }
+    this.run(segment, response.stream);
     return {
-      state: this.activeKey === keyFor(segment) ? 'indexing' : 'error',
+      state: 'indexing',
       frames: manifest?.frames ?? [],
       complete: false,
     };
   }
 
   /**
-   * Feed a copy of an active playback download into the index. The tee is
-   * detached on failure so a broken preview decoder can never stop playback.
+   * Feed a copy of an active playback download into the index. Playback owns
+   * the device, so this preempts a standalone pass immediately; the tee then
+   * indexes from the playback position as the player reads.
    */
   consume(stream: Readable, segment: ThumbnailSegment): void {
+    if (this.activeKey !== null && !this.activeTee) this.cancel();
     if (this.activeKey !== null) return;
-    this.run(stream, segment);
+    const key = keyFor(segment);
+    this.activeKey = key;
+    this.activeTee = true;
+    this.activePriorityAtMs = null;
+    this.cancelled = false;
+    this.run(segment, stream);
+  }
+
+  /** Stop a standalone pass before playback opens its own device download. */
+  cancelStandalone(): boolean {
+    if (this.activeKey === null || this.activeTee) return false;
+    this.cancel();
+    return true;
   }
 
   async progress(segment: ThumbnailSegment): Promise<ThumbnailProgress> {
@@ -207,14 +268,22 @@ export class ThumbnailIndexService {
     }
   }
 
-  /** Stop the active pass; the API calls this on shutdown. */
+  /** Stop the active pass; the API calls this on shutdown or preemption. */
   cancel(): void {
+    this.generation += 1;
+    this.cancelled = true;
+    const wasTee = this.activeTee;
     const stdin = this.activeChild?.stdin;
     if (stdin) this.activeStream?.unpipe(stdin);
     this.activeChild?.kill();
+    // Destroy our own download so the device connection closes now. A tee is
+    // shared with the player and is left to the playback session.
+    if (!wasTee) this.activeStream?.destroy();
     this.activeStream = null;
     this.activeChild = null;
     this.activeKey = null;
+    this.activeTee = false;
+    this.activePriorityAtMs = null;
   }
   /** Drop the oldest segments until the cache is inside its byte cap. */
   async prune(): Promise<void> {
@@ -241,33 +310,67 @@ export class ThumbnailIndexService {
     }
   }
 
-  private run(stream: Readable, segment: ThumbnailSegment): void {
+  /**
+   * Run a pass whose slot is already claimed. `activePriorityAtMs` is read live
+   * so a hover that moves mid-pass retargets what is written next.
+   */
+  private run(segment: ThumbnailSegment, stream: Readable): void {
     const key = keyFor(segment);
-    if (this.activeKey !== null) return;
-    this.activeKey = key;
     this.activeStream = stream;
 
-    void this.consumeStream(stream, segment)
+    void this.consumeStream(
+      stream,
+      segment,
+      () => (this.activeKey === key ? this.activePriorityAtMs : null),
+      () => this.activeKey === key && this.activeStream === stream,
+    )
       .catch((error) => {
+        if (this.cancelled) return;
         this.logger?.warn({
           reason: redactRtsp(error instanceof Error ? error.message : String(error)),
           channel: segment.channel,
         });
       })
       .finally(() => {
-        if (this.activeKey === key) this.activeKey = null;
+        // A preempted pass no longer owns the slot; the pass that replaced it
+        // must not lose its stream or child to this cleanup.
+        if (this.activeKey !== key) return;
+        this.activeKey = null;
+        this.activeTee = false;
+        this.activePriorityAtMs = null;
         this.activeStream = null;
         this.activeChild = null;
         void this.prune();
+        this.startPending();
       });
   }
 
-  private async consumeStream(stream: Readable, segment: ThumbnailSegment): Promise<void> {
+  /** Start the newest queued standalone request once the device is free. */
+  private startPending(): void {
+    const next = this.pending;
+    if (!next) return;
+    if (this.activeKey !== null || this.isDeviceBusy()) return;
+    this.pending = null;
+    void this.ensure(next.segment, next.atMs ?? undefined);
+  }
+
+  private async consumeStream(
+    stream: Readable,
+    segment: ThumbnailSegment,
+    priorityAt: () => number | null,
+    isCurrent: () => boolean,
+  ): Promise<void> {
     const dir = this.segmentDir(segment);
     await mkdir(dir, { recursive: true });
     // Read the existing manifest before spawning: no await may sit between the
     // spawn call and the stream listeners, or an early ffmpeg exit is lost.
     const existing = await this.readManifest(segment);
+    // The pass may have been preempted while those awaits ran; never spawn a
+    // child that would steal the replacement pass's stream.
+    if (!isCurrent()) {
+      stream.destroy();
+      return;
+    }
 
     const child = this.spawnImpl(
       this.ffmpegPath,
@@ -308,6 +411,16 @@ export class ThumbnailIndexService {
 
     const writeFrame = (jpg: Buffer, atMs: number) => {
       if (frames.some((frame) => Date.parse(frame.at) === atMs)) return;
+      // The pointer is the priority: skip frames before the slot that covers
+      // the hovered time so the first frame written is the one nearest it. The
+      // pass still reads the whole segment; this only reorders what is stored.
+      const target = priorityAt();
+      if (target !== null) {
+        const step = THUMBNAIL_INTERVAL_SECONDS * 1_000;
+        const startAt = Date.parse(segment.segmentStart);
+        const slot = startAt + Math.floor((target - startAt) / step) * step;
+        if (atMs < slot) return;
+      }
       const at = new Date(atMs).toISOString().replace(/\.\d{3}Z$/, 'Z');
       const file = join(dir, `${atMs}.jpg`);
       frames.push({ at, bytes: jpg.length });
@@ -385,11 +498,14 @@ export class ThumbnailIndexService {
     stream.unpipe(child.stdin!);
     await writeQueue;
     // A tee ends early when the player stops. Only a pass that reached the end
-    // of the segment is complete; otherwise keep it resumable so a later pass
-    // can fill the rest instead of declaring the tail permanently unindexed.
+    // of the segment is complete, and only when it also covers the start; a
+    // pass that began at a hovered position leaves a resumable prefix.
     const lastAt = Date.parse(frames[frames.length - 1]!.at);
+    const firstAt = Date.parse(frames[0]!.at);
+    const startAt = Date.parse(segment.segmentStart);
     const complete =
-      lastAt >= Date.parse(segment.segmentEnd) - THUMBNAIL_INTERVAL_SECONDS * 2 * 1_000;
+      lastAt >= Date.parse(segment.segmentEnd) - THUMBNAIL_INTERVAL_SECONDS * 2 * 1_000 &&
+      firstAt - startAt <= THUMBNAIL_INTERVAL_SECONDS * 1.5 * 1_000;
     await this.writeManifest(dir, segment, frames, totalBytes, complete);
     this.logger?.debug({
       channel: segment.channel,
@@ -503,12 +619,14 @@ export class ThumbnailIndexService {
 
 /** Narrow type used by routes/tests; keeps the child-process detail private. */
 export interface Thumbnails {
-  ensure(segment: ThumbnailSegment): Promise<ThumbnailProgress>;
+  ensure(segment: ThumbnailSegment, atMs?: number): Promise<ThumbnailProgress>;
   progress(segment: ThumbnailSegment): Promise<ThumbnailProgress>;
   nearest(segment: ThumbnailSegment, atMs: number): Promise<ThumbnailHit | null>;
   consume(stream: Readable, segment: ThumbnailSegment): void;
   isIndexing(segment: ThumbnailSegment): boolean;
   cancel(): void;
+  /** Optional so alternate implementations need not preempt for playback. */
+  cancelStandalone?(): boolean;
   prune(): Promise<void>;
   reconcile(): Promise<void>;
 }

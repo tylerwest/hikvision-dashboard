@@ -140,6 +140,17 @@ export function createServices(
       config,
       logger: app.log,
     });
+  const playbackThumbnails =
+    options.playbackThumbnails ??
+    new ThumbnailIndexService({
+      config,
+      client: downloadClient as unknown as SegmentDownloadClient,
+      ffmpegPath: config.FFMPEG_PATH,
+      dir: config.THUMBNAIL_DIR,
+      cacheBytes: config.THUMBNAIL_CACHE_BYTES,
+      logger: app.log,
+      isDeviceBusy: () => playbackMedia.isActive?.() ?? false,
+    });
   const playbackMedia =
     options.playbackMedia ??
     new PlaybackMediaService({
@@ -147,7 +158,14 @@ export function createServices(
       client: downloadClient as unknown as SegmentDownloadClient,
       ffmpegPath: config.FFMPEG_PATH,
       logger: app.log,
+      // A pending preview pass must not sit in front of the player's download.
+      beforeOpen: () => {
+        playbackThumbnails.cancelStandalone?.();
+      },
     });
+  playbackMedia.setThumbnailSink?.((stream, segment) => {
+    playbackThumbnails.consume(stream, segment);
+  });
   const exportRunner =
     options.exportRunner ?? new FfmpegExportRunner({ ffmpegPath: config.FFMPEG_PATH });
   const segmentDownloader =
@@ -176,20 +194,6 @@ export function createServices(
       ffmpegPath: config.FFMPEG_PATH,
       logger: app.log,
     });
-  const playbackThumbnails =
-    options.playbackThumbnails ??
-    new ThumbnailIndexService({
-      config,
-      client: downloadClient as unknown as SegmentDownloadClient,
-      ffmpegPath: config.FFMPEG_PATH,
-      dir: config.THUMBNAIL_DIR,
-      cacheBytes: config.THUMBNAIL_CACHE_BYTES,
-      logger: app.log,
-      isDeviceBusy: () => playbackMedia.isActive?.() ?? false,
-    });
-  playbackMedia.setThumbnailSink?.((stream, segment) => {
-    playbackThumbnails.consume(stream, segment);
-  });
   void playbackThumbnails
     .reconcile()
     .then(() => playbackThumbnails.prune())

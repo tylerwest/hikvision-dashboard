@@ -463,12 +463,17 @@ Health carries no capability flags; snapshots are always available.
   `ContentMgmt/download` pass per segment and keep one I-frame per 10 s with its
   source PTS. This firmware ignores `starttime` and `Range`, so an arbitrary
   frame costs a read from the segment start; the index is the only way a hover
-  can be instant. The pass runs as the single queued download, and while a
-  playback session is open it reads a tee of that download instead of opening a
-  second connection. Only indexed frames are served, with their own time; a
-  miss is `404 thumbnail_unavailable`, never a neighbouring frame. Verified
-  through the root image 2026-12-09: cold first frame 988 ms, 60 frames for a
-  598 s segment, warm reads from the manifest.
+  can be instant. The hovered time is sent with the progress request and the
+  pass writes the slot nearest it first, then continues forward. Only the newest
+  request holds the single device slot: a hover for another segment preempts a
+  standalone pass, and opening playback cancels one before its own download
+  starts. While a playback session is open the indexer reads a tee of that
+  download instead of opening a second connection. Only indexed frames are
+  served, with their own time; a miss is `404 thumbnail_unavailable`, never a
+  neighbouring frame. Verified through the root image 2026-12-09: a hover at
+  +120 s wrote that slot as its first frame (~5 s), and opening playback while a
+  40-minute pass was still running returned the media header in 364 ms instead
+  of waiting for the pass.
 
 ### Export jobs
 

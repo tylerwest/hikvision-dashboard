@@ -213,8 +213,10 @@ second timer.
   the time they want. Hovering or dragging also shows a preview card from the
   server's per-segment keyframe index; the card's clock is the frame's own source
   time, and a miss reads "Preview not ready" rather than showing a frame from
-  another time. Selecting a segment starts its index so the near-start is ready
-  before a drag. `-10 s`/`+10 s` can cross into the neighbouring segment. The
+  another time. The settled hover time is debounced and sent to the indexer so
+  the nearest frame is generated first, and a miss retry keeps that position at
+  the front of the queue. Selecting a segment starts its index so the near-start
+  is ready before a drag. `-10 s`/`+10 s` can cross into the neighbouring segment. The
   recorded MSE path bounds its buffer so a long segment does not restart the
   player when the browser quota is reached.
 - `public/manifest.webmanifest` and `public/sw.js` provide the installable PWA.

@@ -18,6 +18,8 @@ export interface PreviewState extends TimelinePreview {
 
 const EMPTY: TimelinePreview = { status: 'idle', url: null, at: null };
 const DEBOUNCE_MS = 120;
+/** Wait for the pointer to settle before re-prioritizing the server pass. */
+const ENSURE_DEBOUNCE_MS = 200;
 const RETRY_MS = 2_000;
 /** How many consecutive misses to retry while the pointer holds still. */
 const MAX_RETRIES = 15;
@@ -25,15 +27,16 @@ const MAX_RETRIES = 15;
 /**
  * Resolves the indexed frame for `previewMs`. The index pass runs server-side;
  * this hook only reads cached frames and retries a few times so a frame that
- * arrives a moment later still fills the card. It never substitutes a frame
- * from another time: a miss stays a miss.
+ * arrives a moment later still fills the card. The settled hovered time is also
+ * sent to the indexer so it generates the nearest frame first, and each miss
+ * retry re-asserts that priority so the pointer keeps the single device slot.
+ * It never substitutes a frame from another time: a miss stays a miss.
  */
 export function useTimelinePreview(
   recordings: RecordingItem[],
   previewMs: number | null,
 ): PreviewState {
   const [result, setResult] = useState<TimelinePreview>(EMPTY);
-  const startedRef = useRef(new Set<string>());
   const retriesRef = useRef(0);
 
   useEffect(() => {
@@ -51,20 +54,19 @@ export function useTimelinePreview(
       return;
     }
 
-    // Start the index once per segment. The server serializes passes, so a
-    // repeated call while one is active is a no-op.
-    if (!startedRef.current.has(recording.playbackUri)) {
-      startedRef.current.add(recording.playbackUri);
-      void fetch(thumbnailIndexUrl(recording), { credentials: 'same-origin' }).catch(
-        () => undefined,
-      );
-    }
-
     setResult((previous) => ({ ...previous, status: previous.url ? previous.status : 'pending' }));
 
     const controller = new AbortController();
+    const ensureController = new AbortController();
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
     let disposed = false;
+
+    const ensure = () => {
+      void fetch(thumbnailIndexUrl(recording, previewMs), {
+        credentials: 'same-origin',
+        signal: ensureController.signal,
+      }).catch(() => undefined);
+    };
 
     const load = () => {
       void fetch(thumbnailUrl(recording, previewMs), {
@@ -78,6 +80,8 @@ export function useTimelinePreview(
             setResult({ status: 'miss', url: null, at: null });
             if (retriesRef.current < MAX_RETRIES) {
               retriesRef.current += 1;
+              // Keep this position ahead of any other queued pass.
+              ensure();
               retryTimer = setTimeout(load, RETRY_MS);
             }
             return;
@@ -96,10 +100,13 @@ export function useTimelinePreview(
         });
     };
 
+    const ensureTimer = setTimeout(ensure, ENSURE_DEBOUNCE_MS);
     const debounce = setTimeout(load, DEBOUNCE_MS);
     return () => {
       disposed = true;
       controller.abort();
+      ensureController.abort();
+      clearTimeout(ensureTimer);
       clearTimeout(debounce);
       if (retryTimer) clearTimeout(retryTimer);
     };

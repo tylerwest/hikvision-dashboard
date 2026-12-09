@@ -33,6 +33,8 @@ const thumbnailsQuerySchema = z.object({
   segmentStart: z.string().min(1),
   segmentEnd: z.string().min(1),
   playbackUri: z.string().url().optional(),
+  /** Hovered time; the pass generates the nearest frame first. */
+  at: z.string().min(1).optional(),
 });
 
 const thumbnailQuerySchema = z.object({
@@ -196,8 +198,13 @@ export function registerRecordingRoutes(
       return reply.code(400).send({ error: 'invalid_range' });
     }
 
+    const atMs = query.data.at ? Date.parse(query.data.at) : Number.NaN;
+
     try {
-      const progress = await dependencies.thumbnails.ensure(segment);
+      const progress = await dependencies.thumbnails.ensure(
+        segment,
+        Number.isNaN(atMs) ? undefined : atMs,
+      );
       reply.header('Cache-Control', 'private, no-store');
       return reply.send(progress);
     } catch (error) {

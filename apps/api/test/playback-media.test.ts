@@ -88,6 +88,37 @@ describe('PlaybackMediaService', () => {
     expect(client.source.destroyed).toBe(true);
   });
 
+  it('stops a pending preview pass before opening its download', async () => {
+    const order: string[] = [];
+    const client = new StubDownloadClient();
+    const original = client.postBinary.bind(client);
+    client.postBinary = async (path: string, body: string) => {
+      order.push('download');
+      return original(path, body);
+    };
+    const child = fakeChild();
+    const spawnImpl = vi.fn(() => child) as unknown as typeof spawn;
+    const service = new PlaybackMediaService({
+      config: TEST_CONFIG,
+      client,
+      ffmpegPath: 'ffmpeg',
+      spawnImpl,
+      beforeOpen: () => order.push('beforeOpen'),
+    });
+
+    const opened = await service.open({
+      channel: 1,
+      start: '1970-06-03T01:53:39Z',
+      end: '1970-06-03T02:23:28Z',
+      segmentStart: '1970-06-03T01:53:29Z',
+      playbackUri: PLAYBACK_URI,
+    });
+
+    // The preview pass must release the single device slot first.
+    expect(order).toEqual(['beforeOpen', 'download']);
+    opened.stop();
+  });
+
   it('carries the segment start and rejects one outside the recording', async () => {
     const fakeGo2Rtc = {
       registerStream: vi.fn(async () => undefined),
