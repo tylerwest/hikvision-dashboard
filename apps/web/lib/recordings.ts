@@ -65,8 +65,39 @@ export interface ThumbnailQueueEntry {
   segmentEnd: string;
   priorityAt: string | null;
   frames: number;
+  expectedFrames: number;
+  deferredFrames: number;
   tee: boolean;
+  opening: boolean;
+  complete: boolean;
+  manifestBytes: number;
+  startedAt: string;
+  elapsedMs: number;
+  bytesRead: number;
+  lastDataAt: string | null;
+  noDataForMs: number | null;
+  lastFrameAt: string | null;
+  sinceLastFrameMs: number | null;
 }
+
+export type ThumbnailPassOutcome =
+  'complete' | 'partial' | 'cancelled' | 'preempted' | 'error' | 'no-frames';
+
+export interface ThumbnailLastPass {
+  channel: number;
+  segmentStart: string;
+  segmentEnd: string;
+  frames: number;
+  complete: boolean;
+  outcome: ThumbnailPassOutcome;
+  reason: string | null;
+  endedAt: string;
+  durationMs: number;
+  bytesRead: number;
+}
+
+export type ThumbnailStallReason =
+  'download-opening' | 'download-silent' | 'no-frames' | 'tee-idle' | 'pending-orphaned';
 
 export interface ThumbnailQueueDocument {
   active: ThumbnailQueueEntry | null;
@@ -75,8 +106,16 @@ export interface ThumbnailQueueDocument {
     segmentStart: string;
     segmentEnd: string;
     at: string | null;
+    waitingMs: number;
   } | null;
+  lastPass: ThumbnailLastPass | null;
+  diagnosis: {
+    stalled: boolean;
+    reason: ThumbnailStallReason | null;
+    detail: string | null;
+  };
   intervalSeconds: number;
+  deviceBusy: boolean;
 }
 
 /** Starts (or reports) the preview index for one recorded segment. */

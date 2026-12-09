@@ -479,8 +479,12 @@ Health carries no capability flags; snapshots are always available.
   of waiting for the pass. Re-verified 2026-12-09 after the idle-playback fix: a
   cold hover rendered in ~5 s with no playback session opened on page load.
   `GET /api/recordings/thumbnails/queue` exposes the active pass (channel,
-  segment, frames written, hovered priority time, tee or reading) and the
-  pending request for the developer panel; it only reads the manifest.
+  segment, frames written and expected, elapsed time, bytes downloaded, time
+  since the last byte or frame, hovered priority time, tee or reading), the
+  pending request and how long it has waited, how the last pass ended, and a
+  named stall diagnosis. A request queued behind playback starts when that
+  session stops or goes idle, and a closed browser tab's destroyed tee ends the
+  pass instead of holding the render slot. The endpoint only reads the manifest.
 
 ### Export jobs
 

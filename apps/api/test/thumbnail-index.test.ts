@@ -56,6 +56,11 @@ function fakeChild() {
   child.stdout = new PassThrough();
   child.stderr = new PassThrough();
   child.kill = vi.fn();
+  // Real ffmpeg exits when stdin closes; the pass now ends its stdin when the
+  // download stream is destroyed, so emulate that here.
+  child.stdin.on('finish', () => {
+    setImmediate(() => child.emit('close', 0));
+  });
   return child;
 }
 
@@ -204,11 +209,23 @@ describe('ThumbnailIndexService', () => {
       child.stderr.write(`Parsed_showinfo_5 @ 0000] n:0 pts:${pts} pts_time:${pts / 25}\n`);
       await new Promise((resolve) => setImmediate(resolve));
     }
-    child.emit('close', 0);
 
+    // While the pass runs, the +0 s frame is held back so the hovered frame is
+    // the first one written.
+    let early: string[] = [];
+    for (let attempt = 0; attempt < 50; attempt += 1) {
+      early = (await service.progress(SEGMENT)).frames.map((frame) => frame.at);
+      if (early.length === 2) break;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(early).toEqual(['1970-06-03T01:53:39Z', '1970-06-03T01:53:49Z']);
+
+    child.emit('close', 0);
     const progress = await waitForComplete(service, SEGMENT);
-    // The +0 s frame is skipped so the hovered frame is the first written.
+    // The held prefix is written when the pass ends, so an earlier hover is
+    // never stranded until the segment is read again.
     expect(progress.frames.map((frame) => frame.at)).toEqual([
+      '1970-06-03T01:53:29Z',
       '1970-06-03T01:53:39Z',
       '1970-06-03T01:53:49Z',
     ]);
@@ -310,6 +327,31 @@ describe('ThumbnailIndexService', () => {
     expect(client.calls).toHaveLength(1);
   });
 
+  it('never destroys the playback tee when preempted before its child starts', async () => {
+    const dir = await tempDir();
+    dirs.push(dir);
+    const service = new ThumbnailIndexService({
+      config: TEST_CONFIG,
+      client: new StubDownloadClient(),
+      ffmpegPath: 'ffmpeg',
+      dir,
+      spawnImpl: vi.fn(() => fakeChild()) as unknown as typeof spawn,
+      isDeviceBusy: () => false,
+    });
+
+    const playback = new PassThrough();
+    service.consume(playback, SEGMENT);
+    // Preempt while the tee pass is still creating its directory and reading
+    // the manifest, so its own cleanup runs instead of the spawn path.
+    await service.ensure({
+      channel: 1,
+      segmentStart: '1970-06-03T02:00:00Z',
+      segmentEnd: '1970-06-03T02:30:00Z',
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(playback.destroyed).toBe(false);
+  });
+
   it('reports the active pass and its priority time for developer tools', async () => {
     const dir = await tempDir();
     dirs.push(dir);
@@ -333,7 +375,145 @@ describe('ThumbnailIndexService', () => {
     expect(snapshot.pending).toBeNull();
 
     service.cancel();
-    await expect(service.queue()).resolves.toMatchObject({ active: null, pending: null });
+    const after = await service.queue();
+    expect(after).toMatchObject({ active: null, pending: null });
+    expect(after.lastPass).toMatchObject({ outcome: 'cancelled', channel: 1 });
+  });
+
+  it('measures time since the last stored frame on the wall clock', async () => {
+    const dir = await tempDir();
+    dirs.push(dir);
+    const child = fakeChild();
+    const spawnImpl = vi.fn(() => child) as unknown as typeof spawn;
+    let clock = Date.parse('2026-12-09T12:00:00Z');
+    const service = new ThumbnailIndexService({
+      config: TEST_CONFIG,
+      client: new StubDownloadClient(),
+      ffmpegPath: 'ffmpeg',
+      dir,
+      spawnImpl,
+      now: () => clock,
+    });
+
+    await service.ensure(SEGMENT);
+    await waitForSpawn(spawnImpl);
+    child.stdout.write(JPEG(1));
+    child.stderr.write('pts_time:0\n');
+    await new Promise((resolve) => setImmediate(resolve));
+
+    // The frame's source time is 1970 while the wall clock is 2026; the queue
+    // must not report a 56-year gap as "time since the last frame".
+    clock += 5_000;
+    const snapshot = await service.queue();
+    expect(snapshot.active?.lastFrameAt).toBe('2026-12-09T12:00:00Z');
+    expect(snapshot.active?.sinceLastFrameMs).toBe(5_000);
+    expect(snapshot.diagnosis.reason).not.toBe('no-frames');
+  });
+
+  it('does not flag a held priority prefix as a stalled pass', async () => {
+    const dir = await tempDir();
+    dirs.push(dir);
+    const client = new StubDownloadClient();
+    const child = fakeChild();
+    const spawnImpl = vi.fn(() => child) as unknown as typeof spawn;
+    let clock = Date.parse('2026-12-09T12:00:00Z');
+    const service = new ThumbnailIndexService({
+      config: TEST_CONFIG,
+      client,
+      ffmpegPath: 'ffmpeg',
+      dir,
+      spawnImpl,
+      now: () => clock,
+    });
+
+    await service.ensure(SEGMENT, Date.parse('1970-06-03T01:53:39Z'));
+    await waitForSpawn(spawnImpl);
+    client.sources[0]?.write(Buffer.alloc(4_096));
+    // This frame sits before the hovered slot, so it is held, not written.
+    child.stdout.write(JPEG(1));
+    child.stderr.write('pts_time:0\n');
+    await new Promise((resolve) => setImmediate(resolve));
+
+    clock += 60_000;
+    // Keep the download live so only the frame-gap rule could fire.
+    client.sources[0]?.write(Buffer.alloc(4_096));
+    await new Promise((resolve) => setImmediate(resolve));
+    const snapshot = await service.queue();
+    expect(snapshot.active?.frames).toBe(0);
+    expect(snapshot.active?.deferredFrames).toBe(1);
+    expect(snapshot.diagnosis).toMatchObject({ stalled: false });
+  });
+
+  it('ends a tee pass when the playback stream is destroyed', async () => {
+    const dir = await tempDir();
+    dirs.push(dir);
+    const child = fakeChild();
+    const spawnImpl = vi.fn(() => child) as unknown as typeof spawn;
+    const service = new ThumbnailIndexService({
+      config: TEST_CONFIG,
+      client: new StubDownloadClient(),
+      ffmpegPath: 'ffmpeg',
+      dir,
+      spawnImpl,
+    });
+
+    const teeSegment: ThumbnailSegment = { ...SEGMENT, segmentEnd: '1970-06-03T02:04:55Z' };
+    const tee = new PassThrough();
+    service.consume(tee, teeSegment);
+    await waitForSpawn(spawnImpl);
+    child.stdout.write(JPEG(1));
+    child.stderr.write('pts_time:0\n');
+    await new Promise((resolve) => setImmediate(resolve));
+
+    // Closing a tab destroys the tee without ending it; ffmpeg must still exit
+    // instead of holding the device slot forever.
+    tee.destroy();
+    let snapshot = await service.queue();
+    for (let attempt = 0; attempt < 100 && snapshot.active !== null; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      snapshot = await service.queue();
+    }
+    expect(snapshot.active).toBeNull();
+    expect(snapshot.lastPass).toMatchObject({ outcome: 'partial', channel: 1 });
+  });
+
+  it('flags a request orphaned behind playback and starts it when the device frees', async () => {
+    const dir = await tempDir();
+    dirs.push(dir);
+    const client = new StubDownloadClient();
+    let busy = true;
+    let clock = Date.parse('1970-06-03T02:00:00Z');
+    const service = new ThumbnailIndexService({
+      config: TEST_CONFIG,
+      client,
+      ffmpegPath: 'ffmpeg',
+      dir,
+      spawnImpl: vi.fn(() => fakeChild()) as unknown as typeof spawn,
+      isDeviceBusy: () => busy,
+      now: () => clock,
+    });
+
+    const other: ThumbnailSegment = {
+      channel: 1,
+      segmentStart: '1970-06-03T02:00:00Z',
+      segmentEnd: '1970-06-03T02:30:00Z',
+    };
+    await expect(service.ensure(other)).resolves.toMatchObject({ state: 'busy' });
+    expect(client.calls).toHaveLength(0);
+
+    // Playback stopped, but no pass ended to trigger the queue.
+    busy = false;
+    clock += 20_000;
+    const snapshot = await service.queue();
+    expect(snapshot.diagnosis).toMatchObject({ stalled: true, reason: 'pending-orphaned' });
+    expect(snapshot.pending).toMatchObject({ waitingMs: 20_000 });
+
+    service.pump();
+    for (let attempt = 0; attempt < 100 && client.calls.length === 0; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(client.calls).toHaveLength(1);
+    await expect(service.queue()).resolves.toMatchObject({ pending: null });
   });
 
   it('queues a preview while playback is actively streaming', async () => {

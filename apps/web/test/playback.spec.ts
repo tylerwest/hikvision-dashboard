@@ -283,10 +283,36 @@ async function installMockEnvironment(
           segmentEnd: SEGMENT.end,
           priorityAt: '1970-05-11T22:15:00Z',
           frames: 12,
+          expectedFrames: 18,
+          deferredFrames: 0,
           tee: false,
+          opening: false,
+          complete: false,
+          manifestBytes: 2_048,
+          startedAt: '1970-05-11T22:10:00Z',
+          elapsedMs: 12_000,
+          bytesRead: 524_288,
+          lastDataAt: '1970-05-11T22:10:11Z',
+          noDataForMs: 1_500,
+          lastFrameAt: '1970-05-11T22:10:08Z',
+          sinceLastFrameMs: 4_500,
         },
         pending: null,
+        lastPass: {
+          channel: 1,
+          segmentStart: SEGMENT.start,
+          segmentEnd: SEGMENT.end,
+          frames: 18,
+          complete: true,
+          outcome: 'complete',
+          reason: null,
+          endedAt: '1970-05-11T22:09:00Z',
+          durationMs: 60_000,
+          bytesRead: 1_048_576,
+        },
+        diagnosis: { stalled: false, reason: null, detail: null },
         intervalSeconds: 10,
+        deviceBusy: false,
       }),
     }),
   );
@@ -651,9 +677,39 @@ test.describe('Playback UI (mocked device)', () => {
     const panel = page.locator('.render-queue');
     await expect(panel).toBeVisible();
     await expect(panel).toContainText('CH 1');
-    await expect(panel).toContainText('12 frames');
     await expect(panel).toContainText('reading');
-    await expect(panel).toContainText('priority 22:15:00');
+    await expect(panel).toContainText('12 / 18');
+    await expect(panel).toContainText('512 KB');
+    await expect(panel).toContainText('22:15:00');
+    await expect(panel).toContainText('Last pass: CH 1 · complete');
+
+    // A stalled pass names its cause instead of making the operator guess.
+    await page.route('**/api/recordings/thumbnails/queue', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          active: null,
+          pending: {
+            channel: 1,
+            segmentStart: SEGMENT.start,
+            segmentEnd: SEGMENT.end,
+            at: null,
+            waitingMs: 42_000,
+          },
+          lastPass: null,
+          diagnosis: {
+            stalled: true,
+            reason: 'pending-orphaned',
+            detail: 'The device is free but the queued request has waited 42s.',
+          },
+          intervalSeconds: 10,
+          deviceBusy: false,
+        }),
+      }),
+    );
+    await expect(panel).toContainText('stalled');
+    await expect(panel).toContainText('The device is free but the queued request has waited 42s.');
   });
 
   test('steps ten seconds and seeks to the clicked time', async ({ page }) => {

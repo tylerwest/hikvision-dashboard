@@ -32,6 +32,8 @@ export interface PlaybackMediaServiceOptions {
   logger?: PlaybackMediaLogger;
   /** Called before a new device download opens (stops a preview pass). */
   beforeOpen?: () => void;
+  /** Called when a session stops or goes idle, so a queued preview can start. */
+  onIdle?: () => void;
   /** Test seam; defaults to `child_process.spawn`. */
   spawnImpl?: typeof spawn;
 }
@@ -52,11 +54,14 @@ export class PlaybackMediaService {
   private readonly ffmpegPath: string;
   private readonly logger: PlaybackMediaServiceOptions['logger'];
   private readonly beforeOpen: (() => void) | undefined;
+  private readonly onIdle: (() => void) | undefined;
   private readonly spawnImpl: typeof spawn;
   private active: { stop: () => void } | undefined;
   private opening = false;
   /** Last time playback downloaded a byte; an idle session must not block previews. */
   private lastActivityAt = 0;
+  /** Fires once a session stops sending bytes so a queued preview can start. */
+  private idleTimer: ReturnType<typeof setTimeout> | undefined;
   private thumbnailSink: ((stream: Readable, segment: ThumbnailSegment) => void) | undefined;
   private shutdown = false;
 
@@ -66,6 +71,7 @@ export class PlaybackMediaService {
     this.ffmpegPath = options.ffmpegPath;
     this.logger = options.logger;
     this.beforeOpen = options.beforeOpen;
+    this.onIdle = options.onIdle;
     this.spawnImpl = options.spawnImpl ?? spawn;
   }
 
@@ -160,11 +166,13 @@ export class PlaybackMediaService {
     const stop = () => {
       if (stopped) return;
       stopped = true;
+      this.clearIdleTimer();
       response.stream.destroy();
       input.destroy();
       child.stdin?.destroy();
       child.kill();
       if (this.active === session) this.active = undefined;
+      this.notifyIdle();
     };
     const session: { stop: () => void } = { stop };
 
@@ -182,6 +190,7 @@ export class PlaybackMediaService {
         }
       }
       this.lastActivityAt = now;
+      this.scheduleIdle();
     });
 
     input.pipe(child.stdin!);
@@ -206,7 +215,9 @@ export class PlaybackMediaService {
     child.on('close', (code) => {
       if (!stopped) {
         stopped = true;
+        this.clearIdleTimer();
         if (this.active === session) this.active = undefined;
+        this.notifyIdle();
         if (code && code !== 0) {
           const tail = redactRtsp(stderr.trim().split(/\r?\n/).slice(-2).join(' '));
           this.logger?.warn(`playback ffmpeg exited ${code}: ${tail}`);
@@ -220,11 +231,49 @@ export class PlaybackMediaService {
     return { stream, stop };
   }
 
+  /** Check back once the session should have gone quiet. */
+  private scheduleIdle(): void {
+    if (this.idleTimer !== undefined) return;
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = undefined;
+      if (this.active === undefined || this.opening) return;
+      if (this.isStreaming()) {
+        this.scheduleIdle();
+        return;
+      }
+      this.notifyIdle(false);
+    }, PLAYBACK_IDLE_MS);
+    this.idleTimer.unref?.();
+  }
+
+  private clearIdleTimer(): void {
+    if (this.idleTimer === undefined) return;
+    clearTimeout(this.idleTimer);
+    this.idleTimer = undefined;
+  }
+
+  /**
+   * Let the preview indexer start a request it queued while playback owned the
+   * device. This fires when a session stops (`ended`) or when an open session
+   * goes idle; another session still opening or streaming keeps the device.
+   */
+  private notifyIdle(ended = true): void {
+    if (this.opening) return;
+    if (ended && this.active !== undefined) return;
+    if (this.isStreaming()) return;
+    try {
+      this.onIdle?.();
+    } catch (error) {
+      this.logger?.warn(`playback idle hook failed: ${redactRtsp(String(error))}`);
+    }
+  }
+
   /** Stop the active session on API shutdown. */
   cancelAll(): void {
     this.shutdown = true;
     this.active?.stop();
     this.active = undefined;
+    this.clearIdleTimer();
   }
 }
 

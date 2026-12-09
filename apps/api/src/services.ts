@@ -162,6 +162,9 @@ export function createServices(
       beforeOpen: () => {
         playbackThumbnails.cancelStandalone?.();
       },
+      onIdle: () => {
+        playbackThumbnails.pump?.();
+      },
     });
   playbackMedia.setThumbnailSink?.((stream, segment) => {
     playbackThumbnails.consume(stream, segment);

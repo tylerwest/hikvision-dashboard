@@ -266,6 +266,47 @@ describe('PlaybackMediaService', () => {
     now.mockRestore();
   });
 
+  it('frees the device when an open session stops sending bytes', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    try {
+      const client = new StubDownloadClient();
+      const child = fakeChild();
+      const onIdle = vi.fn();
+      const service = new PlaybackMediaService({
+        config: TEST_CONFIG,
+        client,
+        ffmpegPath: 'ffmpeg',
+        onIdle,
+        spawnImpl: vi.fn(() => child) as unknown as typeof spawn,
+      });
+
+      const opened = await service.open({
+        channel: 1,
+        start: '1970-06-03T01:53:39Z',
+        end: '1970-06-03T02:23:28Z',
+        segmentStart: '1970-06-03T01:53:29Z',
+        playbackUri: PLAYBACK_URI,
+      });
+      client.source.write(Buffer.from('imkh-frame'));
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(onIdle).not.toHaveBeenCalled();
+
+      // The session is still registered, but it has gone quiet: a preview that
+      // queued behind it must be able to start without waiting for a tab close.
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(service.isActive()).toBe(true);
+      expect(onIdle).toHaveBeenCalledTimes(1);
+
+      // Stopping the session is a second, final hand-off; no timer is left
+      // behind to fire again.
+      opened.stop();
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(onIdle).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('keeps playing when the thumbnail sink fails', async () => {
     const client = new StubDownloadClient();
     const child = fakeChild();
