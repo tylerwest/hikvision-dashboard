@@ -323,6 +323,25 @@ describe('playback source registration', () => {
     expect(fake.streams.has(session.stream)).toBe(false);
   });
 
+  it('reuses the same stream name when the same segment is opened again', async () => {
+    const fake = fakeGo2Rtc();
+    const service = new PlaybackService({ go2rtc: fake.client, config: TEST_CONFIG });
+
+    const request = {
+      channel: 1,
+      start: '1970-05-11T23:44:22Z',
+      end: '1970-05-12T00:22:21Z',
+    };
+    const first = await service.start(request);
+    // A page reload starts the same segment at the same second, so the derived
+    // stream name collides with the session it is replacing.
+    const second = await service.start(request);
+
+    expect(second.stream).toBe(first.stream);
+    expect(fake.streams.has(second.stream)).toBe(true);
+    await service.stopAll();
+  });
+
   it('allows one playback source at a time', async () => {
     const fake = fakeGo2Rtc();
     const service = new PlaybackService({ go2rtc: fake.client, config: TEST_CONFIG });

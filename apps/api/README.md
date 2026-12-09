@@ -406,9 +406,11 @@ and every write/editor family against a fake ISAPI device.
   timestamps align with the device. Each item carries a `source` derived from the archive
   metadata: `continuous`, `motion`, `alarm`, `manual`, or `unknown`. It is polled
   data with up to 45 s of latency, never real-time push.
-- **Playback** — one source at a time. A second `POST /api/playback` while a
-  source is open returns `capacity_reached`; `DELETE /api/playback/:stream`
-  frees it. The Playback pane uses one main player and no multi-channel tiles.
+- **Playback** — one source at a time. A second `POST /api/playback` for a
+  different source while one is open returns `capacity_reached`;
+  `DELETE /api/playback/:stream` frees it. Re-opening the same source (a page
+  reload on the same segment) replaces its own session. The Playback pane uses
+  one main player and no multi-channel tiles.
 
 Health carries no capability flags; snapshots are always available.
 

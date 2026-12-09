@@ -91,6 +91,12 @@ export class PlaybackService {
 
     await this.removeStale(request.channel, stream);
     this.pruneExpired();
+    // Re-opening the same source (a page reload on the same segment) reuses the
+    // deterministic stream name. Replace that session instead of counting it
+    // against capacity; otherwise the page can never load again until the TTL.
+    if (this.sessions.has(stream)) {
+      await this.stop(stream);
+    }
     if (this.sessions.size >= this.maxTiles) {
       throw new PlaybackError(
         'capacity_reached',
