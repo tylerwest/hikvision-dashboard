@@ -6,7 +6,7 @@ for its packages under `/usr/share/doc/*/copyright`.
 
 ## go2rtc
 
-The image bundles an unmodified `go2rtc` v1.9.15 binary from
+The image bundles an unmodified `go2rtc` v1.10.0 binary from
 [AlexxIT/go2rtc](https://github.com/AlexxIT/go2rtc), distributed under the MIT
 License.
 
