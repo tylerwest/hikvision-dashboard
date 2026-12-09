@@ -252,7 +252,10 @@ These are repository settings, not workflow code:
 - Make the GHCR package public, or keep it private and log the Unraid host in
   with a token that has `read:packages`.
 - Enable private vulnerability reporting for [SECURITY.md](SECURITY.md).
-- Keep Dependabot enabled for Actions, pnpm, and Docker updates.
+- Keep Dependabot version updates for Actions, pnpm, and Docker, and leave
+  Dependabot alerts plus automated security fixes on so advisory updates open
+  pull requests too. Dependabot commits use the `chore(deps)` prefix, and
+  minor/patch updates are grouped per ecosystem.
 
 ## Troubleshooting
 
