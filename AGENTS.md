@@ -77,4 +77,11 @@ starting work.
 
 9. **Always use Conventional Commits** for every commit message (`type(scope): summary`).
 
+10. **Review every file in a commit before committing.** List each staged file,
+    say what it is for, and decide whether it belongs in this change: no debug
+    output, no stray artifacts, no secrets or `.env`, no generated files that
+    should be ignored, no unrelated edits, no phase/private files in tracked
+    paths. Drop or split anything that does not answer "why is this in this
+    commit".
+
 **Important Note:** Prioritize brevity and concise thinking to preserve token usage.
