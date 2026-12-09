@@ -50,13 +50,20 @@ export function PlaybackPlayer({
     const video = videoRef.current;
     if (!video) return;
 
+    // A new source reuses the same <video> element, so a timeupdate from the
+    // previous media can arrive before the next metadata loads. Reporting it
+    // would pair the new session's start with the old element's position and
+    // move the clock to a time outside the open recording.
+    let sessionReady = false;
     const report = () => {
+      if (!sessionReady) return;
       const { startMs: base, onTime: emit } = callbacks.current;
       if (Number.isNaN(base)) return;
       emit(base + video.currentTime * 1_000);
     };
     const handleEnded = () => callbacks.current.onEnded();
     const handleReady = () => {
+      sessionReady = true;
       const {
         playing: shouldPlay,
         rate: currentRate,
