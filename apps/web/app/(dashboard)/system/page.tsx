@@ -1,6 +1,7 @@
 'use client';
 
 import { Freshness } from '@/components/shell/freshness';
+import { DeveloperSettings } from '@/components/system/developer-settings';
 import { DeviceCard } from '@/components/system/device-card';
 import { StatCard } from '@/components/system/stat-card';
 import { WarningBanner } from '@/components/system/warning-banner';
@@ -84,6 +85,8 @@ export default function SystemPage() {
           </div>
         </>
       )}
+
+      <DeveloperSettings />
     </>
   );
 }

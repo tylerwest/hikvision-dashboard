@@ -651,6 +651,14 @@ h2 {
   text-transform: uppercase;
 }
 
+.render-queue-row {
+  align-items: baseline;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem 0.9rem;
+  justify-content: space-between;
+}
+
 .stat-grid {
   display: grid;
   gap: 0.85rem;

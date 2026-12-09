@@ -4,6 +4,7 @@ import { useQuery } from '@tanstack/react-query';
 import { apiFetch } from './api';
 import { EVENTS_POLL_MS, type EventsDocument } from './events';
 import type { LiveChannel, StreamsDocument } from './streams';
+import type { ThumbnailQueueDocument } from './recordings';
 import type { HealthDocument, SessionDocument } from './types';
 
 export interface QueryFreshness {
@@ -54,6 +55,7 @@ export const queryKeys = {
   channels: ['channels'] as const,
   streams: ['streams'] as const,
   events: ['events'] as const,
+  renderQueue: ['render-queue'] as const,
 };
 
 export function useHealth() {
@@ -104,6 +106,19 @@ export function useEvents(minutes: number) {
     queryFn: () => apiFetch<EventsDocument>(`/api/events?minutes=${minutes}`),
     refetchInterval: EVENTS_POLL_MS,
     staleTime: 15_000,
+    retry: 1,
+    placeholderData: (previous) => previous,
+  });
+}
+
+/** Polls the preview render queue only while the developer tools are on. */
+export function useRenderQueue(enabled: boolean) {
+  return useQuery({
+    queryKey: queryKeys.renderQueue,
+    queryFn: () => apiFetch<ThumbnailQueueDocument>('/api/recordings/thumbnails/queue'),
+    refetchInterval: enabled ? 1_500 : false,
+    enabled,
+    staleTime: 0,
     retry: 1,
     placeholderData: (previous) => previous,
   });

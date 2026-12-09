@@ -58,6 +58,27 @@ export interface ThumbnailProgressDocument {
   complete: boolean;
 }
 
+/** Developer view of the preview render slot. */
+export interface ThumbnailQueueEntry {
+  channel: number;
+  segmentStart: string;
+  segmentEnd: string;
+  priorityAt: string | null;
+  frames: number;
+  tee: boolean;
+}
+
+export interface ThumbnailQueueDocument {
+  active: ThumbnailQueueEntry | null;
+  pending: {
+    channel: number;
+    segmentStart: string;
+    segmentEnd: string;
+    at: string | null;
+  } | null;
+  intervalSeconds: number;
+}
+
 /** Starts (or reports) the preview index for one recorded segment. */
 export function thumbnailIndexUrl(item: RecordingItem, atMs?: number): string {
   const params = new URLSearchParams({

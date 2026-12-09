@@ -310,6 +310,32 @@ describe('ThumbnailIndexService', () => {
     expect(client.calls).toHaveLength(1);
   });
 
+  it('reports the active pass and its priority time for developer tools', async () => {
+    const dir = await tempDir();
+    dirs.push(dir);
+    const service = new ThumbnailIndexService({
+      config: TEST_CONFIG,
+      client: new StubDownloadClient(),
+      ffmpegPath: 'ffmpeg',
+      dir,
+      spawnImpl: vi.fn(() => fakeChild()) as unknown as typeof spawn,
+    });
+
+    await service.ensure(SEGMENT, Date.parse('1970-06-03T01:53:39Z'));
+    const snapshot = await service.queue();
+    expect(snapshot.active).toMatchObject({
+      channel: 1,
+      segmentStart: SEGMENT.segmentStart,
+      priorityAt: '1970-06-03T01:53:39Z',
+      frames: 0,
+      tee: false,
+    });
+    expect(snapshot.pending).toBeNull();
+
+    service.cancel();
+    await expect(service.queue()).resolves.toMatchObject({ active: null, pending: null });
+  });
+
   it('queues a preview while playback is actively streaming', async () => {
     const dir = await tempDir();
     dirs.push(dir);
@@ -448,6 +474,7 @@ describe('thumbnail routes', () => {
     return {
       ensure: vi.fn(async () => ({ state: 'indexing' as const, frames: [], complete: false })),
       progress: vi.fn(async () => ({ state: 'missing' as const, frames: [], complete: false })),
+      queue: vi.fn(async () => ({ active: null, pending: null, intervalSeconds: 10 })),
       nearest: vi.fn(async () => null),
       consume: vi.fn(),
       isIndexing: vi.fn(() => false),
@@ -485,6 +512,36 @@ describe('thumbnail routes', () => {
       },
       Date.parse('1970-06-03T01:53:39Z'),
     );
+    await built.app.close();
+  });
+
+  it('serves the developer render queue snapshot', async () => {
+    const snapshot = {
+      active: {
+        channel: 1,
+        segmentStart: SEGMENT.segmentStart,
+        segmentEnd: SEGMENT.segmentEnd,
+        priorityAt: '1970-06-03T01:54:00Z',
+        frames: 7,
+        tee: true,
+      },
+      pending: null,
+      intervalSeconds: 10,
+    };
+    const thumbnails = stubThumbnails({ queue: vi.fn(async () => snapshot) });
+    const built = buildTestApp({ playbackThumbnails: thumbnails, authenticate: async () => true });
+    const { sid } = await login(built.app);
+    if (!sid) throw new Error('login failed');
+
+    const response = await built.app.inject({
+      method: 'GET',
+      url: '/api/recordings/thumbnails/queue',
+      cookies: { sid },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual(snapshot);
+    expect(response.headers['cache-control']).toContain('no-store');
     await built.app.close();
   });
 

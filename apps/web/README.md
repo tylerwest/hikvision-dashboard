@@ -218,6 +218,9 @@ second timer.
   the nearest frame is generated first; a miss retries while the pointer holds
   still, and each retry keeps that position at the front of the queue. Selecting
   a segment starts its index so the near-start is ready before a drag. `-10 s`/`+10 s` can cross into the neighbouring segment. The
+  **Developers** toggle under `/system` (kept in browser storage) adds a
+  render-queue panel at the bottom of Playback: the active preview pass, its
+  frames and priority time, and the request waiting behind it.
   recorded MSE path bounds its buffer so a long segment does not restart the
   player when the browser quota is reached.
 - `public/manifest.webmanifest` and `public/sw.js` provide the installable PWA.

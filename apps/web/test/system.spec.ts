@@ -380,6 +380,22 @@ test.describe('Read-only system pages (mocked device)', () => {
     await expect(page.getByText('Offline channels have no snapshot.')).toHaveCount(0);
   });
 
+  test('keeps the developer tools flag across reloads', async ({ page }) => {
+    await installSystemMocks(page);
+    await page.goto('/system');
+
+    const toggle = page.getByRole('checkbox', { name: 'Show developer tools' });
+    await expect(toggle).not.toBeChecked();
+    await toggle.check();
+    await expect(toggle).toBeChecked();
+    expect(
+      await page.evaluate(() => window.localStorage.getItem('hikvision-dashboard:developer-tools')),
+    ).toBe('1');
+
+    await page.reload();
+    await expect(page.getByRole('checkbox', { name: 'Show developer tools' })).toBeChecked();
+  });
+
   test('opens the focused channel in the live grid', async ({ page }) => {
     await installSystemMocks(page);
     await page.goto('/channels');

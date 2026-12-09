@@ -153,56 +153,57 @@ both. The web app rewrites `/api/*` to the API (`API_ORIGIN`, default
 
 ## Endpoints
 
-| Route                                 | Auth         | Purpose                                                      |
-| ------------------------------------- | ------------ | ------------------------------------------------------------ |
-| `GET /healthz`                        | public       | Liveness. Returns `ok` without touching the NVR.             |
-| `GET /readyz`                         | public       | Readiness. 200 when the NVR is reachable, 503 when not.      |
-| `GET /api/setup`                      | public       | Whether first-run setup is required.                         |
-| `POST /api/setup`                     | public*      | First-run save; disabled once a valid config exists.         |
-| `POST /api/setup/test`                | public*      | Test first-run credentials without writing.                  |
-| `GET /api/config`                     | session      | Stored NVR settings and read-only deployment facts.          |
-| `POST /api/config/test`               | session+CSRF | Test edited connection settings without saving.              |
-| `PUT /api/config`                     | session+CSRF | Validate, save, clear media sources, and restart the API.    |
-| `POST /api/session`                   | public       | Validate credentials and create the session.                 |
-| `GET /api/session`                    | session      | Current user, CSRF token, and absolute expiry.               |
-| `DELETE /api/session`                 | session+CSRF | Destroy the session and clear `sid`/`_csrf`.                 |
-| `GET /api/health`                     | session      | Aggregated device, clock, storage, channel, and media state. |
-| `GET /api/channels`                   | session      | Channels with source IP, stream names/params, and state.     |
-| `GET /api/system/info`                | session      | Device identity, serial/MAC, uptime, CPU, and memory.        |
-| `GET /api/system/time`                | session      | Device time, skew, mode, and NTP servers.                    |
-| `GET /api/system/network`             | session      | IP/mask/gateway, DNS servers, MAC address, and UPnP state.   |
-| `GET /api/system/storage`             | session      | HDD status, capacity, used/free, SMART, work mode.           |
-| `GET /api/system/users`               | session      | Device user list.                                            |
-| `GET /api/warnings`                   | session      | Derived NTP, clock, storage, UPnP, media, offline warnings.  |
-| `GET /api/streams`                    | session      | Public go2rtc base URL and WHEP/MSE/HLS paths.               |
-| `GET /api/channels/:id/snapshot`      | session      | Proxied ISAPI JPEG snapshot.                                 |
-| `GET /api/recordings/days`            | session      | Recording days for a channel/month (`dailyDistribution`).    |
-| `GET /api/recordings`                 | session      | Recording search with pagination and ±1 day clock window.    |
-| `GET /api/recordings/snapshot`        | session      | JPEG extracted at a recording timestamp.                     |
-| `GET /api/recordings/thumbnails`      | session      | Start/report the timeline preview index for a segment.       |
-| `GET /api/recordings/thumbnail`       | session      | Cached preview JPEG at a time, with `X-Thumbnail-Time`.      |
-| `POST /api/playback`                  | session+CSRF | Register a `pb_*` go2rtc playback source.                    |
-| `GET /api/playback/:stream/media`     | session      | Fragmented MP4 for MSE, remuxed from the IMKH download.      |
-| `DELETE /api/playback/:stream`        | session+CSRF | Remove a playback source.                                    |
-| `POST /api/exports`                   | session+CSRF | Queue an MP4 export job.                                     |
-| `GET /api/exports`                    | session      | List export jobs.                                            |
-| `GET /api/exports/:id`                | session      | Job status and progress.                                     |
-| `GET /api/exports/:id/download`       | session      | Download the completed `video/mp4`.                          |
-| `GET /api/editors/:channel/:kind`     | admin        | Read a motion/privacy/line/field/OSD editor document.        |
-| `PUT /api/editors/:channel/:kind`     | admin+CSRF   | Validate, write, and verify an editor document.              |
-| `PUT /api/channels/:id`               | admin+CSRF   | Rename a proxy channel (full document, verified).            |
-| `PUT /api/channels/:id/streams/:kind` | admin+CSRF   | Change resolution/bitrate/fps for main or sub.               |
-| `GET /api/channels/:id/plan`          | admin        | Seven-day recording plan for a channel's track.              |
-| `PUT /api/channels/:id/plan`          | admin+CSRF   | Write and verify all seven recording days.                   |
-| `GET /api/recordings/tracks/:id/plan` | admin        | Same plan addressed by device track id.                      |
-| `PUT /api/recordings/tracks/:id/plan` | admin+CSRF   | Same plan addressed by device track id.                      |
-| `PUT /api/system/time/zone`           | admin+CSRF   | Write a firmware time-zone token and verify the read-back.   |
-| `PUT /api/system/time/ntp`            | admin+CSRF   | Save NTP server 1 and switch the device to NTP mode.         |
-| `POST /api/system/time/ntp/check`     | admin+CSRF   | UDP-probe the NTP server and report its offset/stratum.      |
-| `GET /api/system/timezones`           | session      | IANA time zones with their firmware tokens for the editor.   |
-| `PUT /api/system/network/upnp`        | admin+CSRF   | Enable or disable UPnP while preserving port mappings.       |
-| `GET /api/audit`                      | admin        | Paged write-attempt log with a change summary; no bodies.    |
-| `GET /api/events`                     | session      | Polled recent recordings; `minutes` selects the window.      |
+| Route                                  | Auth         | Purpose                                                      |
+| -------------------------------------- | ------------ | ------------------------------------------------------------ |
+| `GET /healthz`                         | public       | Liveness. Returns `ok` without touching the NVR.             |
+| `GET /readyz`                          | public       | Readiness. 200 when the NVR is reachable, 503 when not.      |
+| `GET /api/setup`                       | public       | Whether first-run setup is required.                         |
+| `POST /api/setup`                      | public*      | First-run save; disabled once a valid config exists.         |
+| `POST /api/setup/test`                 | public*      | Test first-run credentials without writing.                  |
+| `GET /api/config`                      | session      | Stored NVR settings and read-only deployment facts.          |
+| `POST /api/config/test`                | session+CSRF | Test edited connection settings without saving.              |
+| `PUT /api/config`                      | session+CSRF | Validate, save, clear media sources, and restart the API.    |
+| `POST /api/session`                    | public       | Validate credentials and create the session.                 |
+| `GET /api/session`                     | session      | Current user, CSRF token, and absolute expiry.               |
+| `DELETE /api/session`                  | session+CSRF | Destroy the session and clear `sid`/`_csrf`.                 |
+| `GET /api/health`                      | session      | Aggregated device, clock, storage, channel, and media state. |
+| `GET /api/channels`                    | session      | Channels with source IP, stream names/params, and state.     |
+| `GET /api/system/info`                 | session      | Device identity, serial/MAC, uptime, CPU, and memory.        |
+| `GET /api/system/time`                 | session      | Device time, skew, mode, and NTP servers.                    |
+| `GET /api/system/network`              | session      | IP/mask/gateway, DNS servers, MAC address, and UPnP state.   |
+| `GET /api/system/storage`              | session      | HDD status, capacity, used/free, SMART, work mode.           |
+| `GET /api/system/users`                | session      | Device user list.                                            |
+| `GET /api/warnings`                    | session      | Derived NTP, clock, storage, UPnP, media, offline warnings.  |
+| `GET /api/streams`                     | session      | Public go2rtc base URL and WHEP/MSE/HLS paths.               |
+| `GET /api/channels/:id/snapshot`       | session      | Proxied ISAPI JPEG snapshot.                                 |
+| `GET /api/recordings/days`             | session      | Recording days for a channel/month (`dailyDistribution`).    |
+| `GET /api/recordings`                  | session      | Recording search with pagination and ±1 day clock window.    |
+| `GET /api/recordings/snapshot`         | session      | JPEG extracted at a recording timestamp.                     |
+| `GET /api/recordings/thumbnails`       | session      | Start/report the timeline preview index for a segment.       |
+| `GET /api/recordings/thumbnails/queue` | session      | Developer view of the preview render slot and its queue.     |
+| `GET /api/recordings/thumbnail`        | session      | Cached preview JPEG at a time, with `X-Thumbnail-Time`.      |
+| `POST /api/playback`                   | session+CSRF | Register a `pb_*` go2rtc playback source.                    |
+| `GET /api/playback/:stream/media`      | session      | Fragmented MP4 for MSE, remuxed from the IMKH download.      |
+| `DELETE /api/playback/:stream`         | session+CSRF | Remove a playback source.                                    |
+| `POST /api/exports`                    | session+CSRF | Queue an MP4 export job.                                     |
+| `GET /api/exports`                     | session      | List export jobs.                                            |
+| `GET /api/exports/:id`                 | session      | Job status and progress.                                     |
+| `GET /api/exports/:id/download`        | session      | Download the completed `video/mp4`.                          |
+| `GET /api/editors/:channel/:kind`      | admin        | Read a motion/privacy/line/field/OSD editor document.        |
+| `PUT /api/editors/:channel/:kind`      | admin+CSRF   | Validate, write, and verify an editor document.              |
+| `PUT /api/channels/:id`                | admin+CSRF   | Rename a proxy channel (full document, verified).            |
+| `PUT /api/channels/:id/streams/:kind`  | admin+CSRF   | Change resolution/bitrate/fps for main or sub.               |
+| `GET /api/channels/:id/plan`           | admin        | Seven-day recording plan for a channel's track.              |
+| `PUT /api/channels/:id/plan`           | admin+CSRF   | Write and verify all seven recording days.                   |
+| `GET /api/recordings/tracks/:id/plan`  | admin        | Same plan addressed by device track id.                      |
+| `PUT /api/recordings/tracks/:id/plan`  | admin+CSRF   | Same plan addressed by device track id.                      |
+| `PUT /api/system/time/zone`            | admin+CSRF   | Write a firmware time-zone token and verify the read-back.   |
+| `PUT /api/system/time/ntp`             | admin+CSRF   | Save NTP server 1 and switch the device to NTP mode.         |
+| `POST /api/system/time/ntp/check`      | admin+CSRF   | UDP-probe the NTP server and report its offset/stratum.      |
+| `GET /api/system/timezones`            | session      | IANA time zones with their firmware tokens for the editor.   |
+| `PUT /api/system/network/upnp`         | admin+CSRF   | Enable or disable UPnP while preserving port mappings.       |
+| `GET /api/audit`                       | admin        | Paged write-attempt log with a change summary; no bodies.    |
+| `GET /api/events`                      | session      | Polled recent recordings; `minutes` selects the window.      |
 
 `*` The setup write/test endpoints are public only while no valid
 `/data/config.json` exists; once configured they return `409
@@ -477,6 +478,9 @@ Health carries no capability flags; snapshots are always available.
   40-minute pass was still running returned the media header in 364 ms instead
   of waiting for the pass. Re-verified 2026-12-09 after the idle-playback fix: a
   cold hover rendered in ~5 s with no playback session opened on page load.
+  `GET /api/recordings/thumbnails/queue` exposes the active pass (channel,
+  segment, frames written, hovered priority time, tee or reading) and the
+  pending request for the developer panel; it only reads the manifest.
 
 ### Export jobs
 

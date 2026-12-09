@@ -217,6 +217,16 @@ export function registerRecordingRoutes(
   });
 
   /**
+   * Developer view of the render queue: the segment holding the single device
+   * slot, the frames it has written, and the newest request waiting behind it.
+   */
+  app.get('/api/recordings/thumbnails/queue', async (_request, reply) => {
+    const snapshot = await dependencies.thumbnails.queue();
+    reply.header('Cache-Control', 'private, no-store');
+    return reply.send(snapshot);
+  });
+
+  /**
    * The indexed frame at or before `at`, with its own source time. A miss
    * returns 404 rather than a frame from a different moment.
    */

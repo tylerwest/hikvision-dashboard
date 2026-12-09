@@ -272,6 +272,24 @@ async function installMockEnvironment(
       }),
     }),
   );
+  await page.route('**/api/recordings/thumbnails/queue', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        active: {
+          channel: 1,
+          segmentStart: SEGMENT.start,
+          segmentEnd: SEGMENT.end,
+          priorityAt: '1970-05-11T22:15:00Z',
+          frames: 12,
+          tee: false,
+        },
+        pending: null,
+        intervalSeconds: 10,
+      }),
+    }),
+  );
   await page.route(/\/api\/recordings\/thumbnail\?/, (route) => {
     if (options.thumbnailMiss) {
       return route.fulfill({
@@ -617,6 +635,25 @@ test.describe('Playback UI (mocked device)', () => {
     await expect(card).toBeVisible();
     await expect(card).toContainText('Preview not ready');
     await expect(card.locator('img')).toHaveCount(0);
+  });
+
+  test('shows the render queue only with the developer tools flag', async ({ page }) => {
+    await installMockEnvironment(page);
+
+    await page.goto('/playback');
+    await expect(page.locator('.render-queue')).toHaveCount(0);
+
+    await page.addInitScript(() =>
+      window.localStorage.setItem('hikvision-dashboard:developer-tools', '1'),
+    );
+    await page.reload();
+
+    const panel = page.locator('.render-queue');
+    await expect(panel).toBeVisible();
+    await expect(panel).toContainText('CH 1');
+    await expect(panel).toContainText('12 frames');
+    await expect(panel).toContainText('reading');
+    await expect(panel).toContainText('priority 22:15:00');
   });
 
   test('steps ten seconds and seeks to the clicked time', async ({ page }) => {

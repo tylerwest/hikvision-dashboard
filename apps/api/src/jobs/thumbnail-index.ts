@@ -55,6 +55,32 @@ export interface ThumbnailHit {
   at: string;
 }
 
+export interface ThumbnailQueueEntry {
+  channel: number;
+  segmentStart: string;
+  segmentEnd: string;
+  /** Hovered time the pass writes next, when the pointer set one. */
+  priorityAt: string | null;
+  /** Frames written so far for this segment. */
+  frames: number;
+  /** True when the pass reads a tee of the playback download. */
+  tee: boolean;
+}
+
+export interface ThumbnailQueuePending {
+  channel: number;
+  segmentStart: string;
+  segmentEnd: string;
+  at: string | null;
+}
+
+/** Developer view of the single render slot and the request waiting behind it. */
+export interface ThumbnailQueueSnapshot {
+  active: ThumbnailQueueEntry | null;
+  pending: ThumbnailQueuePending | null;
+  intervalSeconds: number;
+}
+
 export interface ThumbnailLogger {
   warn: (fields: object | string, message?: string) => void;
   debug: (fields: object | string, message?: string) => void;
@@ -96,6 +122,7 @@ export class ThumbnailIndexService {
   private readonly spawnImpl: typeof spawn;
   private readonly now: () => number;
   private activeKey: string | null = null;
+  private activeSegment: ThumbnailSegment | null = null;
   private activeChild: ReturnType<typeof spawn> | null = null;
   private activeStream: Readable | null = null;
   /** True when the active pass reads a tee of the playback download. */
@@ -163,6 +190,7 @@ export class ThumbnailIndexService {
     // two downloads. Each claim is tagged so a late response can be discarded.
     const generation = this.generation;
     this.activeKey = key;
+    this.activeSegment = segment;
     this.activeTee = false;
     this.activePriorityAtMs = priorityAt;
     this.cancelled = false;
@@ -183,6 +211,7 @@ export class ThumbnailIndexService {
     } catch (error) {
       if (this.generation === generation) {
         this.activeKey = null;
+        this.activeSegment = null;
         this.activePriorityAtMs = null;
       }
       this.logger?.warn({
@@ -214,6 +243,7 @@ export class ThumbnailIndexService {
     if (this.activeKey !== null) return;
     const key = keyFor(segment);
     this.activeKey = key;
+    this.activeSegment = segment;
     this.activeTee = true;
     this.activePriorityAtMs = null;
     this.cancelled = false;
@@ -232,6 +262,33 @@ export class ThumbnailIndexService {
     const active = this.activeKey === keyFor(segment);
     if (active) return progressOf(manifest, 'indexing');
     return progressOf(manifest, manifest?.complete ? 'complete' : manifest ? 'partial' : 'missing');
+  }
+
+  /** Developer snapshot of the render slot and the request waiting behind it. */
+  async queue(): Promise<ThumbnailQueueSnapshot> {
+    const segment = this.activeSegment;
+    const manifest = segment ? await this.readManifest(segment) : null;
+    return {
+      active: segment
+        ? {
+            channel: segment.channel,
+            segmentStart: segment.segmentStart,
+            segmentEnd: segment.segmentEnd,
+            priorityAt: isoOrNull(this.activePriorityAtMs),
+            frames: manifest?.frames.length ?? 0,
+            tee: this.activeTee,
+          }
+        : null,
+      pending: this.pending
+        ? {
+            channel: this.pending.segment.channel,
+            segmentStart: this.pending.segment.segmentStart,
+            segmentEnd: this.pending.segment.segmentEnd,
+            at: isoOrNull(this.pending.atMs),
+          }
+        : null,
+      intervalSeconds: THUMBNAIL_INTERVAL_SECONDS,
+    };
   }
 
   /**
@@ -283,6 +340,7 @@ export class ThumbnailIndexService {
     this.activeStream = null;
     this.activeChild = null;
     this.activeKey = null;
+    this.activeSegment = null;
     this.activeTee = false;
     this.activePriorityAtMs = null;
   }
@@ -337,6 +395,7 @@ export class ThumbnailIndexService {
         // must not lose its stream or child to this cleanup.
         if (this.activeKey !== key) return;
         this.activeKey = null;
+        this.activeSegment = null;
         this.activeTee = false;
         this.activePriorityAtMs = null;
         this.activeStream = null;
@@ -622,6 +681,7 @@ export class ThumbnailIndexService {
 export interface Thumbnails {
   ensure(segment: ThumbnailSegment, atMs?: number): Promise<ThumbnailProgress>;
   progress(segment: ThumbnailSegment): Promise<ThumbnailProgress>;
+  queue(): Promise<ThumbnailQueueSnapshot>;
   nearest(segment: ThumbnailSegment, atMs: number): Promise<ThumbnailHit | null>;
   consume(stream: Readable, segment: ThumbnailSegment): void;
   isIndexing(segment: ThumbnailSegment): boolean;
@@ -634,6 +694,10 @@ export interface Thumbnails {
 
 export function keyFor(segment: ThumbnailSegment): string {
   return `${segment.channel}/${Date.parse(segment.segmentStart)}`;
+}
+
+function isoOrNull(ms: number | null): string | null {
+  return ms === null ? null : new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
 }
 
 function progressOf(manifest: ThumbnailManifest | null, state: ThumbnailState): ThumbnailProgress {
