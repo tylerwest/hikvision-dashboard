@@ -1,6 +1,6 @@
 ---
 name: create-release
-description: Prepare, verify, push, tag, open the pull request for, and merge a new hikvision-dashboard release (normal or hotfix). Use when the developer wants to ship a new version, cut a release branch, bump the version, publish a GHCR image, or create a patch/minor release.
+description: Prepare, verify, push, tag, open the pull request for, and merge a new hikvision-dashboard release. Use when the developer wants to ship a new version, bump the version, publish a GHCR image, or create a patch or minor release.
 ---
 
 # Create a release
@@ -13,19 +13,16 @@ changing anything.
 
 - **Version**: SemVer `MAJOR.MINOR.PATCH` (root `package.json` is the source of
   truth). Ask if not given.
-- **Type**: normal release (from `develop`, branch `release/<major.minor>`) or
-  hotfix (from `main`, branch `hotfix/<version>`). Ask if ambiguous.
-
-A patch such as `0.1.1` is a normal release on `release/0.1` when cut from
-`develop`; use a hotfix branch only when the fix must come from `main`.
+- **Type**: normal or patch. A patch first needs its fix merged into `main`;
+  after that the version-bump path is the same.
 
 ## Guardrails
 
 - Never push to a remote, tag, or open a PR without explicit approval from the
   developer. Commit locally first, then ask.
-- `main` and `develop` are protected: all changes arrive through PRs.
-- Release PRs target `main`. Feature/fix/chore PRs target `develop`.
-- Merge releases with a merge commit (`--no-ff`); never squash a release branch.
+- `main` is protected: all changes arrive through pull requests.
+- Every pull request targets `main` and is merged with squash. Never use a merge
+  commit.
 - A tag must equal root `package.json` exactly, with no `v` prefix. The publish
   workflow rejects a mismatch.
 - Never move or delete a git tag that already published an image. Ship a new
@@ -35,20 +32,23 @@ A patch such as `0.1.1` is a normal release on `release/0.1` when cut from
 
 ## 1. Prepare the branch and version
 
-Normal release:
-
-```bash
-git switch develop
-git pull --ff-only
-git switch -c release/<major.minor>
-```
-
-Hotfix:
+For a patch, land the fix first:
 
 ```bash
 git switch main
 git pull --ff-only
-git switch -c hotfix/<version>
+git switch -c fix/<slug>
+# smallest fix plus a regression test
+git commit -am "fix: <summary>"
+# push, open a PR into main, squash it after the checks pass
+```
+
+Then cut the version bump:
+
+```bash
+git switch main
+git pull --ff-only
+git switch -c chore/release-<version>
 ```
 
 Bump the version:
@@ -61,9 +61,6 @@ Bump the version:
 git add package.json apps/*/package.json
 git commit -m "chore: release <version>"
 ```
-
-Hotfixes also include the smallest fix plus a regression test, committed
-separately before the version bump.
 
 ## 2. Run the release gate
 
@@ -89,15 +86,16 @@ confirm:
 - `http://127.0.0.1:3001/api/setup` reports `"required":true`.
 
 `container.yml` runs the same smoke test in CI. Do not proceed on a failure —
-fix it on the release branch (fixes only) and re-run the gate.
+fix it on the release branch and re-run the gate.
 
 ## 3. Push and open the release PR
 
 Ask for approval, then:
 
 ```bash
-git push -u origin <release-or-hotfix-branch>
-gh pr create --base main --head <branch> --title "Release <version>"
+git push -u origin chore/release-<version>
+gh pr create --base main --head chore/release-<version> \
+  --title "chore: release <version>"
 ```
 
 The PR needs the `checks`, `web-e2e`, and `image` status checks green. Do not
@@ -105,12 +103,13 @@ retitle or re-scope it into feature work.
 
 ## 4. Merge
 
-After the checks pass, merge with a merge commit. Do not squash.
+After the checks pass, squash the pull request and delete the branch. The squash
+commit is the release commit on `main`.
 
-If the developer merges in the UI, confirm the merge method is **Create a merge
-commit**.
+If the developer merges in the UI, confirm the merge method is **Squash and
+merge**.
 
-## 5. Tag the merge commit
+## 5. Tag the release commit
 
 Only after the release PR is merged and `main` contains it:
 
@@ -159,29 +158,7 @@ gh release create <version> --generate-notes --title "<version>"
 
 Include the image digest in the notes.
 
-## 8. Back-merge `main` into `develop` and clean up
-
-```bash
-git switch develop
-git pull --ff-only
-git switch -c chore/back-merge-<version>
-git merge --no-ff main
-git push -u origin chore/back-merge-<version>
-gh pr create --base develop --head chore/back-merge-<version> \
-  --title "chore: back-merge <version>"
-```
-
-Ask for approval before pushing. Merge that PR with a merge commit, then delete
-the release/hotfix branch locally and remotely:
-
-```bash
-git switch develop
-git pull --ff-only
-git branch -d <release-or-hotfix-branch>
-git push origin --delete <release-or-hotfix-branch>
-```
-
-## 9. Deployment follow-up
+## 8. Deployment follow-up
 
 If the Unraid template pins a version instead of `latest`, update it to the new
 version or digest. Otherwise nothing else is needed — `latest` already moved.
@@ -190,8 +167,8 @@ version or digest. Otherwise nothing else is needed — `latest` already moved.
 
 - **Tag/version mismatch**: delete the unpublished tag, fix `package.json`, and
   retag. Never move a tag that already published an image.
-- **Checks failed on the tag**: fix on `main` through a hotfix, then create a
-  new patch tag.
+- **Checks failed on the tag**: fix on `main` through a `fix/*` pull request,
+  then create a new patch tag.
 - **Publish failed before any image was pushed**: re-run the failed job
   (Actions → Publish image → Re-run), or run
   `gh workflow run publish.yml --ref <version>`. Do not use manual dispatch to
@@ -203,7 +180,6 @@ version or digest. Otherwise nothing else is needed — `latest` already moved.
 
 - [ ] Version is the same in root and app `package.json`, tag matches exactly.
 - [ ] Release gate passed, including the container smoke test.
-- [ ] Release PR merged into `main` with a merge commit.
+- [ ] Release PR squashed into `main`.
 - [ ] Tag pushed; `Publish image` finished; digest recorded.
 - [ ] GitHub release created.
-- [ ] `main` back-merged into `develop`; release branch deleted.

@@ -46,11 +46,10 @@ pnpm --filter web test:ci
 `test:ci` is the credential-free browser gate: mocked specs only, Chromium only,
 no NVR. It is the browser check that also runs on GitHub-hosted runners.
 
-The same checks run in CI on every pull request and push to `main`, `develop`,
-`release/**`, and `hotfix/**`. A version tag such as `0.2.0` runs the same checks
-and publishes the image to `ghcr.io/tylerwest/hikvision-dashboard`; a `main`
-push does not publish. See [RELEASES.md](RELEASES.md) for the branch and release
-procedure.
+The same checks run in CI on every pull request and push to `main`. A version
+tag such as `0.2.0` runs the same checks and publishes the image to
+`ghcr.io/tylerwest/hikvision-dashboard`; a `main` push does not publish. See
+[RELEASES.md](RELEASES.md) for the branch and release procedure.
 
 Do not commit `.env`, `.data/`, local engineering artifacts, device captures, or
 credentials.

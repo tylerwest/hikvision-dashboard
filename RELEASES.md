@@ -1,43 +1,33 @@
 # Releases
 
-This repository uses a trimmed Git Flow. `main` is production, `develop` is
-integration, and a version tag is the release event. The release tag publishes
-the container image to GHCR.
+This repository uses GitHub Flow. `main` is the default branch, the integration
+branch, and the only long-lived branch. Work lands through short-lived pull
+requests, and a version tag is the release event that publishes the container
+image to GHCR.
+
+`main` is the next release, not what users are running. Users run a version tag
+or an image digest.
 
 The workflow files are the enforcement point. If this document and the
 workflows disagree, fix the workflow before tagging.
 
 ## Branch model
 
-| Branch                  | Created from | Merges into            | Purpose                                               |
-| ----------------------- | ------------ | ---------------------- | ----------------------------------------------------- |
-| `main`                  | -            | -                      | Production. Only release and hotfix merges land here. |
-| `develop`               | `main`       | -                      | Integration. Feature work lands here.                 |
-| `feature/<slug>`        | `develop`    | `develop`              | One feature or change.                                |
-| `fix/<slug>`            | `develop`    | `develop`              | A non-release bug fix.                                |
-| `chore/<slug>`          | `develop`    | `develop`              | Housekeeping such as a `main` back-merge or docs.     |
-| `release/<major.minor>` | `develop`    | `main`, then `develop` | Version bump and release fixes only.                  |
-| `hotfix/<version>`      | `main`       | `main`, then `develop` | Minimal production fix.                               |
-
-If you use the git-flow client, configure the clone for this repository's
-branches and no version-tag prefix:
-
-```bash
-git config gitflow.branch.master main
-git config gitflow.branch.develop develop
-git config gitflow.prefix.versiontag ""
-```
-
-That configuration is local to the clone and is not committed.
+| Branch           | Created from | Merges into | Purpose                                     |
+| ---------------- | ------------ | ----------- | ------------------------------------------- |
+| `main`           | -            | -           | Default and integration; tagged to release. |
+| `feature/<slug>` | `main`       | `main`      | One feature or change.                      |
+| `fix/<slug>`     | `main`       | `main`      | A bug fix or patch-release change.          |
+| `chore/<slug>`   | `main`       | `main`      | Housekeeping, docs, or the version bump.    |
 
 Rules:
 
-- `main` and `develop` are protected; changes arrive through pull requests.
-- Features never branch from `main`.
-- A release branch accepts version bumps, documentation, and fixes only. No new
-  features.
-- Release and hotfix merges use `--no-ff` so the release boundary is visible.
-- Delete release and hotfix branches after the back-merge.
+- `main` is protected; changes arrive through pull requests.
+- Branch from `main`, and update the branch from `main` before merging when the
+  pull request is out of date.
+- A release is a squashed version-bump pull request, then a tag on `main`.
+- Delete branches after the pull request merges.
+- There are no long-lived side branches and no back-merges.
 
 ## Branch protection
 
@@ -45,14 +35,13 @@ Repository rulesets (Settings → Rules → Rulesets) enforce this model. The br
 rulesets are active and have no bypass actors, so repository administrators are
 bound by them too.
 
-| Ruleset   | Targets              | Rules                                                                                                                                                                                                                |
-| --------- | -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `develop` | `refs/heads/develop` | Require a pull request (0 approvals, resolved threads, squash or merge commits); require the `checks`, `web-e2e`, and `image` status checks with branches up to date; block force pushes and deletion.               |
-| `main`    | `refs/heads/main`    | Require a pull request (0 approvals, resolved threads, merge commits only); require the same three status checks with branches up to date; block force pushes and deletion. Release and hotfix merges use `--no-ff`. |
-| `tags`    | `refs/tags/[0-9]*`   | Restrict creation to the Maintain role; block force updates and deletion.                                                                                                                                            |
+| Ruleset | Targets            | Rules                                                                                                                                                                                             |
+| ------- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `main`  | `refs/heads/main`  | Require a pull request (0 approvals, resolved threads, squash merges only); require the `checks`, `web-e2e`, and `image` status checks with branches up to date; block force pushes and deletion. |
+| `tags`  | `refs/tags/[0-9]*` | Restrict creation to the Maintain role; block force updates and deletion.                                                                                                                         |
 
-`develop` is the repository default branch, so pull requests target it unless a
-different base is chosen. Release and hotfix pull requests must select `main`.
+`main` is the repository default branch, so pull requests target it unless a
+different base is chosen.
 
 The required check names are the CI job names: `checks` and `web-e2e` from
 `ci.yml`, and `image` from `container.yml`. Renaming a job requires updating the
@@ -74,26 +63,44 @@ to one and enable stale-approval dismissal if a second reviewer joins.
 ## Day-to-day work
 
 ```bash
-git switch develop
+git switch main
 git pull --ff-only
 git switch -c feature/27-release-ci
 # implement and commit
 git push -u origin feature/27-release-ci
 ```
 
-Open a pull request into `develop`. CI must pass before merge. Squash or merge
-the feature branch according to the pull request, then delete the branch.
+Open a pull request into `main`. CI must pass before merge. Squash the pull
+request and delete the branch.
+
+If `main` moves while the pull request is open, update the branch from `main`
+and wait for the checks to run again on the new head before merging.
+
+## Concurrent work
+
+Two features branch from `main` independently. The first pull request to merge
+moves `main`; the second becomes out of date. Because the ruleset requires
+branches to be up to date, the second author merges or rebases `main` into their
+branch, resolves conflicts, and waits for `checks`, `web-e2e`, and `image` to
+pass again. That rerun is the integration proof: the second change is tested
+against the first.
+
+Tests cannot prove that every pair of features composes. The tag still runs the
+full gate and the container smoke test on the combined `main` commit before an
+image is published. A GitHub merge queue is not enabled; the update-and-rerun
+loop is sufficient at the current merge volume.
 
 ## Normal release
 
-1. Cut the release branch and bump the version.
+1. Cut the version bump and commit it.
 
    ```bash
-   git switch develop
+   git switch main
    git pull --ff-only
-   git switch -c release/0.2
+   git switch -c chore/release-0.2.0
    # edit the root package.json version to 0.2.0
-   git add package.json
+   # keep apps/api and apps/web versions in step
+   git add package.json apps/*/package.json
    git commit -m "chore: release 0.2.0"
    ```
 
@@ -117,14 +124,15 @@ the feature branch according to the pull request, then delete the branch.
 3. Push the branch and open a pull request into `main`.
 
    ```bash
-   git push -u origin release/0.2
-   gh pr create --base main --head release/0.2 --title "Release 0.2.0"
+   git push -u origin chore/release-0.2.0
+   gh pr create --base main --head chore/release-0.2.0 \
+     --title "chore: release 0.2.0"
    ```
 
-4. Merge with a merge commit after the checks pass. Do not squash a release
-   branch.
+4. Squash the pull request after the checks pass. The squash commit is the
+   release commit on `main`.
 
-5. Tag the merge commit on `main`.
+5. Tag that commit on `main`.
 
    ```bash
    git switch main
@@ -158,69 +166,35 @@ the feature branch according to the pull request, then delete the branch.
    gh release create 0.2.0 --generate-notes --title "0.2.0"
    ```
 
-9. Back-merge `main` into `develop` and clean up.
+9. If the Unraid template pins a version instead of `latest`, update it to the
+   new version or digest.
 
-   `develop` rejects direct pushes, so the back-merge is a pull request. The
-   `develop` ruleset allows merge commits for exactly this case.
+## Patch release
 
-   ```bash
-   git switch develop
-   git pull --ff-only
-   git switch -c chore/back-merge-0.2.0
-   git merge --no-ff main
-   git push -u origin chore/back-merge-0.2.0
-   gh pr create --base develop --head chore/back-merge-0.2.0 \
-     --title "chore: back-merge 0.2.0"
-   ```
-
-   Merge that pull request with a merge commit, then delete the branches.
-
-   ```bash
-   git switch develop
-   git pull --ff-only
-   git branch -d release/0.2
-   git push origin --delete release/0.2
-   ```
-
-10. If the Unraid template pins a version instead of `latest`, update it to the
-    new version or digest.
-
-## Hotfix release
-
-1. Branch from `main`.
+1. Branch from `main` and apply the smallest fix plus a regression test.
 
    ```bash
    git switch main
    git pull --ff-only
-   git switch -c hotfix/0.2.1
+   git switch -c fix/0.2.1-timeline-seek
    ```
 
-2. Apply the smallest fix and add a regression test. Do not include unrelated
-   changes.
-3. Run the release gate from the normal-release section.
-4. Open a pull request into `main`, merge with `--no-ff`, then tag the merge
-   commit:
+2. Open a pull request into `main`, squash it after the checks pass, and delete
+   the branch.
+3. Cut the version bump and tag as in a normal release.
 
-   ```bash
-   git switch main
-   git pull --ff-only
-   git tag -a 0.2.1 -m "0.2.1"
-   git push origin 0.2.1
-   ```
-
-5. Back-merge `main` into `develop` through a pull request, as in the normal
-   release, then delete the hotfix branch.
-
-Hotfix tags publish exactly like normal releases and move `latest` forward.
+A patch is cut from `main`, so it includes every change already merged there.
+This project supports the latest release only. Patching an older release line
+would require a maintenance branch and a new plan; do not improvise one.
 
 ## GHCR tags
 
-| Git event                                      | GHCR tags                |
-| ---------------------------------------------- | ------------------------ |
-| Tag `0.2.0`                                    | `0.2.0`, `0.2`, `latest` |
-| Manual dispatch on tag `0.2.0`                 | Same tags                |
-| Pull request                                   | No image published       |
-| Push to `main`, `develop`, or a feature branch | No image published       |
+| Git event                          | GHCR tags                |
+| ---------------------------------- | ------------------------ |
+| Tag `0.2.0`                        | `0.2.0`, `0.2`, `latest` |
+| Manual dispatch on tag `0.2.0`     | Same tags                |
+| Pull request                       | No image published       |
+| Push to `main` or a feature branch | No image published       |
 
 Only version tags are published, so the package page's install command always
 shows `latest` or a release number. Commit identity is in the image's `revision`
@@ -235,8 +209,7 @@ docker pull ghcr.io/tylerwest/hikvision-dashboard@sha256:<digest>
 
 ## CI gates
 
-Pull requests and pushes to `main`, `develop`, `release/**`, and `hotfix/**`
-run:
+Pull requests and pushes to `main` run:
 
 - frozen install;
 - Prettier, ESLint, web typecheck, and the non-live API suite;
@@ -270,9 +243,9 @@ publish a new version.
 
 These are repository settings, not workflow code:
 
-- Keep `develop` as the default branch so pull requests target integration work.
-- Protect `main` and `develop` with the rulesets described in
-  [Branch protection](#branch-protection).
+- Keep `main` as the default branch so pull requests and Dependabot target it.
+- Protect `main` with the ruleset described in
+  [Branch protection](#branch-protection), allowing squash merges only.
 - Protect release tags (`[0-9]*`): restrict creation and deletion.
 - Set the default Actions token to read-only; the publish workflow grants
   `packages: write` itself.
@@ -286,7 +259,7 @@ These are repository settings, not workflow code:
 | Symptom                          | Action                                                                                                  |
 | -------------------------------- | ------------------------------------------------------------------------------------------------------- |
 | Tag/version check fails          | The tag does not match the root `package.json`. Delete the unpublished tag, fix the version, and retag. |
-| Checks fail on a tag             | Fix on `main` through a hotfix, then create a new patch tag. Do not move a published tag.               |
+| Checks fail on a tag             | Fix on `main` through a `fix/*` pull request, then create a new patch tag. Do not move a published tag. |
 | Publish cannot write the package | Confirm the workflow has `packages: write` and the repository allows Actions to create packages.        |
 | Unraid cannot pull the image     | Make the package public, or run `docker login ghcr.io` with `read:packages` on the host.                |
 | Wrong image on `latest`          | Deploy the intended version or digest. Publish a new patch; do not retag `latest` by hand.              |
