@@ -9,7 +9,8 @@
 # There is no Compose file and no sidecar container in this path.
 
 FROM node:26-bookworm-slim AS build
-RUN corepack enable
+# Node 26 no longer bundles corepack, so install the pinned pnpm directly.
+RUN npm install -g pnpm@12.3.4
 WORKDIR /app
 
 # Install with the frozen lockfile before copying sources so dependency layers

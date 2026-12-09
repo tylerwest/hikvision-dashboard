@@ -4,7 +4,7 @@
 [![Container](https://github.com/tylerwest/hikvision-dashboard/actions/workflows/container.yml/badge.svg?branch=main)](https://github.com/tylerwest/hikvision-dashboard/actions/workflows/container.yml)
 [![Publish image](https://github.com/tylerwest/hikvision-dashboard/actions/workflows/publish.yml/badge.svg)](https://github.com/tylerwest/hikvision-dashboard/actions/workflows/publish.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-![Node 22+](https://img.shields.io/badge/node-%E2%89%A522-339933?logo=node.js&logoColor=white)
+![Node 26](https://img.shields.io/badge/node-26-339933?logo=node.js&logoColor=white)
 
 A modern web-based dashboard replacement for the Hikvision NVR. It
 replaces the ActiveX stock UI with live view, recorded playback and export,
@@ -84,7 +84,8 @@ WebRTC or falls back to MSE/HLS.
 
 ## Development
 
-Requires Node 22+ and pnpm 12 (`corepack enable`).
+Requires Node 22+ for the workspace and pnpm 12 (`npm install -g pnpm@12`); the
+container image ships Node 26.
 
 ```bash
 pnpm install

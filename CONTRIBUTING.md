@@ -10,7 +10,7 @@ two-way audio are out of scope.
 
 ## Setup
 
-Requires Node 22+ and pnpm 12 (`corepack enable`).
+Requires Node 22+ and pnpm 12 (`npm install -g pnpm@12`).
 
 ```bash
 pnpm install
