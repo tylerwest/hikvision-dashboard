@@ -14,6 +14,43 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      web: ${{ steps.scope.outputs.web }}
+      image: ${{ steps.scope.outputs.image }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: scope
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          # Unknown base (tag, workflow_call, new branch) or a failed diff runs
+          # everything. A scope is skipped only on an explicit "false".
+          files=""
+          if [ -n "${BASE_SHA:-}" ] && git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            files="$(git diff --name-only "${BASE_SHA}" HEAD)" || files=""
+          fi
+          if [ -z "$files" ]; then
+            echo "web=true" >> "$GITHUB_OUTPUT"
+            echo "image=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          web=false
+          image=false
+          if grep -Eq '^(\.github/workflows/|apps/(web|api)/|package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|tsconfig\.base\.json)' <<< "$files"; then
+            web=true
+          fi
+          if grep -Eq '^(\.github/workflows/|apps/|docker/|Dockerfile|\.dockerignore|package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|tsconfig\.base\.json)' <<< "$files"; then
+            image=true
+          fi
+          echo "web=$web" >> "$GITHUB_OUTPUT"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+
   checks:
     runs-on: ubuntu-latest
     steps:
@@ -33,6 +70,8 @@ jobs:
       - run: pnpm -r build
 
   web-e2e:
+    needs: changes
+    if: ${{ needs.changes.outputs.web != 'false' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -43,6 +82,10 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
+      - uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter web exec playwright install --with-deps chromium
       - run: pnpm --filter web test:ci

@@ -27,6 +27,8 @@ coverage/
 # Next.js
 .next/
 next-env.d.ts
+# Reminders Next.js writes into app folders during dev/build
+apps/*/AGENTS.md
 
 # Playwright
 test-results/
