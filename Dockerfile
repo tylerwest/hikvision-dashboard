@@ -27,7 +27,7 @@ RUN pnpm --filter api build \
 
 # The go2rtc binary is extracted from the pinned upstream image so the verified
 # version and digest do not drift.
-FROM alexxit/go2rtc:1.9.15@sha256:e098de5c2f8040dc3d4784ed2d5cfdac3b0979f9349afe587ef6a670a14b9f4d AS go2rtc
+FROM alexxit/go2rtc:1.10.0@sha256:1908d097d1747e52abc5d17b337869d8bc7c3929938b7d26606550b23287752f AS go2rtc
 
 FROM node:26-bookworm-slim AS runtime
 # s6-overlay v3 supplies PID 1, supervision, restart, logging, and an orderly
