@@ -1,4 +1,4 @@
-﻿# ![Hikvision Dashboard icon](apps/web/public/icons/icon-32.png) Hikvision Dashboard
+# ![Hikvision Dashboard icon](apps/web/public/icons/icon-32.png) Hikvision Dashboard
 
 [![Build & test](https://github.com/tylerwest/hikvision-dashboard/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/tylerwest/hikvision-dashboard/actions/workflows/ci.yml)
 [![Container](https://github.com/tylerwest/hikvision-dashboard/actions/workflows/container.yml/badge.svg?branch=main)](https://github.com/tylerwest/hikvision-dashboard/actions/workflows/container.yml)
@@ -6,7 +6,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Node 22+](https://img.shields.io/badge/node-%E2%89%A522-339933?logo=node.js&logoColor=white)
 
-A modern web-based dashboard replacement for the Hikvision NVR. It
+A modern web-based dashboard for the Hikvision NVR. It
 replaces the ActiveX stock UI with live view, recorded playback and export,
 device system pages, audited settings writes, and an installable PWA.
 
