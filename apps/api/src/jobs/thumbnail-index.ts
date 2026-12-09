@@ -265,6 +265,9 @@ export class ThumbnailIndexService {
   private async consumeStream(stream: Readable, segment: ThumbnailSegment): Promise<void> {
     const dir = this.segmentDir(segment);
     await mkdir(dir, { recursive: true });
+    // Read the existing manifest before spawning: no await may sit between the
+    // spawn call and the stream listeners, or an early ffmpeg exit is lost.
+    const existing = await this.readManifest(segment);
 
     const child = this.spawnImpl(
       this.ffmpegPath,
@@ -298,7 +301,6 @@ export class ThumbnailIndexService {
     let stderr = '';
     let stderrLine = '';
     let writeQueue: Promise<void> = Promise.resolve();
-    const existing = await this.readManifest(segment);
     const frames: ThumbnailFrame[] = existing?.frames.slice() ?? [];
     const ptsQueue: number[] = [];
     let totalBytes = existing?.bytes ?? 0;
@@ -382,10 +384,17 @@ export class ThumbnailIndexService {
     // Detach only this consumer; the tee also feeds the player.
     stream.unpipe(child.stdin!);
     await writeQueue;
-    await this.writeManifest(dir, segment, frames, totalBytes, true);
+    // A tee ends early when the player stops. Only a pass that reached the end
+    // of the segment is complete; otherwise keep it resumable so a later pass
+    // can fill the rest instead of declaring the tail permanently unindexed.
+    const lastAt = Date.parse(frames[frames.length - 1]!.at);
+    const complete =
+      lastAt >= Date.parse(segment.segmentEnd) - THUMBNAIL_INTERVAL_SECONDS * 2 * 1_000;
+    await this.writeManifest(dir, segment, frames, totalBytes, complete);
     this.logger?.debug({
       channel: segment.channel,
       frames: frames.length,
+      complete,
       ms: this.now() - startedAt,
     });
   }
@@ -409,8 +418,18 @@ export class ThumbnailIndexService {
       frames,
     };
     const path = join(dir, 'manifest.json');
-    await writeFile(`${path}.tmp`, JSON.stringify(manifest));
-    await rename(`${path}.tmp`, path);
+    // Windows can hold the manifest briefly (indexer, antivirus), so a rename
+    // that would otherwise throw EPERM is retried instead of losing the pass.
+    for (let attempt = 0; ; attempt += 1) {
+      await writeFile(`${path}.tmp`, JSON.stringify(manifest));
+      try {
+        await rename(`${path}.tmp`, path);
+        return;
+      } catch (error) {
+        if (attempt >= 4) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 10 * (attempt + 1)));
+      }
+    }
   }
 
   private async readManifest(segment: ThumbnailSegment): Promise<ThumbnailManifest | null> {

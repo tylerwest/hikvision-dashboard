@@ -583,6 +583,9 @@ test.describe('Playback UI (mocked device)', () => {
 
     const card = page.locator('.timeline-preview');
     await expect(card).toBeVisible();
+    // The track clips overflow; the card must live outside it or it is invisible.
+    await expect(page.locator('.timeline-track .timeline-preview')).toHaveCount(0);
+    await expect(page.locator('.timeline-stage > .timeline-preview')).toHaveCount(1);
     await expect(card.locator('img')).toBeVisible();
     // The card shows the frame's source time, not the hovered time.
     await expect(card.locator('.timeline-preview-time')).toHaveText('22:15:00');

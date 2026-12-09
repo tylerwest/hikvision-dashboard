@@ -1527,6 +1527,10 @@ h2 {
   gap: 0.35rem;
 }
 
+.timeline-stage {
+  position: relative;
+}
+
 .timeline-track {
   background: var(--bg-input);
   border: 1px solid var(--border);

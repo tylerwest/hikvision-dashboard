@@ -17,7 +17,7 @@ import { TEST_CONFIG, buildTestApp, login } from './helpers.js';
 const SEGMENT: ThumbnailSegment = {
   channel: 1,
   segmentStart: '1970-06-03T01:53:29Z',
-  segmentEnd: '1970-06-03T02:04:55Z',
+  segmentEnd: '1970-06-03T01:53:49Z',
   playbackUri:
     'rtsp://192.0.2.10/Streaming/tracks/101/?starttime=19700603T015329Z&endtime=19700603T020455Z&name=00000000020000000&size=816918136',
 };
@@ -72,12 +72,14 @@ async function tempDir(): Promise<string> {
 }
 
 async function waitForComplete(service: ThumbnailIndexService, segment: ThumbnailSegment) {
+  let last = 'unknown';
   for (let attempt = 0; attempt < 100; attempt += 1) {
     const progress = await service.progress(segment);
+    last = `${progress.state} frames=${progress.frames.map((f) => f.at).join(',')}`;
     if (progress.state === 'complete') return progress;
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
-  throw new Error('index did not complete');
+  throw new Error(`index did not complete (last: ${last})`);
 }
 
 const dirs: string[] = [];
@@ -134,6 +136,39 @@ describe('ThumbnailIndexService', () => {
     await expect(service.nearest(SEGMENT, Date.parse('1970-06-03T01:54:10Z'))).resolves.toBeNull();
     // Before the first frame is a miss too.
     await expect(service.nearest(SEGMENT, Date.parse('1970-06-03T01:00:00Z'))).resolves.toBeNull();
+  });
+
+  it('keeps a tee that stopped early partial instead of complete', async () => {
+    const dir = await tempDir();
+    dirs.push(dir);
+    const client = new StubDownloadClient();
+    const child = fakeChild();
+    const spawnImpl = vi.fn(() => child) as unknown as typeof spawn;
+    const service = new ThumbnailIndexService({
+      config: TEST_CONFIG,
+      client,
+      ffmpegPath: 'ffmpeg',
+      dir,
+      spawnImpl,
+    });
+
+    // The active playback segment is much longer than the bytes read before
+    // the player stops.
+    const longSegment: ThumbnailSegment = { ...SEGMENT, segmentEnd: '1970-06-03T02:04:55Z' };
+    await service.ensure(longSegment);
+    await waitForSpawn(spawnImpl);
+    child.stdout.write(JPEG(1));
+    child.stderr.write('pts_time:0\n');
+    await new Promise((resolve) => setImmediate(resolve));
+    child.emit('close', 0);
+    let progress = await service.progress(longSegment);
+    for (let attempt = 0; attempt < 100 && progress.frames.length === 0; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      progress = await service.progress(longSegment);
+    }
+    expect(progress.state).toBe('partial');
+    expect(progress.complete).toBe(false);
+    expect(progress.frames).toHaveLength(1);
   });
 
   it('does not open a download while another device read is active', async () => {
