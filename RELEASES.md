@@ -47,6 +47,11 @@ The required check names are the CI job names: `checks` and `web-e2e` from
 `ci.yml`, and `image` from `container.yml`. Renaming a job requires updating the
 ruleset in the same change.
 
+`checks` runs on every pull request. `web-e2e` and `image` are scoped to the
+changed files: a docs-only or metadata-only pull request reports them as
+skipped, which the ruleset treats as success, while app, workflow, lockfile, and
+container changes run them. A tag always runs all three before publishing.
+
 Zero required approvals keeps a single-maintainer repository unblocked. Raise it
 to one and enable stale-approval dismissal if a second reviewer joins.
 

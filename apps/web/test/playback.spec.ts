@@ -410,7 +410,14 @@ test.describe('Playback UI (mocked device)', () => {
     });
 
     // Clicking a timeline position restarts the source at that time inside the
-    // segment, not at the segment's first frame.
+    // segment, not at the segment's first frame. The view may still be zoomed
+    // around the played segment, so return to the full day first: a day-ratio
+    // click in a zoomed view would clamp to the window edge.
+    const resetView = page.getByRole('button', { name: 'Reset' });
+    if (await resetView.isEnabled()) {
+      await resetView.click();
+      await expect(resetView).toBeDisabled();
+    }
     await clickTimeline(page, '1970-05-11T22:15:00Z');
     await expect.poll(() => playbackRequests.length).toBe(4);
     const clicked = JSON.parse(playbackRequests[3] ?? '{}');
@@ -423,12 +430,16 @@ test.describe('Playback UI (mocked device)', () => {
     await expect.poll(() => playbackRequests.length).toBe(5);
     expect(playbackRequests[4]).toContain('playbackUri');
 
-    // The timeline slider responds to arrow keys.
-    const clockBeforeKey = await page.locator('.transport-clock').textContent();
+    // The timeline slider responds to arrow keys. The next playback request is
+    // the stable signal: the rendered clock can lag the seek.
+    const beforeKey = JSON.parse(playbackRequests[4] ?? '{}');
     await page.locator('.timeline-track').focus();
     await page.locator('.timeline-track').press('ArrowRight');
     await expect.poll(() => playbackRequests.length).toBe(6);
-    await expect(page.locator('.transport-clock')).not.toHaveText(clockBeforeKey ?? '');
+    const afterKey = JSON.parse(playbackRequests[5] ?? '{}');
+    expect(Date.parse(afterKey.start) - Date.parse(beforeKey.start)).toBe(10_000);
+    expect(afterKey.segmentStart).toBe(SECOND_SEGMENT.start);
+    await expect(page.locator('.transport-clock')).toHaveText(afterKey.start.slice(11, 19));
 
     // Speed selection is forwarded to the media element.
     await page.getByLabel('Playback speed').selectOption('2');

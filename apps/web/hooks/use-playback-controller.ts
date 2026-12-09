@@ -252,12 +252,19 @@ export function usePlaybackController() {
     void startAt(target, at, playing);
   };
 
-  const handleTime = useCallback((recordedMs: number) => {
-    setPositionMs((current) => {
-      if (current !== null && Math.abs(current - recordedMs) < 250) return current;
-      return recordedMs;
-    });
-  }, []);
+  const handleTime = useCallback(
+    (recordedMs: number) => {
+      // A timeupdate from the previous source can arrive just after a new
+      // session starts, which would place the clock outside the open
+      // recording. Keep the transport inside the selected segment.
+      if (selected && (recordedMs < selectedStartMs || recordedMs > selectedEndMs)) return;
+      setPositionMs((current) => {
+        if (current !== null && Math.abs(current - recordedMs) < 250) return current;
+        return recordedMs;
+      });
+    },
+    [selected, selectedEndMs, selectedStartMs],
+  );
 
   const handleSnapshot = async () => {
     if (!selected || positionMs === null) return;
