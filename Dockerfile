@@ -8,8 +8,9 @@
 #
 # There is no Compose file and no sidecar container in this path.
 
-FROM node:22-bookworm-slim AS build
-RUN corepack enable
+FROM node:26-bookworm-slim AS build
+# Node 26 no longer bundles corepack, so install the pinned pnpm directly.
+RUN npm install -g pnpm@12.3.4
 WORKDIR /app
 
 # Install with the frozen lockfile before copying sources so dependency layers
@@ -28,7 +29,7 @@ RUN pnpm --filter api build \
 # version and digest do not drift.
 FROM alexxit/go2rtc:1.9.15@sha256:e098de5c2f8040dc3d4784ed2d5cfdac3b0979f9349afe587ef6a670a14b9f4d AS go2rtc
 
-FROM node:22-bookworm-slim AS runtime
+FROM node:26-bookworm-slim AS runtime
 # s6-overlay v3 supplies PID 1, supervision, restart, logging, and an orderly
 # stop. The version and both layer digests are pinned so the process layer
 # cannot drift independently of the image.
