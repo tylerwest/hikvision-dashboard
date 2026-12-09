@@ -90,6 +90,12 @@ playback cannot start, and playback snapshots return `502 snapshot_unavailable`.
 Set `FFMPEG_PATH` to an absolute binary when `ffmpeg` is not on `PATH`; it
 defaults to `ffmpeg`. Inside the API image it is `/usr/bin/ffmpeg`.
 
+`THUMBNAIL_DIR` (default `./.data/thumbnails`) holds the timeline preview cache:
+one 192 px JPEG per 10 s per recorded segment plus a manifest. `THUMBNAIL_CACHE_BYTES`
+(default 512 MB, `0` disables pruning) caps it; the oldest segment is evicted
+first at start-up and after each pass, and crash residue without a manifest is
+removed at start-up. The root image bakes `THUMBNAIL_DIR=/data/thumbnails`.
+
 `EXPORT_DIR` (default `./.data/exports`) holds temporary `.imkh` files and
 completed MP4s. The root image bakes `EXPORT_DIR=/data/exports`; do not pass the
 repository `.env` with `--env-file` to the container, because its host-relative
@@ -173,6 +179,8 @@ both. The web app rewrites `/api/*` to the API (`API_ORIGIN`, default
 | `GET /api/recordings/days`            | session      | Recording days for a channel/month (`dailyDistribution`).    |
 | `GET /api/recordings`                 | session      | Recording search with pagination and ±1 day clock window.    |
 | `GET /api/recordings/snapshot`        | session      | JPEG extracted at a recording timestamp.                     |
+| `GET /api/recordings/thumbnails`      | session      | Start/report the timeline preview index for a segment.       |
+| `GET /api/recordings/thumbnail`       | session      | Cached preview JPEG at a time, with `X-Thumbnail-Time`.      |
 | `POST /api/playback`                  | session+CSRF | Register a `pb_*` go2rtc playback source.                    |
 | `GET /api/playback/:stream/media`     | session      | Fragmented MP4 for MSE, remuxed from the IMKH download.      |
 | `DELETE /api/playback/:stream`        | session+CSRF | Remove a playback source.                                    |
@@ -449,6 +457,16 @@ Health carries no capability flags; snapshots are always available.
   with ffmpeg at `at`. With `playbackUri` it reads the IMKH download stream;
   without it, it falls back to the blocked direct RTSP source. Verified live
   2026-12-01: 115,025-byte JPEG with valid SOI/EOI markers.
+- **Timeline previews** (`jobs/thumbnail-index.ts`) run one sequential
+  `ContentMgmt/download` pass per segment and keep one I-frame per 10 s with its
+  source PTS. This firmware ignores `starttime` and `Range`, so an arbitrary
+  frame costs a read from the segment start; the index is the only way a hover
+  can be instant. The pass runs as the single queued download, and while a
+  playback session is open it reads a tee of that download instead of opening a
+  second connection. Only indexed frames are served, with their own time; a
+  miss is `404 thumbnail_unavailable`, never a neighbouring frame. Verified
+  through the root image 2026-12-09: cold first frame 988 ms, 60 frames for a
+  598 s segment, warm reads from the manifest.
 
 ### Export jobs
 

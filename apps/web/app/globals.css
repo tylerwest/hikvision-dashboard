@@ -1599,6 +1599,49 @@ h2 {
   z-index: 3;
 }
 
+/* Preview card floats above the track so it never covers the axis or pill. */
+.timeline-preview {
+  background: var(--bg-panel, #0b1220);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  bottom: calc(100% + 6px);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  overflow: hidden;
+  pointer-events: none;
+  position: absolute;
+  z-index: 4;
+}
+
+.timeline-preview img {
+  background: #04070d;
+  display: block;
+  height: auto;
+  width: 192px;
+}
+
+.timeline-preview-empty {
+  align-items: center;
+  color: var(--text-dim);
+  display: flex;
+  font-size: 0.7rem;
+  height: 108px;
+  justify-content: center;
+  width: 192px;
+}
+
+.timeline-preview-time {
+  background: #f97316;
+  color: #04070d;
+  font-size: 0.65rem;
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+  padding: 2px 5px;
+  text-align: center;
+}
+
 .timeline-empty {
   margin: 0;
 }

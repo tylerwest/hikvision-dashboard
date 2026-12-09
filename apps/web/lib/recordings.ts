@@ -50,6 +50,48 @@ export interface ExportJob {
   finishedAt: string | null;
 }
 
+export type ThumbnailState = 'missing' | 'indexing' | 'partial' | 'complete' | 'busy' | 'error';
+
+export interface ThumbnailProgressDocument {
+  state: ThumbnailState;
+  frames: Array<{ at: string; bytes: number }>;
+  complete: boolean;
+}
+
+/** Starts (or reports) the preview index for one recorded segment. */
+export function thumbnailIndexUrl(item: RecordingItem): string {
+  const params = new URLSearchParams({
+    channel: String(item.channel),
+    segmentStart: item.start,
+    segmentEnd: item.end,
+    playbackUri: item.playbackUri,
+  });
+  return `/api/recordings/thumbnails?${params.toString()}`;
+}
+
+/** The indexed frame at or before `at`, or 404 when none is close enough. */
+export function thumbnailUrl(item: RecordingItem, atMs: number): string {
+  const params = new URLSearchParams({
+    channel: String(item.channel),
+    segmentStart: item.start,
+    at: new Date(atMs).toISOString(),
+  });
+  return `/api/recordings/thumbnail?${params.toString()}`;
+}
+
+/** The recording whose span contains `atMs`, or the closest before it. */
+export function recordingAt(recordings: RecordingItem[], atMs: number): RecordingItem | null {
+  let best: RecordingItem | null = null;
+  for (const item of recordings) {
+    const start = Date.parse(item.start);
+    const end = Date.parse(item.end);
+    if (Number.isNaN(start) || Number.isNaN(end)) continue;
+    if (atMs >= start && atMs <= end) return item;
+    if (atMs > end && (!best || end > Date.parse(best.end))) best = item;
+  }
+  return best;
+}
+
 export function recordingDurationSeconds(item: RecordingItem): number {
   const start = Date.parse(item.start);
   const end = Date.parse(item.end);

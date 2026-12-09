@@ -118,6 +118,7 @@ async function clickTimeline(page: Page, iso: string) {
 async function installMockEnvironment(
   page: Page,
   items: Array<Record<string, unknown>> = [SEGMENT, SECOND_SEGMENT, NEIGHBOUR_SEGMENT],
+  options: { thumbnailMiss?: boolean } = {},
 ) {
   const playbackRequests: string[] = [];
   let exportPolls = 0;
@@ -260,6 +261,32 @@ async function installMockEnvironment(
       body: JPEG,
     }),
   );
+  await page.route(/\/api\/recordings\/thumbnails\?/, (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        state: options.thumbnailMiss ? 'missing' : 'complete',
+        frames: [],
+        complete: !options.thumbnailMiss,
+      }),
+    }),
+  );
+  await page.route(/\/api\/recordings\/thumbnail\?/, (route) => {
+    if (options.thumbnailMiss) {
+      return route.fulfill({
+        status: 404,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'thumbnail_unavailable' }),
+      });
+    }
+    return route.fulfill({
+      status: 200,
+      contentType: 'image/jpeg',
+      headers: { 'x-thumbnail-time': '1970-05-11T22:15:00Z' },
+      body: JPEG,
+    });
+  });
   await page.route('**/api/exports', (route) => {
     if (route.request().method() !== 'POST') {
       return route.fulfill({ status: 405, body: '' });
@@ -536,6 +563,53 @@ test.describe('Playback UI (mocked device)', () => {
     expect(Math.abs(Date.parse(released.start) - Date.parse('1970-05-11T23:50:00Z'))).toBeLessThan(
       5_000,
     );
+  });
+
+  test('shows an indexed preview whose clock is the frame time', async ({ page }) => {
+    await installMockEnvironment(page);
+
+    await page.goto('/playback');
+    await page.getByRole('gridcell', { name: /11.*has recordings/ }).click();
+    await page.getByRole('button', { name: 'Reset' }).click();
+
+    const track = page.locator('.timeline-track');
+    await track.scrollIntoViewIfNeeded();
+    const box = await track.boundingBox();
+    if (!box) throw new Error('timeline is not visible');
+    await page.mouse.move(
+      box.x + box.width * dayRatio('1970-05-11T22:15:00Z'),
+      box.y + box.height / 2,
+    );
+
+    const card = page.locator('.timeline-preview');
+    await expect(card).toBeVisible();
+    await expect(card.locator('img')).toBeVisible();
+    // The card shows the frame's source time, not the hovered time.
+    await expect(card.locator('.timeline-preview-time')).toHaveText('22:15:00');
+  });
+
+  test('says "Preview not ready" instead of showing a neighbouring frame', async ({ page }) => {
+    await installMockEnvironment(page, [SEGMENT, SECOND_SEGMENT, NEIGHBOUR_SEGMENT], {
+      thumbnailMiss: true,
+    });
+
+    await page.goto('/playback');
+    await page.getByRole('gridcell', { name: /11.*has recordings/ }).click();
+    await page.getByRole('button', { name: 'Reset' }).click();
+
+    const track = page.locator('.timeline-track');
+    await track.scrollIntoViewIfNeeded();
+    const box = await track.boundingBox();
+    if (!box) throw new Error('timeline is not visible');
+    await page.mouse.move(
+      box.x + box.width * dayRatio('1970-05-11T22:15:00Z'),
+      box.y + box.height / 2,
+    );
+
+    const card = page.locator('.timeline-preview');
+    await expect(card).toBeVisible();
+    await expect(card).toContainText('Preview not ready');
+    await expect(card.locator('img')).toHaveCount(0);
   });
 
   test('steps ten seconds and seeks to the clicked time', async ({ page }) => {

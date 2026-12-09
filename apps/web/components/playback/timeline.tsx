@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react';
+import { useTimelinePreview } from '@/hooks/use-timeline-preview';
 import { clamp, formatClock } from '@/lib/dates';
 import { recordingDurationSeconds, type RecordingItem } from '@/lib/recordings';
 
@@ -28,6 +29,7 @@ export function PlaybackTimeline({
   const trackRef = useRef<HTMLDivElement | null>(null);
   const [view, setView] = useState({ start: dayStartMs, end: dayEndMs });
   const [dragMs, setDragMs] = useState<number | null>(null);
+  const [hoverMs, setHoverMs] = useState<number | null>(null);
   const [dragging, setDragging] = useState(false);
   /**
    * The pointer handlers need the authoritative drag state. React state updates
@@ -125,8 +127,16 @@ export function PlaybackTimeline({
   };
 
   const onPointerMove = (event: PointerEvent<HTMLDivElement>) => {
-    if (!draggingRef.current) return;
+    if (!draggingRef.current) {
+      setHoverMs(clamp(toMs(event.clientX), dayStartMs, dayEndMs));
+      return;
+    }
     setDragMs(clamp(toMs(event.clientX), dayStartMs, dayEndMs));
+  };
+
+  const onPointerLeave = () => {
+    if (draggingRef.current) return;
+    setHoverMs(null);
   };
 
   const finishDrag = (event: PointerEvent<HTMLDivElement>) => {
@@ -176,6 +186,16 @@ export function PlaybackTimeline({
       : dragLabelRatio > 0.85
         ? 'translateX(-100%)'
         : 'translateX(-50%)';
+  const previewMs = dragMs ?? hoverMs;
+  const preview = useTimelinePreview(recordings, previewMs);
+  const previewRatio = previewMs === null ? 0 : toRatio(previewMs);
+  const previewTransform =
+    previewRatio < 0.2
+      ? 'translateX(0)'
+      : previewRatio > 0.8
+        ? 'translateX(-100%)'
+        : 'translateX(-50%)';
+
   const ticks = Array.from({ length: TICKS }, (_, index) => {
     const ms = view.start + (span * index) / (TICKS - 1);
     return {
@@ -230,6 +250,7 @@ export function PlaybackTimeline({
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={finishDrag}
+        onPointerLeave={onPointerLeave}
         onPointerCancel={() => {
           draggingRef.current = false;
           setDragging(false);
@@ -288,6 +309,27 @@ export function PlaybackTimeline({
             style={{ left: `${toRatio(markerMs) * 100}%` }}
             aria-hidden="true"
           />
+        ) : null}
+
+        {previewMs !== null ? (
+          <span
+            className="timeline-preview"
+            style={{ left: `${previewRatio * 100}%`, transform: previewTransform }}
+            aria-hidden="true"
+          >
+            {preview.status === 'ready' && preview.url ? (
+              // The clock is the frame's own time, not the hovered time.
+              // A blob URL cannot use next/image, so a plain img is correct.
+              <img src={preview.url} alt="" width={192} height={108} />
+            ) : (
+              <span className="timeline-preview-empty">
+                {preview.status === 'miss' ? 'Preview not ready' : 'Loading preview…'}
+              </span>
+            )}
+            <span className="timeline-preview-time">
+              {preview.at ? formatClock(Date.parse(preview.at)) : formatClock(previewMs)}
+            </span>
+          </span>
         ) : null}
 
         {dragLabelMs !== null ? (

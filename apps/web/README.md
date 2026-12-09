@@ -210,7 +210,11 @@ second timer.
   download the whole segment, which stops the player first because the recorder
   rejects a download while a playback stream is open. Clicking the timeline seeks
   to that time; dragging shows the playhead timestamp so the user can release at
-  the time they want. `-10 s`/`+10 s` can cross into the neighbouring segment. The
+  the time they want. Hovering or dragging also shows a preview card from the
+  server's per-segment keyframe index; the card's clock is the frame's own source
+  time, and a miss reads "Preview not ready" rather than showing a frame from
+  another time. Selecting a segment starts its index so the near-start is ready
+  before a drag. `-10 s`/`+10 s` can cross into the neighbouring segment. The
   recorded MSE path bounds its buffer so a long segment does not restart the
   player when the browser quota is reached.
 - `public/manifest.webmanifest` and `public/sw.js` provide the installable PWA.

@@ -16,6 +16,7 @@ import { FfmpegExportRunner, FfmpegFrameExtractor } from './jobs/ffmpeg.js';
 import { ExportQueue } from './jobs/export-queue.js';
 import { PlaybackMediaService, type PlaybackMedia } from './jobs/playback-media.js';
 import { PlaybackSnapshotService, type PlaybackSnapshot } from './jobs/playback-snapshot.js';
+import { ThumbnailIndexService, type Thumbnails } from './jobs/thumbnail-index.js';
 import { ChannelService, type LiveClient } from './lib/channels.js';
 import { Go2RtcClient } from './lib/go2rtc.js';
 import { HealthService } from './lib/health.js';
@@ -36,6 +37,7 @@ export interface ServiceOverrides {
   playbackService?: PlaybackService;
   playbackMedia?: PlaybackMedia;
   playbackSnapshot?: PlaybackSnapshot;
+  playbackThumbnails?: Thumbnails;
   exportQueue?: ExportQueue;
   exportRunner?: ExportRunner;
   segmentDownloader?: SegmentDownloader;
@@ -58,6 +60,7 @@ export interface AppServices {
   playback: PlaybackService;
   playbackMedia: PlaybackMedia;
   playbackSnapshot: PlaybackSnapshot;
+  playbackThumbnails: Thumbnails;
   exportQueue: ExportQueue;
   frameExtractor: FrameExtractor;
   writeClient: WriteClient;
@@ -173,6 +176,24 @@ export function createServices(
       ffmpegPath: config.FFMPEG_PATH,
       logger: app.log,
     });
+  const playbackThumbnails =
+    options.playbackThumbnails ??
+    new ThumbnailIndexService({
+      config,
+      client: downloadClient as unknown as SegmentDownloadClient,
+      ffmpegPath: config.FFMPEG_PATH,
+      dir: config.THUMBNAIL_DIR,
+      cacheBytes: config.THUMBNAIL_CACHE_BYTES,
+      logger: app.log,
+      isDeviceBusy: () => playbackMedia.isActive?.() ?? false,
+    });
+  playbackMedia.setThumbnailSink?.((stream, segment) => {
+    playbackThumbnails.consume(stream, segment);
+  });
+  void playbackThumbnails
+    .reconcile()
+    .then(() => playbackThumbnails.prune())
+    .catch(() => undefined);
 
   const now = options.now ?? Date.now;
   const sessions = options.sessionStore ?? new InMemorySessionStore({ now });
@@ -209,6 +230,7 @@ export function createServices(
     playback,
     playbackMedia,
     playbackSnapshot,
+    playbackThumbnails,
     exportQueue,
     frameExtractor,
     writeClient: client as unknown as WriteClient,

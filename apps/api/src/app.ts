@@ -84,6 +84,7 @@ export function buildApp(config: AppConfig, options: BuildAppOptions = {}): Buil
     playback,
     playbackMedia,
     playbackSnapshot,
+    playbackThumbnails,
     exportQueue,
     frameExtractor,
     writeClient,
@@ -122,7 +123,13 @@ export function buildApp(config: AppConfig, options: BuildAppOptions = {}): Buil
   registerSystemRoutes(app, system, health, config);
   registerStreamRoutes(app, config);
   registerSnapshotRoutes(app, { channels, client });
-  registerRecordingRoutes(app, { recordings, config, frameExtractor, snapshot: playbackSnapshot });
+  registerRecordingRoutes(app, {
+    recordings,
+    config,
+    frameExtractor,
+    snapshot: playbackSnapshot,
+    thumbnails: playbackThumbnails,
+  });
   registerPlaybackRoutes(app, playback, playbackMedia);
   registerExportRoutes(app, exportQueue);
   registerAuditRoutes(app, audit);
@@ -143,6 +150,7 @@ export function buildApp(config: AppConfig, options: BuildAppOptions = {}): Buil
     live.stopPeriodic();
     exportQueue.cancelAll();
     playbackMedia.cancelAll();
+    playbackThumbnails.cancel();
     await playback.stopAll();
   });
 

@@ -9,6 +9,7 @@ import { apiFetch } from '@/lib/api';
 import { clamp, dayWindow, formatDate, formatClock, monthLabel } from '@/lib/dates';
 import {
   isTerminalExport,
+  thumbnailIndexUrl,
   type RecordingDaysDocument,
   type RecordingItem,
   type RecordingsDocument,
@@ -100,6 +101,12 @@ export function usePlaybackController() {
       setSelected(recording);
       setPositionMs(start);
       setPlaying(autoplay);
+      // Start the preview index for the selected segment so a drag that follows
+      // finds frames instead of "not ready". Safe while playback is active: the
+      // server tees the live download instead of opening a second one.
+      void fetch(thumbnailIndexUrl(recording), { credentials: 'same-origin' }).catch(
+        () => undefined,
+      );
       const session = await playback.start(
         recording,
         new Date(start).toISOString().replace(/\.\d{3}Z$/, 'Z'),

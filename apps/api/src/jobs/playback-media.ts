@@ -1,9 +1,10 @@
 import { spawn } from 'node:child_process';
-import type { Readable } from 'node:stream';
+import { PassThrough, type Readable } from 'node:stream';
 import type { AppConfig } from '../config.js';
 import { ENDPOINTS } from '../isapi/endpoints.js';
 import { devicePlaybackUriFor, redactRtsp, type PlaybackSourceInput } from '../lib/playback.js';
 import { segmentDownloadBody, type SegmentDownloadClient } from './download.js';
+import type { ThumbnailSegment } from './thumbnail-index.js';
 
 export interface PlaybackMediaOpenResult {
   /** Fragmented MP4 suitable for `MediaSource`. */
@@ -43,6 +44,7 @@ export class PlaybackMediaService {
   private readonly logger: PlaybackMediaServiceOptions['logger'];
   private readonly spawnImpl: typeof spawn;
   private active: { stop: () => void } | undefined;
+  private thumbnailSink: ((stream: Readable, segment: ThumbnailSegment) => void) | undefined;
   private shutdown = false;
 
   constructor(options: PlaybackMediaServiceOptions) {
@@ -51,6 +53,20 @@ export class PlaybackMediaService {
     this.ffmpegPath = options.ffmpegPath;
     this.logger = options.logger;
     this.spawnImpl = options.spawnImpl ?? spawn;
+  }
+
+  /**
+   * Receive a copy of every byte an active playback session downloads. The
+   * thumbnail indexer uses it so previews cost no extra device connection; the
+   * NVR serializes downloads and a second one would starve the player.
+   */
+  setThumbnailSink(sink: (stream: Readable, segment: ThumbnailSegment) => void): void {
+    this.thumbnailSink = sink;
+  }
+
+  /** Whether a playback download is open right now. */
+  isActive(): boolean {
+    return this.active !== undefined;
   }
 
   async open(request: PlaybackSourceInput): Promise<PlaybackMediaOpenResult> {
@@ -79,19 +95,39 @@ export class PlaybackMediaService {
       throw new Error('ffmpeg did not expose stdout');
     }
 
+    // Tee the download so the indexer sees the same bytes. A failure in the
+    // indexer must never take playback down with it.
+    let input: Readable = response.stream;
+    if (this.thumbnailSink) {
+      const tee = new PassThrough();
+      response.stream.pipe(tee);
+      input = tee;
+      try {
+        this.thumbnailSink(tee, {
+          channel: request.channel,
+          segmentStart: request.segmentStart ?? request.start,
+          segmentEnd: request.end,
+          ...(request.playbackUri ? { playbackUri: request.playbackUri } : {}),
+        });
+      } catch (error) {
+        this.logger?.warn(`thumbnail tee failed: ${redactRtsp(String(error))}`);
+      }
+    }
+
     let stopped = false;
     let stderr = '';
     const stop = () => {
       if (stopped) return;
       stopped = true;
       response.stream.destroy();
+      input.destroy();
       child.stdin?.destroy();
       child.kill();
       if (this.active === session) this.active = undefined;
     };
     const session: { stop: () => void } = { stop };
 
-    response.stream.pipe(child.stdin!);
+    input.pipe(child.stdin!);
     response.stream.on('error', (error) => {
       this.logger?.warn(`playback download failed: ${redactRtsp(error.message)}`);
       stop();
@@ -174,4 +210,7 @@ function seekOffsetSeconds(request: PlaybackSourceInput): number {
 export interface PlaybackMedia {
   open(request: PlaybackSourceInput): Promise<PlaybackMediaOpenResult>;
   cancelAll(): void;
+  /** Optional so tests and alternate implementations can omit the tee. */
+  setThumbnailSink?(sink: (stream: Readable, segment: ThumbnailSegment) => void): void;
+  isActive?(): boolean;
 }

@@ -20,6 +20,8 @@ export const TEST_CONFIG: AppConfig = {
   GO2RTC_URL: 'http://localhost:1984',
   GO2RTC_PUBLIC_URL: 'http://localhost:1984',
   EXPORT_DIR: './.data/exports',
+  THUMBNAIL_DIR: './.data/test-thumbnails',
+  THUMBNAIL_CACHE_BYTES: 0,
   AUDIT_LOG_PATH: './.data/test-audit.jsonl',
   AUDIT_MAX_BYTES: 5 * 1024 * 1024,
   FFMPEG_PATH: 'ffmpeg',

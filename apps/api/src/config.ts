@@ -41,6 +41,14 @@ const baseEnvSchema = z.object({
   GO2RTC_PUBLIC_URL: z.string().url().optional(),
   EXPORT_DIR: z.string().min(1).default('./.data/exports'),
 
+  /** Timeline preview cache. One JPEG per 10 s per recorded segment. */
+  THUMBNAIL_DIR: z.string().min(1).default('./.data/thumbnails'),
+  THUMBNAIL_CACHE_BYTES: z.coerce
+    .number()
+    .int()
+    .min(0)
+    .default(512 * 1024 * 1024),
+
   /** Append-only JSONL audit log for every device write attempt. */
   AUDIT_LOG_PATH: z.string().min(1).default('./.data/audit.jsonl'),
   /** Rotate the audit log to `audit.jsonl.1` before it grows past this size. */
