@@ -243,13 +243,13 @@ test.describe('Live playback and export', () => {
 
     const items = page.locator('.recording-item');
     await expect(items.first()).toBeVisible({ timeout: 60_000 });
-    // The newest segment is selected and autoplays on load; when the browser
-    // refuses autoplay the same segment is paused with a working Play control.
+    // The newest segment is selected on load, but the device is left free for
+    // timeline previews until the operator presses Play.
     await expect(items.first()).toHaveAttribute('aria-pressed', 'true');
 
-    // --- autoplay ---------------------------------------------------------
+    // --- play -------------------------------------------------------------
     const playStartedAt = Date.now();
-    // If the browser refused autoplay, the controls correctly show Play.
+    // The selected segment is not opened until Play is pressed.
     if ((await page.locator('.transport-play').first().getAttribute('aria-label')) === 'Play') {
       await page.locator('.transport-play').first().click();
     }

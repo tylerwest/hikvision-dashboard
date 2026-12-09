@@ -21,15 +21,14 @@ const DEBOUNCE_MS = 120;
 /** Wait for the pointer to settle before re-prioritizing the server pass. */
 const ENSURE_DEBOUNCE_MS = 200;
 const RETRY_MS = 2_000;
-/** How many consecutive misses to retry while the pointer holds still. */
-const MAX_RETRIES = 15;
 
 /**
  * Resolves the indexed frame for `previewMs`. The index pass runs server-side;
- * this hook only reads cached frames and retries a few times so a frame that
- * arrives a moment later still fills the card. The settled hovered time is also
- * sent to the indexer so it generates the nearest frame first, and each miss
- * retry re-asserts that priority so the pointer keeps the single device slot.
+ * this hook only reads cached frames and retries while the pointer holds still,
+ * because a frame for a mid-segment time arrives only after the pass has read
+ * that far. The settled hovered time is also sent to the indexer so it
+ * generates the nearest frame first, and each miss retry re-asserts that
+ * priority so the pointer keeps the single device slot.
  * It never substitutes a frame from another time: a miss stays a miss.
  */
 export function useTimelinePreview(
@@ -37,11 +36,6 @@ export function useTimelinePreview(
   previewMs: number | null,
 ): PreviewState {
   const [result, setResult] = useState<TimelinePreview>(EMPTY);
-  const retriesRef = useRef(0);
-
-  useEffect(() => {
-    retriesRef.current = 0;
-  }, [previewMs]);
 
   useEffect(() => {
     if (previewMs === null) {
@@ -78,17 +72,14 @@ export function useTimelinePreview(
           if (disposed) return;
           if (response.status !== 200) {
             setResult({ status: 'miss', url: null, at: null });
-            if (retriesRef.current < MAX_RETRIES) {
-              retriesRef.current += 1;
-              // Keep this position ahead of any other queued pass.
-              ensure();
-              retryTimer = setTimeout(load, RETRY_MS);
-            }
+            // Keep the position ahead of any other queued pass and look again:
+            // a mid-segment frame only exists once the pass has read that far.
+            ensure();
+            retryTimer = setTimeout(load, RETRY_MS);
             return;
           }
           const blob = await response.blob();
           if (disposed) return;
-          retriesRef.current = 0;
           setResult({
             status: 'ready',
             url: URL.createObjectURL(blob),

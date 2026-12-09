@@ -174,6 +174,7 @@ function PlaybackPageInner() {
             <PlaybackPlayer
               media={streams.data ?? null}
               session={playback.playback.session}
+              hasSelection={Boolean(playback.selected)}
               playing={playback.playing}
               rate={playback.rate}
               onTime={playback.handleTime}

@@ -6,6 +6,13 @@ import { devicePlaybackUriFor, redactRtsp, type PlaybackSourceInput } from '../l
 import { segmentDownloadBody, type SegmentDownloadClient } from './download.js';
 import type { ThumbnailSegment } from './thumbnail-index.js';
 
+/**
+ * Playback counts as idle once it has not downloaded a byte for this long. A
+ * paused player keeps its HTTP response open, so wall-clock liveness alone
+ * cannot tell a watching user from an abandoned one.
+ */
+const PLAYBACK_IDLE_MS = 1_500;
+
 export interface PlaybackMediaOpenResult {
   /** Fragmented MP4 suitable for `MediaSource`. */
   stream: Readable;
@@ -48,6 +55,8 @@ export class PlaybackMediaService {
   private readonly spawnImpl: typeof spawn;
   private active: { stop: () => void } | undefined;
   private opening = false;
+  /** Last time playback downloaded a byte; an idle session must not block previews. */
+  private lastActivityAt = 0;
   private thumbnailSink: ((stream: Readable, segment: ThumbnailSegment) => void) | undefined;
   private shutdown = false;
 
@@ -74,6 +83,16 @@ export class PlaybackMediaService {
     return this.active !== undefined || this.opening;
   }
 
+  /**
+   * Whether playback is actively pulling bytes. A player left open but paused
+   * keeps its download registered, and the NVR can still hold it; only a
+   * session that is streaming right now should keep the preview indexer off the
+   * device.
+   */
+  isStreaming(): boolean {
+    return this.active !== undefined && Date.now() - this.lastActivityAt < PLAYBACK_IDLE_MS;
+  }
+
   async open(request: PlaybackSourceInput): Promise<PlaybackMediaOpenResult> {
     if (this.shutdown) {
       throw new Error('playback media is shutting down');
@@ -93,6 +112,7 @@ export class PlaybackMediaService {
 
     const playbackUri = devicePlaybackUriFor(this.config, request);
     this.opening = true;
+    this.lastActivityAt = 0;
     let response: Awaited<ReturnType<SegmentDownloadClient['postBinary']>>;
     try {
       response = await this.client.postBinary(
@@ -147,6 +167,22 @@ export class PlaybackMediaService {
       if (this.active === session) this.active = undefined;
     };
     const session: { stop: () => void } = { stop };
+
+    // Track real activity so the indexer can use the device while the player is
+    // paused, and cancel a preview pass the moment playback resumes so a seek is
+    // never queued behind it. Attach after the pipes are wired: both the pipe
+    // and this listener receive every chunk, and no buffered byte is skipped.
+    input.on('data', () => {
+      const now = Date.now();
+      if (this.lastActivityAt !== 0 && now - this.lastActivityAt >= PLAYBACK_IDLE_MS) {
+        try {
+          this.beforeOpen?.();
+        } catch (error) {
+          this.logger?.warn(`playback resume hook failed: ${redactRtsp(String(error))}`);
+        }
+      }
+      this.lastActivityAt = now;
+    });
 
     input.pipe(child.stdin!);
     response.stream.on('error', (error) => {
@@ -234,4 +270,6 @@ export interface PlaybackMedia {
   /** Optional so tests and alternate implementations can omit the tee. */
   setThumbnailSink?(sink: (stream: Readable, segment: ThumbnailSegment) => void): void;
   isActive?(): boolean;
+  /** True only while the download is actually delivering bytes. */
+  isStreaming?(): boolean;
 }

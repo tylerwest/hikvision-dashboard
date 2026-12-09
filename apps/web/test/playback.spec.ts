@@ -361,12 +361,17 @@ test.describe('Playback UI (mocked device)', () => {
     const calendarTitle = page.locator('.calendar-month');
     await expect(calendarTitle).toHaveText('May 1970');
 
-    // The device's current day is selected on load and its newest segment
-    // starts playing without a click.
+    // The device's current day is selected on load and its newest segment is
+    // highlighted, but the device is left free for previews until Play.
     const currentDay = page.getByRole('gridcell', { name: /12.*has recordings/ });
     await expect(currentDay).toHaveAttribute('aria-pressed', 'true');
     await expect(page.locator('.recording-item')).toHaveCount(1);
     await expect(page.locator('.recording-item').first()).toContainText('23:44:22');
+    await expect.poll(() => playbackRequests.length).toBe(0);
+    await expect(page.locator('.transport-play')).toHaveAttribute('aria-label', 'Play');
+    await expect(page.locator('.playback-overlay')).toContainText('Ready to play');
+
+    await page.locator('.transport-play').click();
     await expect.poll(() => playbackRequests.length).toBe(1);
     expect(JSON.parse(playbackRequests[0] ?? '{}')).toMatchObject({
       start: SEGMENT.start,
@@ -392,11 +397,8 @@ test.describe('Playback UI (mocked device)', () => {
     await expect(segments.first()).toContainText('CH 1');
     await expect(segments.nth(1)).toContainText('22:00:00');
     await expect(page.getByRole('heading', { name: 'Multi-channel playback' })).toHaveCount(0);
-    await expect.poll(() => playbackRequests.length).toBe(2);
-    expect(JSON.parse(playbackRequests[1] ?? '{}')).toMatchObject({
-      start: SEGMENT.start,
-      segmentStart: SEGMENT.start,
-    });
+    // Choosing a day selects its newest segment without opening the device.
+    await expect.poll(() => playbackRequests.length).toBe(1);
 
     // The timeline opens zoomed around the autoplaying segment; Reset restores
     // the full day so both recordings are visible.
@@ -410,7 +412,9 @@ test.describe('Playback UI (mocked device)', () => {
     if (!trackBox || !barBox) throw new Error('timeline is not visible');
     expect(barBox.width).toBeLessThan(trackBox.width * 0.1);
 
-    // Pausing and resuming an open source does not start another session.
+    // Pressing Play opens the selected segment; pause and resume reuse it.
+    await page.locator('.transport-play').click();
+    await expect(page.locator('.transport-play')).toHaveAttribute('aria-label', 'Pause');
     await page.locator('.transport-play').click();
     await expect(page.locator('.transport-play')).toHaveAttribute('aria-label', 'Play');
     await page.locator('.transport-play').click();
@@ -517,7 +521,7 @@ test.describe('Playback UI (mocked device)', () => {
 
     await page.goto('/playback');
     await page.getByRole('gridcell', { name: /11.*has recordings/ }).click();
-    await expect.poll(() => playbackRequests.length).toBe(2);
+    await expect.poll(() => playbackRequests.length).toBe(0);
     await page.getByRole('button', { name: 'Reset' }).click();
 
     const track = page.locator('.timeline-track');
@@ -557,8 +561,8 @@ test.describe('Playback UI (mocked device)', () => {
     await page.mouse.up();
     await expect(label).toHaveCount(0);
     // Releasing still seeks exactly once to the time that was shown.
-    await expect.poll(() => playbackRequests.length).toBe(3);
-    const released = JSON.parse(playbackRequests[2] ?? '{}');
+    await expect.poll(() => playbackRequests.length).toBe(1);
+    const released = JSON.parse(playbackRequests[0] ?? '{}');
     expect(released.segmentStart).toBe(SEGMENT.start);
     expect(Math.abs(Date.parse(released.start) - Date.parse('1970-05-11T23:50:00Z'))).toBeLessThan(
       5_000,
@@ -623,25 +627,18 @@ test.describe('Playback UI (mocked device)', () => {
     await expect(page.locator('.recording-item')).toHaveCount(2);
     await page.getByRole('button', { name: 'Reset' }).click();
 
-    // The current day autoplays, then the selected day autoplays its newest
-    // segment from the first frame.
-    await expect.poll(() => playbackRequests.length).toBe(2);
-    expect(JSON.parse(playbackRequests[1] ?? '{}')).toMatchObject({
-      start: SEGMENT.start,
-      segmentStart: SEGMENT.start,
-    });
-
-    // +10s moves the source ten seconds inside the same segment.
+    // The selected day's newest segment is ready; skipping opens it at +10 s.
+    await expect.poll(() => playbackRequests.length).toBe(0);
     await page.getByRole('button', { name: 'Forward 10 seconds' }).click();
-    await expect.poll(() => playbackRequests.length).toBe(3);
-    const skipped = JSON.parse(playbackRequests[2] ?? '{}');
+    await expect.poll(() => playbackRequests.length).toBe(1);
+    const skipped = JSON.parse(playbackRequests[0] ?? '{}');
     expect(Date.parse(skipped.start) - Date.parse(SEGMENT.start)).toBe(10_000);
     expect(skipped.segmentStart).toBe(SEGMENT.start);
 
     // Clicking a timeline bar seeks to that x position inside the bar.
     await clickTimeline(page, '1970-05-11T22:15:00Z');
-    await expect.poll(() => playbackRequests.length).toBe(4);
-    const clicked = JSON.parse(playbackRequests[3] ?? '{}');
+    await expect.poll(() => playbackRequests.length).toBe(2);
+    const clicked = JSON.parse(playbackRequests[1] ?? '{}');
     expect(clicked.segmentStart).toBe(SECOND_SEGMENT.start);
     expect(Date.parse(clicked.start)).toBeGreaterThan(Date.parse(SECOND_SEGMENT.start));
     expect(Date.parse(clicked.start)).toBeLessThan(Date.parse(SECOND_SEGMENT.end));
@@ -654,14 +651,14 @@ test.describe('Playback UI (mocked device)', () => {
     await page.getByRole('gridcell', { name: /11.*has recordings/ }).click();
     await expect(page.locator('.recording-item')).toHaveCount(2);
 
-    // The current day and the selected day both autoplay their newest segment.
-    await expect.poll(() => playbackRequests.length).toBe(2);
+    // The selected day's newest segment is ready but not yet open.
+    await expect.poll(() => playbackRequests.length).toBe(0);
 
     // −10 s from the segment start falls in the gap after the previous
     // recording; the previous recording's end is the nearest playable time.
     await page.getByRole('button', { name: 'Back 10 seconds' }).click();
-    await expect.poll(() => playbackRequests.length).toBe(3);
-    const back = JSON.parse(playbackRequests[2] ?? '{}');
+    await expect.poll(() => playbackRequests.length).toBe(1);
+    const back = JSON.parse(playbackRequests[0] ?? '{}');
     expect(back.segmentStart).toBe(SECOND_SEGMENT.start);
     expect(back.start).toBe('1970-05-11T22:29:59Z');
   });
@@ -677,12 +674,12 @@ test.describe('Playback UI (mocked device)', () => {
     await page.getByRole('gridcell', { name: /11.*has recordings/ }).click();
     // Select the ten-second recording; it ends where the next one starts.
     await page.locator('.recording-item', { hasText: '22:00:00–22:00:10' }).click();
-    await expect.poll(() => playbackRequests.length).toBe(3);
+    await expect.poll(() => playbackRequests.length).toBe(1);
 
     // +10 s from its start lands in the next recording.
     await page.getByRole('button', { name: 'Forward 10 seconds' }).click();
-    await expect.poll(() => playbackRequests.length).toBe(4);
-    const forward = JSON.parse(playbackRequests[3] ?? '{}');
+    await expect.poll(() => playbackRequests.length).toBe(2);
+    const forward = JSON.parse(playbackRequests[1] ?? '{}');
     expect(forward.segmentStart).toBe(FORWARD_SEGMENT.start);
     expect(forward.start).toBe('1970-05-11T22:00:10Z');
   });

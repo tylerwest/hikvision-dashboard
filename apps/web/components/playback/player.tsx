@@ -8,6 +8,8 @@ import type { StreamsDocument } from '@/lib/streams';
 export interface PlaybackPlayerProps {
   media: StreamsDocument | null;
   session: PlaybackSession | null;
+  /** A segment is selected but its device session has not been opened yet. */
+  hasSelection?: boolean;
   playing: boolean;
   rate: number;
   /** Wall-clock position the session started at, used to map media time. */
@@ -27,6 +29,7 @@ export interface PlaybackPlayerProps {
 export function PlaybackPlayer({
   media,
   session,
+  hasSelection = false,
   playing,
   rate,
   onTime,
@@ -104,9 +107,13 @@ export function PlaybackPlayer({
 
       {!session ? (
         <div className="playback-overlay">
-          <p className="tile-overlay-title">Select a recording</p>
+          <p className="tile-overlay-title">
+            {hasSelection ? 'Ready to play' : 'Select a recording'}
+          </p>
           <p className="muted small">
-            Pick a day with a dot in the calendar, then choose a segment on the timeline.
+            {hasSelection
+              ? 'Press Play to open this recording.'
+              : 'Pick a day with a dot in the calendar, then choose a segment on the timeline.'}
           </p>
         </div>
       ) : player.state !== 'playing' ? (

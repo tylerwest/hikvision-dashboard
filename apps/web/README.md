@@ -201,7 +201,8 @@ second timer.
   device-clock window so archive timestamps align. Rows are de-duplicated by
   playback URI.
 - `/playback` is one player and one recording at a time. The device's current day
-  is selected on first load and the newest segment autoplays. If that day has no
+  is selected on first load and its newest segment is selected, but the device
+  download waits for Play so timeline previews stay fast. If that day has no
   footage, the newest recorded day in the month is selected. Event links carry
   `channel`, `start`, `end`, and `autoplay=1` and open the exact segment. The
   Latest jump searches back up to 12 months and shows an explicit empty-archive
@@ -214,9 +215,9 @@ second timer.
   server's per-segment keyframe index; the card's clock is the frame's own source
   time, and a miss reads "Preview not ready" rather than showing a frame from
   another time. The settled hover time is debounced and sent to the indexer so
-  the nearest frame is generated first, and a miss retry keeps that position at
-  the front of the queue. Selecting a segment starts its index so the near-start
-  is ready before a drag. `-10 s`/`+10 s` can cross into the neighbouring segment. The
+  the nearest frame is generated first; a miss retries while the pointer holds
+  still, and each retry keeps that position at the front of the queue. Selecting
+  a segment starts its index so the near-start is ready before a drag. `-10 s`/`+10 s` can cross into the neighbouring segment. The
   recorded MSE path bounds its buffer so a long segment does not restart the
   player when the browser quota is reached.
 - `public/manifest.webmanifest` and `public/sw.js` provide the installable PWA.

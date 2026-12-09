@@ -467,13 +467,16 @@ Health carries no capability flags; snapshots are always available.
   pass writes the slot nearest it first, then continues forward. Only the newest
   request holds the single device slot: a hover for another segment preempts a
   standalone pass, and opening playback cancels one before its own download
-  starts. While a playback session is open the indexer reads a tee of that
-  download instead of opening a second connection. Only indexed frames are
+  starts. While playback is actively streaming, the indexer reads a tee of that
+  download instead of opening a second connection; once it goes idle (paused or
+  backpressured) a hover may take the slot, and playback resuming cancels that
+  pass so a seek is never queued behind it. Only indexed frames are
   served, with their own time; a miss is `404 thumbnail_unavailable`, never a
   neighbouring frame. Verified through the root image 2026-12-09: a hover at
   +120 s wrote that slot as its first frame (~5 s), and opening playback while a
   40-minute pass was still running returned the media header in 364 ms instead
-  of waiting for the pass.
+  of waiting for the pass. Re-verified 2026-12-09 after the idle-playback fix: a
+  cold hover rendered in ~5 s with no playback session opened on page load.
 
 ### Export jobs
 

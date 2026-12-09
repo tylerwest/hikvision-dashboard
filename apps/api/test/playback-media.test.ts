@@ -221,6 +221,51 @@ describe('PlaybackMediaService', () => {
     expect(service.isActive()).toBe(false);
   });
 
+  it('only reports streaming while bytes flow, so a paused player frees the device', async () => {
+    const clock = { now: 1_000_000 };
+    const now = vi.spyOn(Date, 'now').mockImplementation(() => clock.now);
+    const client = new StubDownloadClient();
+    const child = fakeChild();
+    const beforeOpen = vi.fn();
+    const service = new PlaybackMediaService({
+      config: TEST_CONFIG,
+      client,
+      ffmpegPath: 'ffmpeg',
+      beforeOpen,
+      spawnImpl: vi.fn(() => child) as unknown as typeof spawn,
+    });
+
+    const opened = await service.open({
+      channel: 1,
+      start: '1970-06-03T01:53:39Z',
+      end: '1970-06-03T02:23:28Z',
+      segmentStart: '1970-06-03T01:53:29Z',
+      playbackUri: PLAYBACK_URI,
+    });
+    expect(service.isActive()).toBe(true);
+    expect(service.isStreaming()).toBe(false);
+
+    client.source.write(Buffer.from('imkh-frame'));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(service.isStreaming()).toBe(true);
+
+    // A paused player keeps the response open but sends no bytes: the device is
+    // no longer busy as far as the preview indexer is concerned.
+    clock.now += 5_000;
+    expect(service.isStreaming()).toBe(false);
+
+    // When playback resumes after that gap, any preview pass still running must
+    // stop so the player's download is not queued behind it.
+    beforeOpen.mockClear();
+    client.source.write(Buffer.from('imkh-frame'));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(service.isStreaming()).toBe(true);
+    expect(beforeOpen).toHaveBeenCalledTimes(1);
+
+    opened.stop();
+    now.mockRestore();
+  });
+
   it('keeps playing when the thumbnail sink fails', async () => {
     const client = new StubDownloadClient();
     const child = fakeChild();

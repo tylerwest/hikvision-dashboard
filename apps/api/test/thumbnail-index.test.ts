@@ -166,7 +166,9 @@ describe('ThumbnailIndexService', () => {
     await new Promise((resolve) => setImmediate(resolve));
     child.emit('close', 0);
     let progress = await service.progress(longSegment);
-    for (let attempt = 0; attempt < 100 && progress.frames.length === 0; attempt += 1) {
+    // Wait for the pass to finalize: a frame can be on disk while the pass is
+    // still marked active.
+    for (let attempt = 0; attempt < 100 && progress.state === 'indexing'; attempt += 1) {
       await new Promise((resolve) => setTimeout(resolve, 10));
       progress = await service.progress(longSegment);
     }
@@ -269,6 +271,66 @@ describe('ThumbnailIndexService', () => {
     expect(first.kill).toHaveBeenCalled();
     await waitForSpawn(spawnImpl, 2);
     expect(service.isIndexing(SEGMENT)).toBe(true);
+  });
+
+  it('preempts an idle playback tee for another segment without stopping playback', async () => {
+    const dir = await tempDir();
+    dirs.push(dir);
+    const client = new StubDownloadClient();
+    const first = fakeChild();
+    const second = fakeChild();
+    const children = [first, second];
+    let spawned = 0;
+    const spawnImpl = vi.fn(() => children[spawned++]) as unknown as typeof spawn;
+    const service = new ThumbnailIndexService({
+      config: TEST_CONFIG,
+      client,
+      ffmpegPath: 'ffmpeg',
+      dir,
+      spawnImpl,
+      isDeviceBusy: () => false,
+    });
+
+    const playback = new PassThrough();
+    service.consume(playback, SEGMENT);
+    await waitForSpawn(spawnImpl);
+
+    const other: ThumbnailSegment = {
+      channel: 1,
+      segmentStart: '1970-06-03T02:00:00Z',
+      segmentEnd: '1970-06-03T02:30:00Z',
+      playbackUri: SEGMENT.playbackUri,
+    };
+    const progress = await service.ensure(other);
+    expect(progress.state).toBe('indexing');
+    expect(first.kill).toHaveBeenCalled();
+    expect(playback.destroyed).toBe(false);
+    await waitForSpawn(spawnImpl, 2);
+    // The tee did not call the client; only the preview's own download did.
+    expect(client.calls).toHaveLength(1);
+  });
+
+  it('queues a preview while playback is actively streaming', async () => {
+    const dir = await tempDir();
+    dirs.push(dir);
+    const client = new StubDownloadClient();
+    const service = new ThumbnailIndexService({
+      config: TEST_CONFIG,
+      client,
+      ffmpegPath: 'ffmpeg',
+      dir,
+      spawnImpl: vi.fn(() => fakeChild()) as unknown as typeof spawn,
+      isDeviceBusy: () => true,
+    });
+
+    const other: ThumbnailSegment = {
+      channel: 1,
+      segmentStart: '1970-06-03T02:00:00Z',
+      segmentEnd: '1970-06-03T02:30:00Z',
+    };
+    const progress = await service.ensure(other);
+    expect(progress.state).toBe('busy');
+    expect(client.calls).toHaveLength(0);
   });
 
   it('does not open a download while another device read is active', async () => {

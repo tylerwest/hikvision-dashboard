@@ -149,7 +149,7 @@ export function createServices(
       dir: config.THUMBNAIL_DIR,
       cacheBytes: config.THUMBNAIL_CACHE_BYTES,
       logger: app.log,
-      isDeviceBusy: () => playbackMedia.isActive?.() ?? false,
+      isDeviceBusy: () => playbackMedia.isStreaming?.() ?? playbackMedia.isActive?.() ?? false,
     });
   const playbackMedia =
     options.playbackMedia ??

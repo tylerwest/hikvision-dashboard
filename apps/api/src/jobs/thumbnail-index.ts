@@ -146,9 +146,10 @@ export class ThumbnailIndexService {
       return progressOf(manifest, 'indexing');
     }
     if (this.activeKey !== null) {
-      // A playback tee owns the device until playback ends; a standalone pass
-      // can yield to the newest request.
-      if (this.activeTee || this.isDeviceBusy()) {
+      // A playback tee is cancelled rather than queued: cancelling only stops
+      // the index copy, the player's stream keeps running. The device is only
+      // truly owned while playback is actually pulling bytes.
+      if (this.isDeviceBusy()) {
         this.pending = { segment, atMs: priorityAt };
         return progressOf(manifest, manifest ? 'partial' : 'busy');
       }
