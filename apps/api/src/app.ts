@@ -89,6 +89,7 @@ export function buildApp(config: AppConfig, options: BuildAppOptions = {}): Buil
     playbackSnapshot,
     playbackThumbnails,
     thumbnailScheduler,
+    thumbnailPolicy,
     liveView,
     exportQueue,
     frameExtractor,
@@ -122,6 +123,8 @@ export function buildApp(config: AppConfig, options: BuildAppOptions = {}): Buil
         configPath: config.CONFIG_PATH,
         logger: app.log,
       }),
+    thumbnailPolicy,
+    onThumbnailRetention: () => thumbnailScheduler.retentionChanged(),
   });
   registerHealthRoutes(app, health);
   registerChannelRoutes(app, channels);

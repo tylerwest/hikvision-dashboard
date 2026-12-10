@@ -65,6 +65,8 @@ export interface AppServices {
   playbackSnapshot: PlaybackSnapshot;
   playbackThumbnails: Thumbnails;
   thumbnailScheduler: ThumbnailScheduler;
+  /** Live preview retention; the Configuration pane updates it in place. */
+  thumbnailPolicy: { retentionDays: number };
   liveView: LiveViewRegistry;
   exportQueue: ExportQueue;
   frameExtractor: FrameExtractor;
@@ -145,6 +147,8 @@ export function createServices(
       config,
       logger: app.log,
     });
+  // Operator-owned preview policy; System → Configuration can change it at runtime.
+  const thumbnailPolicy = { retentionDays: config.THUMBNAIL_RETENTION_DAYS };
   const playbackThumbnails =
     options.playbackThumbnails ??
     new ThumbnailIndexService({
@@ -153,7 +157,7 @@ export function createServices(
       ffmpegPath: config.FFMPEG_PATH,
       dir: config.THUMBNAIL_DIR,
       cacheBytes: config.THUMBNAIL_CACHE_BYTES,
-      retentionDays: config.THUMBNAIL_RETENTION_DAYS,
+      retentionDays: () => thumbnailPolicy.retentionDays,
       logger: app.log,
       isDeviceBusy: () => playbackMedia.isStreaming?.() ?? false,
     });
@@ -211,6 +215,7 @@ export function createServices(
       liveStreams: () => go2rtc.activeLiveStreams(),
       liveViewers: () => liveView.count(),
       playbackBusy: () => playbackMedia.isStreaming?.() ?? false,
+      retentionDays: () => thumbnailPolicy.retentionDays,
       deviceTime: async () => {
         const document = await health.get();
         return document.clock?.deviceTime ?? null;
@@ -260,6 +265,7 @@ export function createServices(
     playbackSnapshot,
     playbackThumbnails,
     thumbnailScheduler,
+    thumbnailPolicy,
     liveView,
     exportQueue,
     frameExtractor,

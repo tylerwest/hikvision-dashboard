@@ -148,7 +148,7 @@ export interface ThumbnailIndexOptions {
   /** Bytes kept under `dir`; 0 disables pruning (tests). */
   cacheBytes?: number;
   /** Days of previews kept, when a device clock is available. */
-  retentionDays?: number;
+  retentionDays?: number | (() => number);
   logger?: ThumbnailLogger;
   /** True while a recorded-playback download is open. */
   isDeviceBusy?: () => boolean;
@@ -170,7 +170,7 @@ export class ThumbnailIndexService {
   private readonly ffmpegPath: string;
   private readonly dir: string;
   private readonly cacheBytes: number;
-  private readonly retentionDays: number;
+  private readonly retentionDaysOf: () => number;
   private readonly logger: ThumbnailIndexOptions['logger'];
   private readonly isDeviceBusy: () => boolean;
   private readonly spawnImpl: typeof spawn;
@@ -203,7 +203,8 @@ export class ThumbnailIndexService {
     this.ffmpegPath = options.ffmpegPath;
     this.dir = options.dir;
     this.cacheBytes = options.cacheBytes ?? 0;
-    this.retentionDays = options.retentionDays ?? 5;
+    const retention = options.retentionDays ?? 5;
+    this.retentionDaysOf = typeof retention === 'function' ? retention : () => retention;
     this.logger = options.logger;
     this.isDeviceBusy = options.isDeviceBusy ?? (() => false);
     this.spawnImpl = options.spawnImpl ?? spawn;
@@ -479,13 +480,14 @@ export class ThumbnailIndexService {
     const { valid } = await this.listSegments();
     let items = valid;
 
-    if (this.retentionDays > 0 && deviceNowMs != null && Number.isFinite(deviceNowMs)) {
+    const retentionDays = this.retentionDaysOf();
+    if (retentionDays > 0 && deviceNowMs != null && Number.isFinite(deviceNowMs)) {
       const newestEnd = items.reduce(
         (latest, item) => Math.max(latest, Date.parse(item.segmentEnd)),
         -Infinity,
       );
       if (Number.isFinite(newestEnd) && Math.abs(deviceNowMs - newestEnd) <= CLOCK_TRUST_MS) {
-        const cutoff = deviceNowMs - this.retentionDays * 86_400_000;
+        const cutoff = deviceNowMs - retentionDays * 86_400_000;
         const keep: typeof items = [];
         for (const item of items) {
           if (Date.parse(item.segmentEnd) < cutoff && item.key !== this.activeKey) {

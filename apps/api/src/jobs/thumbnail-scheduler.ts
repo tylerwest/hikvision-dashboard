@@ -13,7 +13,8 @@ const LIVE_CHECK_MS = 3_000;
 /** After a device error, wait before trying the queue again. */
 const ERROR_BACKOFF_MS = 60_000;
 
-export type ScheduledTaskState = 'idle' | 'working' | 'live' | 'paused' | 'retrying' | 'stalled';
+export type ScheduledTaskState =
+  'idle' | 'working' | 'live' | 'paused' | 'held' | 'retrying' | 'stalled';
 
 export interface ScheduledTaskQueueItem {
   channel: number;
@@ -32,6 +33,8 @@ export interface ScheduledTasksDocument {
   diagnosis: Awaited<ReturnType<Thumbnails['queue']>>['diagnosis'];
   liveView: { active: boolean; channels: number };
   playbackActive: boolean;
+  /** True when the operator paused previews from the Tasks page. */
+  held: boolean;
   retentionDays: number;
   storageBytes: number;
   intervalSeconds: number;
@@ -61,7 +64,7 @@ export interface ThumbnailSchedulerOptions {
   logger?: ThumbnailSchedulerLogger;
   now?: () => number;
   pollMs?: number;
-  retentionDays?: number;
+  retentionDays?: number | (() => number);
   finalizeGraceMs?: number;
 }
 
@@ -81,7 +84,7 @@ export class ThumbnailScheduler {
   private readonly logger: ThumbnailSchedulerLogger | undefined;
   private readonly now: () => number;
   private readonly pollMs: number;
-  private readonly retentionDays: number;
+  private readonly retentionDaysOf: () => number;
   private readonly finalizeGraceMs: number;
   private queue: ThumbnailSegment[] = [];
   private timer: NodeJS.Timeout | undefined;
@@ -92,6 +95,7 @@ export class ThumbnailScheduler {
   private passActive = false;
   private liveChannelCount = 0;
   private pauseUntilMs = 0;
+  private held = false;
 
   constructor(options: ThumbnailSchedulerOptions) {
     this.thumbnails = options.thumbnails;
@@ -104,7 +108,8 @@ export class ThumbnailScheduler {
     this.logger = options.logger;
     this.now = options.now ?? Date.now;
     this.pollMs = options.pollMs ?? options.config.THUMBNAIL_POLL_SECONDS * 1_000;
-    this.retentionDays = options.retentionDays ?? options.config.THUMBNAIL_RETENTION_DAYS;
+    const retention = options.retentionDays ?? options.config.THUMBNAIL_RETENTION_DAYS;
+    this.retentionDaysOf = typeof retention === 'function' ? retention : () => retention;
     this.finalizeGraceMs = options.finalizeGraceMs ?? FINALIZE_GRACE_MS;
   }
 
@@ -134,9 +139,34 @@ export class ThumbnailScheduler {
     void this.refreshLive();
   }
 
+  /** Operator pause: stop rendering and leave the device alone until resumed. */
+  pause(): void {
+    if (this.held) return;
+    this.held = true;
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = undefined;
+    if (this.passActive) this.thumbnails.cancel();
+  }
+
+  /** Operator resume: discover again now and continue the queue. */
+  resume(): void {
+    if (!this.held) return;
+    this.held = false;
+    if (!this.stopped) void this.tick();
+  }
+
+  get isHeld(): boolean {
+    return this.held;
+  }
+
+  /** Apply a new retention setting now instead of waiting for the next poll. */
+  retentionChanged(): void {
+    if (!this.stopped && !this.held) void this.tick();
+  }
+
   /** Discover immediately; used by tests and the boot path. */
   async tick(): Promise<void> {
-    if (this.stopped || this.discovering) return;
+    if (this.stopped || this.discovering || this.held) return;
     this.discovering = true;
     try {
       await this.refreshLive();
@@ -161,17 +191,19 @@ export class ThumbnailScheduler {
     const [base, stats] = await Promise.all([this.thumbnails.queue(), this.thumbnails.stats()]);
     const playbackActive = this.playbackBusy();
     const liveActive = this.liveChannelCount > 0;
-    const state: ScheduledTaskState = base.diagnosis.stalled
-      ? 'stalled'
-      : playbackActive
-        ? 'paused'
-        : liveActive
-          ? 'live'
-          : base.active
-            ? 'working'
-            : this.pauseUntilMs > this.now()
-              ? 'retrying'
-              : 'idle';
+    const state: ScheduledTaskState = this.held
+      ? 'held'
+      : base.diagnosis.stalled
+        ? 'stalled'
+        : playbackActive
+          ? 'paused'
+          : liveActive
+            ? 'live'
+            : base.active
+              ? 'working'
+              : this.pauseUntilMs > this.now()
+                ? 'retrying'
+                : 'idle';
     return {
       name: 'Timeline previews',
       state,
@@ -189,7 +221,8 @@ export class ThumbnailScheduler {
         channels: this.liveChannelCount,
       },
       playbackActive,
-      retentionDays: this.retentionDays,
+      held: this.held,
+      retentionDays: this.retentionDaysOf(),
       storageBytes: stats.bytes,
       intervalSeconds: base.intervalSeconds,
       updatedAt: new Date(this.now()).toISOString(),
@@ -197,7 +230,7 @@ export class ThumbnailScheduler {
   }
 
   private schedule(delayMs: number): void {
-    if (this.stopped) return;
+    if (this.stopped || this.held) return;
     if (this.timer) clearTimeout(this.timer);
     this.timer = setTimeout(() => {
       this.timer = undefined;
@@ -217,7 +250,8 @@ export class ThumbnailScheduler {
   }
 
   private async reconcileQueue(deviceNowMs: number): Promise<void> {
-    const windowStart = new Date(deviceNowMs - this.retentionDays * 86_400_000).toISOString();
+    const retentionDays = this.retentionDaysOf();
+    const windowStart = new Date(deviceNowMs - retentionDays * 86_400_000).toISOString();
     const windowEnd = new Date(deviceNowMs).toISOString();
     const candidates: ThumbnailSegment[] = [];
     let channels: Array<{ id: number }>;
@@ -249,7 +283,7 @@ export class ThumbnailScheduler {
           Number.isFinite(start) &&
           Number.isFinite(end) &&
           end > start &&
-          start >= deviceNowMs - this.retentionDays * 86_400_000 &&
+          start >= deviceNowMs - retentionDays * 86_400_000 &&
           start <= deviceNowMs
         );
       });
@@ -297,7 +331,7 @@ export class ThumbnailScheduler {
   }
 
   private pump(): void {
-    if (this.stopped || this.passActive) return;
+    if (this.stopped || this.held || this.passActive) return;
     if (this.queue.length === 0) return;
     if (this.pauseUntilMs > this.now()) {
       this.schedule(Math.max(1_000, this.pauseUntilMs - this.now()));

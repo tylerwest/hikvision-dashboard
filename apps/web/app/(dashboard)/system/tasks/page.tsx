@@ -2,8 +2,13 @@
 
 import { Freshness } from '@/components/shell/freshness';
 import { StatCard } from '@/components/system/stat-card';
-import { formatClock } from '@/lib/dates';
-import { queryFreshness, useScheduledTasks } from '@/lib/query';
+import { formatClock, formatDay, durationLabel } from '@/lib/dates';
+import {
+  queryFreshness,
+  useScheduledTaskControl,
+  useScheduledTasks,
+  useSession,
+} from '@/lib/query';
 import {
   scheduledTaskStateLabel,
   type ScheduledTaskSegment,
@@ -13,6 +18,8 @@ import { formatStorage } from '@/lib/system';
 
 export default function ScheduledTasksPage() {
   const tasks = useScheduledTasks();
+  const session = useSession();
+  const control = useScheduledTaskControl(session.data?.csrfToken);
   const data = tasks.data;
   const freshness = queryFreshness(tasks, {
     pollMs: 5_000,
@@ -44,13 +51,28 @@ export default function ScheduledTasksPage() {
           <p>Loading task status…</p>
         </section>
       ) : (
-        <TaskDetails data={data} />
+        <TaskDetails
+          data={data}
+          controlDisabled={!session.data?.csrfToken || control.isPending}
+          controlError={control.isError}
+          onToggle={() => control.mutate(!data.held)}
+        />
       )}
     </>
   );
 }
 
-function TaskDetails({ data }: { data: ScheduledTasksDocument }) {
+function TaskDetails({
+  data,
+  controlDisabled,
+  controlError,
+  onToggle,
+}: {
+  data: ScheduledTasksDocument;
+  controlDisabled: boolean;
+  controlError: boolean;
+  onToggle: () => void;
+}) {
   const storageMb = data.storageBytes / (1024 * 1024);
 
   return (
@@ -58,16 +80,26 @@ function TaskDetails({ data }: { data: ScheduledTasksDocument }) {
       <section className="panel" aria-labelledby="previews-title">
         <div className="panel-heading">
           <h2 id="previews-title">{data.name}</h2>
-          <span className={`pill ${stateTone(data.state)}`}>
-            {scheduledTaskStateLabel(data.state)}
-          </span>
+          <div className="task-controls">
+            <span className={`pill ${stateTone(data.state)}`}>
+              {scheduledTaskStateLabel(data.state)}
+            </span>
+            <button
+              className="button subtle"
+              type="button"
+              disabled={controlDisabled}
+              onClick={onToggle}
+            >
+              {data.held ? 'Resume' : 'Pause'}
+            </button>
+          </div>
         </div>
 
         {data.active ? (
           <>
             <p className="muted small">
               {segmentLabel(data.active)} · {data.active.frames} of {data.active.expectedFrames}{' '}
-              frames
+              frames · {durationLabel(data.active.elapsedMs / 1_000)} elapsed
             </p>
             <div
               className="meter"
@@ -83,15 +115,23 @@ function TaskDetails({ data }: { data: ScheduledTasksDocument }) {
           </>
         ) : (
           <p className="muted small">
-            {data.state === 'paused'
-              ? 'Playback is open; previews resume when it stops.'
-              : data.state === 'live'
-                ? 'Live view is open; previews resume when it stops.'
-                : data.state === 'retrying'
-                  ? 'The last pass failed; the queue will retry shortly.'
-                  : 'Nothing is rendering right now.'}
+            {data.held
+              ? 'Previews are paused. Resume to continue the queue.'
+              : data.state === 'paused'
+                ? 'Playback is open; previews resume when it stops.'
+                : data.state === 'live'
+                  ? 'Live view is open; previews resume when it stops.'
+                  : data.state === 'retrying'
+                    ? 'The last pass failed; the queue will retry shortly.'
+                    : 'Nothing is rendering right now.'}
           </p>
         )}
+
+        {controlError ? (
+          <p className="small" role="alert">
+            The task state did not change. Try again.
+          </p>
+        ) : null}
 
         {data.diagnosis.stalled && data.diagnosis.detail ? (
           <p className="small" role="status">
@@ -149,9 +189,19 @@ function TaskDetails({ data }: { data: ScheduledTasksDocument }) {
 }
 
 function segmentLabel(segment: ScheduledTaskSegment): string {
-  return `CH ${segment.channel} · ${formatClock(Date.parse(segment.segmentStart))}–${formatClock(
-    Date.parse(segment.segmentEnd),
+  const start = Date.parse(segment.segmentStart);
+  const end = Date.parse(segment.segmentEnd);
+  const sameDay = formatDateKey(start) === formatDateKey(end);
+  const range = sameDay
+    ? `${formatClock(start)}–${formatClock(end)}`
+    : `${formatClock(start)} – ${formatDay(end)} ${formatClock(end)}`;
+  return `CH ${segment.channel} · ${formatDay(start)} ${range} · ${durationLabel(
+    (end - start) / 1_000,
   )}`;
+}
+
+function formatDateKey(ms: number): string {
+  return Number.isNaN(ms) ? 'invalid' : new Date(ms).toISOString().slice(0, 10);
 }
 
 function percent(value: number, total: number): number {
@@ -160,7 +210,7 @@ function percent(value: number, total: number): number {
 }
 
 function stateTone(state: ScheduledTasksDocument['state']): string {
-  if (state === 'stalled' || state === 'live') return 'pill-warning';
+  if (state === 'stalled' || state === 'live' || state === 'held') return 'pill-warning';
   return '';
 }
 

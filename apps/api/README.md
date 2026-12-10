@@ -94,8 +94,11 @@ defaults to `ffmpeg`. Inside the API image it is `/usr/bin/ffmpeg`.
 one 192 px JPEG per 10 s per recorded segment plus a manifest. A background
 scheduler builds them after a segment is finalized; nothing in a request starts
 a pass. `THUMBNAIL_POLL_SECONDS` (default `300`, min `60`) sets how often the
-device is checked for new finalized segments. `THUMBNAIL_RETENTION_DAYS`
-(default `5`, min `1`) drops previews older than that on the device clock.
+device is checked for new finalized segments. Preview retention is the
+operator setting under **System → Configuration → Timeline previews** (default
+`1` day, range `1`–`30`), saved to `/data/config.json` and applied without a
+restart: the scheduler deletes older previews on the device clock and stops
+discovering beyond that window.
 `THUMBNAIL_CACHE_BYTES` (default 512 MB, `0` disables pruning) is a secondary
 byte cap; the oldest segment is evicted first, and crash residue without a
 manifest is removed at start-up. The root image bakes
@@ -467,9 +470,12 @@ Health carries no capability flags; snapshots are always available.
   2026-12-01: 115,025-byte JPEG with valid SOI/EOI markers.
 - **Timeline previews** are built by a background scheduler
   (`jobs/thumbnail-scheduler.ts`), not by a hover or playback request. Every
-  `THUMBNAIL_POLL_SECONDS` it searches the last `THUMBNAIL_RETENTION_DAYS` days
-  for segments that are finalized (end at least two minutes behind the device
-  clock, or a newer segment exists) and not already complete. Each pass is one
+  `THUMBNAIL_POLL_SECONDS` it searches the last configured retention days for
+  segments that are finalized (end at least two minutes behind the device
+  clock, or a newer segment exists) and not already complete. Retention is
+  saved as `thumbnails.retentionDays` in `/data/config.json`; `PUT
+/api/config/thumbnails` changes it in place, and the scheduler prunes and
+  re-searches immediately. Each pass is one
   sequential `ContentMgmt/download` read (`jobs/thumbnail-index.ts`) that keeps
   one I-frame per 10 s with its source PTS. This firmware ignores `starttime`
   and `Range`, so an arbitrary frame costs a read from the segment start; the
@@ -486,7 +492,8 @@ Health carries no capability flags; snapshots are always available.
   resumption is prompt without polling the device.
   `GET /api/scheduled-tasks` exposes the active pass, waiting queue, last
   result, live-view state, playback pause, retention, and stored bytes for the
-  System → Tasks page. It only reads cached state.
+  System → Tasks page. `POST /api/scheduled-tasks/pause` and `/resume` control
+  it from that page. Both only read or change in-memory scheduler state.
 
 ### Export jobs
 

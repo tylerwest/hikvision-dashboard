@@ -64,7 +64,7 @@ the Fastify service so cookies and CSRF stay same-origin:
 | `/events`               | Polled recent recordings with the documented delay.              |
 | `/channels`             | All channels plus admin-only name/stream/plan/geometry editing.  |
 | `/system`               | Device identity, CPU/memory, uptime, warnings.                   |
-| `/system/configuration` | Stored NVR connection and read-only deployment facts.            |
+| `/system/configuration` | Stored NVR connection, preview retention, deployment facts.      |
 | `/system/time`          | Device local time, time-zone editor, and NTP server config.      |
 | `/system/network`       | IP/mask/gateway, DNS servers, MAC address, and an UPnP toggle.   |
 | `/system/storage`       | Disk health, capacity, free space, rolling work mode.            |
@@ -127,7 +127,9 @@ second timer.
   waits through the supervised API restart before returning to sign-in.
 - `components/system/configuration-panel.tsx` edits the stored connection. A
   blank password keeps the saved one; a save restarts the API and signs the
-  operator out. NTP is configured on the Time page.
+  operator out. It also sets preview retention (`1`–`30` days, default `1`):
+  saving asks for confirmation because the scheduler deletes older previews.
+  NTP is configured on the Time page.
 - `components/shell/setup-gate.tsx` redirects a signed-in dashboard to `/setup`
   only when the API explicitly reports that configuration is missing or invalid.
 - `components/system/warning-banner.tsx` is shared by every system page. It
@@ -222,7 +224,8 @@ second timer.
   reached.
 - `/system/tasks` shows the **Timeline previews** background task: the active
   segment and progress, waiting queue, last result, live-view pause, playback
-  pause, and retention/storage summary. It polls while open.
+  pause, and retention/storage summary. It polls while open and can pause or
+  resume the task.
 - `public/manifest.webmanifest` and `public/sw.js` provide the installable PWA.
   The worker precaches the shell and excludes every `/api/` and `/ws/` request,
   so device data and credentials are never cached. `pwa-register.tsx` registers

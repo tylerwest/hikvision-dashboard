@@ -1,6 +1,9 @@
 /** Mirrors the scheduled-tasks contract for the background preview task. */
 
-export type ScheduledTaskState = 'idle' | 'working' | 'live' | 'paused' | 'retrying' | 'stalled';
+import { apiFetch } from './api';
+
+export type ScheduledTaskState =
+  'idle' | 'working' | 'live' | 'paused' | 'held' | 'retrying' | 'stalled';
 
 export interface ScheduledTaskSegment {
   channel: number;
@@ -47,10 +50,23 @@ export interface ScheduledTasksDocument {
   };
   liveView: { active: boolean; channels: number };
   playbackActive: boolean;
+  /** True when the operator paused previews from this page. */
+  held: boolean;
   retentionDays: number;
   storageBytes: number;
   intervalSeconds: number;
   updatedAt: string;
+}
+
+/** Pause or resume previews; returns the refreshed task state. */
+export function setScheduledTaskPaused(
+  paused: boolean,
+  csrfToken: string,
+): Promise<ScheduledTasksDocument> {
+  return apiFetch<ScheduledTasksDocument>(`/api/scheduled-tasks/${paused ? 'pause' : 'resume'}`, {
+    method: 'POST',
+    csrfToken,
+  });
 }
 
 export function scheduledTaskStateLabel(state: ScheduledTaskState): string {
@@ -61,6 +77,8 @@ export function scheduledTaskStateLabel(state: ScheduledTaskState): string {
       return 'Paused for live view';
     case 'paused':
       return 'Paused for playback';
+    case 'held':
+      return 'Paused';
     case 'retrying':
       return 'Waiting to retry';
     case 'stalled':

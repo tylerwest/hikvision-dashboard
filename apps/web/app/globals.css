@@ -749,6 +749,12 @@ h2 {
   margin-bottom: 0.9rem;
 }
 
+.task-controls {
+  align-items: center;
+  display: flex;
+  gap: 0.6rem;
+}
+
 .empty-panel {
   min-height: 180px;
 }
@@ -2022,6 +2028,33 @@ h2 {
 .field-narrow {
   max-width: 8rem;
   min-width: 5rem;
+}
+
+.stepper {
+  align-items: center;
+  display: flex;
+  gap: 0.4rem;
+}
+
+.stepper input {
+  max-width: 5rem;
+  text-align: center;
+}
+
+.stepper .button {
+  min-width: 2.25rem;
+  padding: 0.35rem 0.5rem;
+}
+
+.confirm-panel {
+  background: rgba(251, 191, 36, 0.08);
+  border: 1px solid rgba(251, 191, 36, 0.35);
+  border-radius: var(--radius-sm);
+  padding: 0.75rem 0.9rem;
+}
+
+.confirm-panel .setup-actions {
+  margin-top: 0.6rem;
 }
 
 .inline-field input[type='range'] {

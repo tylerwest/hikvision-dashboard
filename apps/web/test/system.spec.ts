@@ -108,6 +108,7 @@ const TASKS_DOC = {
   diagnosis: { stalled: false, reason: null, detail: null },
   liveView: { active: true, channels: 1 },
   playbackActive: false,
+  held: false,
   retentionDays: 5,
   storageBytes: 2 * 1024 * 1024,
   intervalSeconds: 10,
@@ -429,7 +430,44 @@ test.describe('Read-only system pages (mocked device)', () => {
     await expect(page.getByText('2 MB', { exact: true })).toBeVisible();
     await expect(page.getByText('Kept for 5 days')).toBeVisible();
     await expect(page.getByText('Complete')).toBeVisible();
-    await expect(page.locator('.plain-list li')).toHaveText(/CH 1 · 09:00:00–09:30:00/);
+    await expect(page.locator('.plain-list li')).toHaveText(
+      /CH 1 · Wed, Dec 9 09:00:00–09:30:00 · 30 min/,
+    );
+  });
+
+  test('pauses and resumes the background preview task', async ({ page }) => {
+    await installSystemMocks(page);
+    let paused = false;
+    await page.route('**/api/scheduled-tasks/pause', (route) => {
+      paused = true;
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ ...TASKS_DOC, state: 'held', held: true }),
+      });
+    });
+    await page.route('**/api/scheduled-tasks/resume', (route) => {
+      paused = false;
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(TASKS_DOC),
+      });
+    });
+
+    await page.goto('/system/tasks');
+    await expect(page.getByText('Paused for live view')).toBeVisible();
+
+    await page.getByRole('button', { name: 'Pause' }).click();
+    await expect(page.getByText('Paused', { exact: true })).toBeVisible();
+    await expect(
+      page.getByText('Previews are paused. Resume to continue the queue.'),
+    ).toBeVisible();
+    expect(paused).toBe(true);
+
+    await page.getByRole('button', { name: 'Resume' }).click();
+    await expect(page.getByText('Paused for live view')).toBeVisible();
+    expect(paused).toBe(false);
   });
 
   test('opens the focused channel in the live grid', async ({ page }) => {

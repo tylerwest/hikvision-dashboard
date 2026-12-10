@@ -18,6 +18,7 @@ const DEVICE: DeviceConfig = {
     httpPort: 80,
     rtspPort: 554,
   },
+  thumbnails: { retentionDays: 1 },
 };
 
 async function makeApp() {
@@ -117,6 +118,44 @@ describe('configuration routes', () => {
       expect(stored.config.nvr.password).toBe(DEVICE.nvr.password);
       expect(stored.config.nvr.httpPort).toBe(8080);
     }
+    await app.close();
+  });
+
+  it('saves the preview retention window without restarting the API', async () => {
+    const { app, configPath, state } = await makeApp();
+    const ticket = await loginWithCsrf(app);
+    const response = await app.inject({
+      method: 'PUT',
+      url: '/api/config/thumbnails',
+      cookies: { sid: ticket.sid, _csrf: ticket.csrfCookie },
+      headers: { 'x-csrf-token': ticket.csrfToken },
+      payload: { retentionDays: 3 },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({ retentionDays: 3 });
+    expect(state.restarts).toBe(0);
+    const stored = await readDeviceConfig(configPath);
+    expect(stored.status).toBe('ok');
+    if (stored.status === 'ok') {
+      expect(stored.config.thumbnails.retentionDays).toBe(3);
+      expect(stored.config.nvr.host).toBe(DEVICE.nvr.host);
+    }
+    await app.close();
+  });
+
+  it('rejects a retention window outside the allowed range', async () => {
+    const { app } = await makeApp();
+    const ticket = await loginWithCsrf(app);
+    const response = await app.inject({
+      method: 'PUT',
+      url: '/api/config/thumbnails',
+      cookies: { sid: ticket.sid, _csrf: ticket.csrfCookie },
+      headers: { 'x-csrf-token': ticket.csrfToken },
+      payload: { retentionDays: 0 },
+    });
+
+    expect(response.statusCode).toBe(400);
     await app.close();
   });
 

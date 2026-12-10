@@ -1,4 +1,5 @@
 import type { FastifyInstance, FastifyReply } from 'fastify';
+import { z } from 'zod';
 import type { BaseConfig } from '../config.js';
 import { publicDeviceConfig } from '../config-store.js';
 import { IsapiLockedError } from '../isapi/errors.js';
@@ -8,9 +9,17 @@ import {
   connectionInputSchema,
 } from '../setup/config-service.js';
 
+const thumbnailSettingsSchema = z.object({
+  retentionDays: z.coerce.number().int().min(1).max(30),
+});
+
 export interface ConfigRouteDependencies {
   base: BaseConfig;
   service: ConfigurationService;
+  /** Live preview policy shared with the scheduler. */
+  thumbnailPolicy?: { retentionDays: number };
+  /** Called after a new retention window is saved so the scheduler prunes now. */
+  onThumbnailRetention?: () => void;
 }
 
 function inputError(error: { issues: { path: PropertyKey[]; message: string }[] }) {
@@ -49,6 +58,24 @@ export function registerConfigRoutes(
   dependencies: ConfigRouteDependencies,
 ): void {
   const { base, service } = dependencies;
+
+  app.put('/api/config/thumbnails', async (request, reply) => {
+    const parsed = thumbnailSettingsSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send(inputError(parsed.error));
+    try {
+      await service.saveThumbnailRetention(parsed.data.retentionDays);
+    } catch {
+      return reply.code(500).send({
+        error: 'config_save_failed',
+        message: 'Could not save the setting on /data. Check the volume permissions.',
+      });
+    }
+    if (dependencies.thumbnailPolicy) {
+      dependencies.thumbnailPolicy.retentionDays = parsed.data.retentionDays;
+    }
+    dependencies.onThumbnailRetention?.();
+    return reply.send({ retentionDays: parsed.data.retentionDays });
+  });
 
   app.get('/api/config', async (_request, reply) => {
     const current = await service.current();

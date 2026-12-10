@@ -23,6 +23,7 @@ export interface PublicDeviceConfig {
     rtspPort: number;
     hasPassword: true;
   };
+  thumbnails: { retentionDays: number };
   updatedAt?: string;
 }
 
@@ -130,6 +131,7 @@ export function publicDeviceConfig(config: DeviceConfig): PublicDeviceConfig {
       rtspPort: config.nvr.rtspPort,
       hasPassword: true,
     },
+    thumbnails: { retentionDays: config.thumbnails.retentionDays },
     ...(config.updatedAt ? { updatedAt: config.updatedAt } : {}),
   };
 }

@@ -5,7 +5,7 @@ import {
   type ThumbnailSchedulerOptions,
 } from '../src/jobs/thumbnail-scheduler.js';
 import type { Thumbnails } from '../src/jobs/thumbnail-index.js';
-import { TEST_CONFIG, buildTestApp, login } from './helpers.js';
+import { TEST_CONFIG, buildTestApp, login, loginWithCsrf } from './helpers.js';
 
 const NOW = Date.parse('2026-12-09T12:00:00Z');
 
@@ -260,6 +260,25 @@ describe('ThumbnailScheduler', () => {
     expect(thumbnails.index).not.toHaveBeenCalled();
     expect(thumbnails.prune).toHaveBeenCalledWith(null);
   });
+
+  it('stops rendering while paused by the operator and continues after resume', async () => {
+    const thumbnails = stubThumbnails();
+    const task = scheduler(thumbnails);
+    schedulers.push(task);
+
+    task.pause();
+    await task.tick();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(thumbnails.index).not.toHaveBeenCalled();
+    await expect(task.snapshot()).resolves.toMatchObject({ state: 'held', held: true });
+
+    task.resume();
+    await waitFor(
+      () => vi.mocked(thumbnails.index).mock.calls.length === 2,
+      'the queue after resume',
+    );
+    await expect(task.snapshot()).resolves.toMatchObject({ held: false });
+  });
 });
 
 describe('scheduled task route', () => {
@@ -276,6 +295,7 @@ describe('scheduled task route', () => {
       diagnosis: { stalled: false, reason: null, detail: null },
       liveView: { active: true, channels: 1 },
       playbackActive: false,
+      held: false,
       retentionDays: 5,
       storageBytes: 0,
       intervalSeconds: 10,
@@ -302,6 +322,42 @@ describe('scheduled task route', () => {
     expect(response.statusCode).toBe(200);
     expect(response.json()).toEqual(snapshot);
     expect(response.headers['cache-control']).toContain('no-store');
+    await built.app.close();
+  });
+
+  it('pauses and resumes the task from the operator controls', async () => {
+    const pause = vi.fn();
+    const resume = vi.fn();
+    const built = buildTestApp({
+      thumbnailScheduler: {
+        snapshot: async () => ({ name: 'Timeline previews', state: 'held' as const }),
+        start: () => undefined,
+        stop: () => undefined,
+        kick: () => undefined,
+        pause,
+        resume,
+      } as unknown as ThumbnailScheduler,
+      authenticate: async () => true,
+    });
+    const { sid, csrfCookie, csrfToken } = await loginWithCsrf(built.app);
+
+    const paused = await built.app.inject({
+      method: 'POST',
+      url: '/api/scheduled-tasks/pause',
+      cookies: { sid, _csrf: csrfCookie },
+      headers: { 'x-csrf-token': csrfToken },
+    });
+    const resumed = await built.app.inject({
+      method: 'POST',
+      url: '/api/scheduled-tasks/resume',
+      cookies: { sid, _csrf: csrfCookie },
+      headers: { 'x-csrf-token': csrfToken },
+    });
+
+    expect(paused.statusCode).toBe(200);
+    expect(resumed.statusCode).toBe(200);
+    expect(pause).toHaveBeenCalledTimes(1);
+    expect(resume).toHaveBeenCalledTimes(1);
     await built.app.close();
   });
 });
