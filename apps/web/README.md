@@ -148,9 +148,10 @@ second timer.
 - `/system/network` shows IP, mask, gateway, primary/secondary DNS, MAC address,
   and UPnP state, and states when the device reports no DNS server;
   `/system/users` shows the account list. `/system/logs` searches the device's
-  own log by major and minor type over a time range; it opens on the last hour,
-  offers Last hour / Last 24 hours / Today presets, and exports the same filter
-  as CSV (up to 1,000 entries). Times are the device clock, not the browser's.
+  own log by major and minor type over a time range, most recent first; it
+  opens on the last hour, offers Last hour / Last 24 hours / Today presets, and
+  exports the same filter as CSV (up to 1,000 entries). Times are the device
+  clock, not the browser's.
 - The sidebar enables Live / Playback / Channels / System and adds a System
   sub-nav (Time, Network, Storage, Users, Audit, Device log, Tasks) with
   active-route highlighting.

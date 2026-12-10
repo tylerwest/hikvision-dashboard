@@ -196,30 +196,74 @@ export class DeviceLogService {
   async search(query: DeviceLogQuery): Promise<DeviceLogPage> {
     const limit = clampLimit(query.limit);
     const offset = Math.max(0, Math.floor(query.offset ?? 0));
-    const document = await this.client.post<unknown>(
-      LOG_SEARCH_ENDPOINT,
-      logSearchBody({ ...query, offset, limit }),
-    );
-    const page = parseLogSearch(document, limit);
-    return { items: page.items, offset, limit, hasMore: page.hasMore };
+    const total = await this.total(query);
+    if (offset >= total) return { items: [], offset, limit, hasMore: false };
+    const count = Math.min(limit, total - offset);
+    const items = await this.readAscending(query, total - offset - count, count);
+    return { items: items.reverse(), offset, limit, hasMore: offset + count < total };
   }
 
-  /** Page through the device for an export, stopping at `max` rows. */
+  /** Read the newest `max` rows for an export, most recent first. */
   async readAll(
     query: Omit<DeviceLogQuery, 'offset' | 'limit'>,
     max = LOG_EXPORT_MAX,
   ): Promise<{ items: DeviceLogItem[]; truncated: boolean }> {
+    const total = await this.total(query);
+    const count = Math.min(Math.max(0, Math.floor(max)), total);
+    const items = await this.readAscending(query, total - count, count);
+    return { items: items.reverse(), truncated: total > count };
+  }
+
+  private async fetchPage(
+    query: Omit<DeviceLogQuery, 'offset' | 'limit'>,
+    offset: number,
+    limit: number,
+  ): Promise<DeviceLogItem[]> {
+    const document = await this.client.post<unknown>(
+      LOG_SEARCH_ENDPOINT,
+      logSearchBody({ ...query, offset, limit }),
+    );
+    return parseLogSearch(document, limit).items;
+  }
+
+  /** Read a contiguous oldest-first segment starting at `offset`. */
+  private async readAscending(
+    query: Omit<DeviceLogQuery, 'offset' | 'limit'>,
+    offset: number,
+    count: number,
+  ): Promise<DeviceLogItem[]> {
     const items: DeviceLogItem[] = [];
-    for (let offset = 0; offset < max; offset += LOG_PAGE_SIZE) {
-      const page = await this.search({
-        ...query,
-        offset,
-        limit: Math.min(LOG_PAGE_SIZE, max - offset),
-      });
-      items.push(...page.items);
-      if (!page.hasMore) return { items, truncated: false };
+    for (let fetched = 0; fetched < count;) {
+      const limit = Math.min(LOG_PAGE_SIZE, count - fetched);
+      const page = await this.fetchPage(query, offset + fetched, limit);
+      items.push(...page);
+      if (page.length < limit) break;
+      fetched += limit;
     }
-    return { items, truncated: true };
+    return items;
+  }
+
+  /**
+   * Count entries by probing offsets. The device returns oldest first and
+   * never reports a total, so the first empty offset is the count: double
+   * towards it, then binary-search the gap. This seeks the newest page in
+   * O(log n) requests instead of fetching the whole range.
+   */
+  private async total(query: Omit<DeviceLogQuery, 'offset' | 'limit'>): Promise<number> {
+    const first = await this.fetchPage(query, 0, LOG_PAGE_SIZE);
+    if (first.length < LOG_PAGE_SIZE) return first.length;
+    let known = 0;
+    let probe = LOG_PAGE_SIZE;
+    while ((await this.fetchPage(query, probe, LOG_PAGE_SIZE)).length > 0) {
+      known = probe;
+      probe *= 2;
+    }
+    while (probe - known > 1) {
+      const mid = known + Math.floor((probe - known) / 2);
+      if ((await this.fetchPage(query, mid, LOG_PAGE_SIZE)).length > 0) known = mid;
+      else probe = mid;
+    }
+    return probe;
   }
 }
 

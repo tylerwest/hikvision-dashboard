@@ -2,13 +2,27 @@ import { describe, expect, it } from 'vitest';
 import { DeviceLogService, type LogClient } from '../src/isapi/logs.js';
 import { buildTestApp, login } from './helpers.js';
 
-class StubClient implements LogClient {
+interface LogEntry {
+  metaId: string;
+  time: string;
+  user?: string;
+  ip?: string;
+}
+
+/** Answers each post with the slice the device's offset/limit selects. */
+class FakeLogClient implements LogClient {
   readonly posts: Array<{ path: string; body: string }> = [];
-  responses: unknown[] = [];
+  private readonly entries: LogEntry[];
+
+  constructor(entries: LogEntry[]) {
+    this.entries = entries;
+  }
 
   async post<T>(path: string, body: string): Promise<T> {
     this.posts.push({ path, body });
-    return this.responses.shift() as T;
+    const offset = Number(/<searchResultPostion>(\d+)</.exec(body)?.[1] ?? 0);
+    const limit = Number(/<maxResults>(\d+)</.exec(body)?.[1] ?? 50);
+    return logDocument(this.entries.slice(offset, offset + limit)) as T;
   }
 }
 
@@ -34,9 +48,8 @@ function logDocument(
   };
 }
 
-function setup(responses: unknown[]) {
-  const client = new StubClient();
-  client.responses = responses;
+function setup(entries: LogEntry[]) {
+  const client = new FakeLogClient(entries);
   const { app } = buildTestApp({
     authenticate: async (user, pass) => user === 'admin' && pass === 'test-password',
     logsService: new DeviceLogService({ client }),
@@ -54,11 +67,10 @@ describe('device log routes', () => {
     await app.close();
   });
 
-  it('returns a filtered page with readable entries', async () => {
+  it('returns a filtered page with readable entries, most recent first', async () => {
     const { app, client } = setup([
-      logDocument([
-        { metaId: 'log.hikvision.com/Alarm/motionStart/2', time: '2026-12-10T00:01:57Z' },
-      ]),
+      { metaId: 'log.hikvision.com/Alarm/motionStart/2', time: '2026-12-10T00:01:57Z' },
+      { metaId: 'log.hikvision.com/Alarm/motionStart/1', time: '2026-12-10T00:03:00Z' },
     ]);
     const { sid } = await login(app);
 
@@ -76,6 +88,14 @@ describe('device log routes', () => {
       end: '2026-12-10T23:59:59',
       items: [
         {
+          time: '2026-12-10T00:03:00Z',
+          major: 'Alarm',
+          minor: 'motionStart',
+          channel: 1,
+          userName: null,
+          ipAddress: '0.0.0.0',
+        },
+        {
           time: '2026-12-10T00:01:57Z',
           major: 'Alarm',
           minor: 'motionStart',
@@ -90,7 +110,7 @@ describe('device log routes', () => {
   });
 
   it('ignores a minor type without a major type', async () => {
-    const { app, client } = setup([logDocument([])]);
+    const { app, client } = setup([]);
     const { sid } = await login(app);
 
     const response = await app.inject({
@@ -124,16 +144,20 @@ describe('device log routes', () => {
     await app.close();
   });
 
-  it('exports the filtered range as CSV with readable labels', async () => {
+  it('exports the filtered range as CSV with readable labels, most recent first', async () => {
     const { app } = setup([
-      logDocument([
-        {
-          metaId: 'log.hikvision.com/Infomation/hddInfo',
-          time: '2026-12-10T03:04:05Z',
-          user: 'admin',
-          ip: '192.0.2.20',
-        },
-      ]),
+      {
+        metaId: 'log.hikvision.com/Infomation/hddInfo',
+        time: '2026-12-10T01:00:00Z',
+        user: 'admin',
+        ip: '192.0.2.20',
+      },
+      {
+        metaId: 'log.hikvision.com/Infomation/hddInfo',
+        time: '2026-12-10T03:04:05Z',
+        user: 'admin',
+        ip: '192.0.2.20',
+      },
     ]);
     const { sid } = await login(app);
 
@@ -150,6 +174,9 @@ describe('device log routes', () => {
       '"Time","Major type","Minor type","Channel","User","IP address"',
     );
     expect(response.body).toContain('"2026-12-10 03:04:05","Information","HDD info"');
+    expect(response.body.indexOf('2026-12-10 03:04:05')).toBeLessThan(
+      response.body.indexOf('2026-12-10 01:00:00'),
+    );
     await app.close();
   });
 });

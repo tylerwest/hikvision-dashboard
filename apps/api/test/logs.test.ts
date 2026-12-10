@@ -45,14 +45,35 @@ function logDocument(
   };
 }
 
-class StubClient implements LogClient {
+interface LogEntry {
+  metaId: string;
+  time: string;
+  user?: string;
+  ip?: string;
+}
+
+/** Answers each post with the slice the device's offset/limit selects. */
+class FakeLogClient implements LogClient {
   readonly posts: Array<{ path: string; body: string }> = [];
-  readonly responses: unknown[] = [];
+  private readonly entries: LogEntry[];
+
+  constructor(entries: LogEntry[]) {
+    this.entries = entries;
+  }
 
   async post<T>(path: string, body: string): Promise<T> {
     this.posts.push({ path, body });
-    return this.responses.shift() as T;
+    const offset = Number(/<searchResultPostion>(\d+)</.exec(body)?.[1] ?? 0);
+    const limit = Number(/<maxResults>(\d+)</.exec(body)?.[1] ?? LOG_PAGE_SIZE);
+    return logDocument('MORE', this.entries.slice(offset, offset + limit)) as T;
   }
+}
+
+function logEntries(count: number): LogEntry[] {
+  return Array.from({ length: count }, (_, index) => ({
+    metaId: 'log.hikvision.com/Alarm/motionStart/1',
+    time: `2026-12-10T00:${String(index).padStart(2, '0')}:00Z`,
+  }));
 }
 
 describe('device log search', () => {
@@ -158,12 +179,7 @@ describe('device log search', () => {
   });
 
   it('pages the device for an export and stops on a short page', async () => {
-    const client = new StubClient();
-    const full = Array.from({ length: LOG_PAGE_SIZE }, (_, index) => ({
-      metaId: 'log.hikvision.com/Alarm/motionStart/1',
-      time: `2026-12-10T00:${String(index).padStart(2, '0')}:00Z`,
-    }));
-    client.responses.push(logDocument('MORE', full), logDocument('OK', full.slice(0, 3)));
+    const client = new FakeLogClient(logEntries(LOG_PAGE_SIZE + 3));
 
     const service = new DeviceLogService({ client });
     const result = await service.readAll({
@@ -173,6 +189,48 @@ describe('device log search', () => {
 
     expect(result.items).toHaveLength(LOG_PAGE_SIZE + 3);
     expect(result.truncated).toBe(false);
-    expect(client.posts[1]?.body).toContain('<searchResultPostion>50</searchResultPostion>');
+    expect(result.items[0]?.time).toBe('2026-12-10T00:52:00Z');
+    expect(result.items.at(-1)?.time).toBe('2026-12-10T00:00:00Z');
+    expect(
+      client.posts.some((post) =>
+        post.body.includes('<searchResultPostion>50</searchResultPostion>'),
+      ),
+    ).toBe(true);
+  });
+
+  it('returns pages most recent first', async () => {
+    const service = new DeviceLogService({ client: new FakeLogClient(logEntries(5)) });
+    const range = { start: '2026-12-10T00:00:00', end: '2026-12-10T23:59:59' };
+
+    const first = await service.search({ ...range, offset: 0, limit: 2 });
+    expect(first.items.map((item) => item.time)).toEqual([
+      '2026-12-10T00:04:00Z',
+      '2026-12-10T00:03:00Z',
+    ]);
+    expect(first.hasMore).toBe(true);
+
+    const last = await service.search({ ...range, offset: 4, limit: 2 });
+    expect(last.items.map((item) => item.time)).toEqual(['2026-12-10T00:00:00Z']);
+    expect(last.hasMore).toBe(false);
+
+    const beyond = await service.search({ ...range, offset: 5, limit: 2 });
+    expect(beyond.items).toEqual([]);
+    expect(beyond.hasMore).toBe(false);
+  });
+
+  it('exports the newest rows when the range exceeds the cap', async () => {
+    const service = new DeviceLogService({ client: new FakeLogClient(logEntries(5)) });
+
+    const result = await service.readAll(
+      { start: '2026-12-10T00:00:00', end: '2026-12-10T23:59:59' },
+      3,
+    );
+
+    expect(result.items.map((item) => item.time)).toEqual([
+      '2026-12-10T00:04:00Z',
+      '2026-12-10T00:03:00Z',
+      '2026-12-10T00:02:00Z',
+    ]);
+    expect(result.truncated).toBe(true);
   });
 });

@@ -338,9 +338,12 @@ The live view routes are verified against the reference NVR.
   `start`/`end` through and returns `StartDateTime` verbatim. This firmware
   ignores the correctly spelled cursor, so paging uses
   `searchResultPostion` (sic) and a page size below the firmware's 64-entry
-  cap; a short page means the end. `GET /api/system/logs/export` follows the
-  same filters and stops at 1,000 rows, labelling major/minor tokens for a
-  spreadsheet. See `test/logs.test.ts` and `test/log-routes.test.ts`.
+  cap; a short page means the end. The device returns oldest first and never
+  reports a total, so the API probes offsets to find the end and returns
+  entries most recent first. `GET /api/system/logs/export` follows the same
+  filters and order, stops at the newest 1,000 rows, and labels major/minor
+  tokens for a spreadsheet. See `test/logs.test.ts` and
+  `test/log-routes.test.ts`.
 - `GET /api/warnings` is a pure projection of health plus system reads. It emits
   missing NTP server, clock skew, rolling-storage, UPnP, media-plane, and
   offline-channel warnings, each with a `href` the UI can link to.
