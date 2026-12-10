@@ -56,6 +56,10 @@ export interface HealthDocument {
   storage: StorageHealth | null;
   channels: ChannelHealth[];
   media: MediaHealth | null;
+  /** Seconds since the device booted; null when the status read failed. */
+  uptimeSeconds: number | null;
+  /** Free RAM in MB as the device reports it; null when unavailable. */
+  memoryAvailableMb: number | null;
   warnings: string[];
 }
 
@@ -78,6 +82,7 @@ const FETCHES = [
   { name: 'channels', path: ENDPOINTS.channels },
   { name: 'storage', path: ENDPOINTS.storage },
   { name: 'time', path: ENDPOINTS.time },
+  { name: 'status', path: ENDPOINTS.status },
 ] as const;
 
 const CLOCK_TOLERANCE_SECONDS = 120;
@@ -183,9 +188,27 @@ export class HealthService {
       storage,
       channels,
       media: mediaReachable === null ? null : { reachable: mediaReachable, checkedAt: serverTime },
+      ...toStatus(value('status')),
       warnings,
     };
   }
+}
+
+/**
+ * Uptime is the clearest signal that the device rebooted on its own; the
+ * operator sees it in the health strip. Memory is reported for the same reason:
+ * a device that boots with almost none free is about to restart under load.
+ */
+function toStatus(document: unknown): {
+  uptimeSeconds: number | null;
+  memoryAvailableMb: number | null;
+} {
+  const root = asRecord(asRecord(document).DeviceStatus);
+  const memory = asRecord(asRecord(child(root, 'MemoryList')).Memory);
+  return {
+    uptimeSeconds: numberValue(child(root, 'deviceUpTime')) ?? null,
+    memoryAvailableMb: numberValue(child(memory, 'memoryAvailable')) ?? null,
+  };
 }
 
 function toDevice(document: unknown): DeviceHealth | null {

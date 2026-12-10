@@ -65,6 +65,13 @@ function documents(): Record<string, unknown> {
     [ENDPOINTS.time]: {
       Time: { localTime: '1970-05-12T00:23:18-07:00', timeMode: 'NTP' },
     },
+    [ENDPOINTS.status]: {
+      DeviceStatus: {
+        currentDeviceTime: '2026-11-09T07:00:00-07:00',
+        deviceUpTime: '7200',
+        MemoryList: { Memory: { memoryUsage: '156.7', memoryAvailable: '13.1' } },
+      },
+    },
   };
 }
 
@@ -78,9 +85,11 @@ describe('HealthService', () => {
 
     const health = await service.get();
 
-    expect(client.calls).toHaveLength(5);
+    expect(client.calls).toHaveLength(6);
     expect(health.degraded).toBe(false);
     expect(health.accountLock).toBeNull();
+    expect(health.uptimeSeconds).toBe(7200);
+    expect(health.memoryAvailableMb).toBe(13.1);
     expect(health.device).toEqual({
       model: 'TEST-NVR-MODEL',
       firmware: 'TEST-FIRMWARE build YYYYMMDD',
@@ -121,15 +130,15 @@ describe('HealthService', () => {
 
     const [first, concurrent] = await Promise.all([service.get(), service.get()]);
     expect(first).toBe(concurrent);
-    expect(client.calls).toHaveLength(5);
+    expect(client.calls).toHaveLength(6);
 
     now += 5_000;
     await service.get();
-    expect(client.calls).toHaveLength(5);
+    expect(client.calls).toHaveLength(6);
 
     now += 6_000;
     await service.get();
-    expect(client.calls).toHaveLength(10);
+    expect(client.calls).toHaveLength(12);
   });
 
   it('returns a degraded 200 document when the device is unreachable', async () => {
@@ -144,7 +153,7 @@ describe('HealthService', () => {
     expect(health.storage).toBeNull();
     expect(health.channels).toEqual([]);
     expect(health.media?.reachable).toBe(false);
-    expect(health.warnings).toHaveLength(5);
+    expect(health.warnings).toHaveLength(6);
   });
 
   it('signals device recovery once so live streams can be rebuilt', async () => {

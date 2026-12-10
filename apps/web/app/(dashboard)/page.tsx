@@ -145,6 +145,12 @@ function HealthStrip({
   freshness: ReturnType<typeof queryFreshness>;
 }) {
   const storageWarning = data?.storage ? !data.storage.ok : false;
+  // A flapping device is the operator's problem to see, not to infer. Surface a
+  // recent restart next to the firmware instead of only in a log.
+  const restartDetail = recentRestart(data?.uptimeSeconds);
+  const detail = [data?.device?.firmware ?? 'Firmware unavailable', restartDetail]
+    .filter(Boolean)
+    .join(' · ');
 
   return (
     <section className="health-strip" aria-label="Device health">
@@ -153,7 +159,7 @@ function HealthStrip({
         <span className="health-value">
           {data?.device?.model ?? (pending ? 'Loading…' : 'Unknown')}
         </span>
-        <span className="health-detail">{data?.device?.firmware ?? 'Firmware unavailable'}</span>
+        <span className="health-detail">{detail}</span>
       </div>
       <div className={`health-item${storageWarning ? ' health-warning' : ''}`}>
         <span className="stat-label">Storage</span>
@@ -193,4 +199,11 @@ function HealthStrip({
       </div>
     </section>
   );
+}
+
+/** "restarted 3 min ago" while the device is freshly booted, else nothing. */
+function recentRestart(uptimeSeconds: number | null | undefined): string | null {
+  if (uptimeSeconds == null || uptimeSeconds < 0 || uptimeSeconds >= 15 * 60) return null;
+  if (uptimeSeconds < 120) return `restarted ${Math.max(1, Math.round(uptimeSeconds))} s ago`;
+  return `restarted ${Math.round(uptimeSeconds / 60)} min ago`;
 }

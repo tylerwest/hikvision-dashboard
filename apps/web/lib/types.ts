@@ -46,6 +46,10 @@ export interface HealthDocument {
   storage: StorageHealth | null;
   channels: ChannelHealth[];
   media?: MediaHealth | null;
+  /** Seconds since the device booted; null when the status read failed. */
+  uptimeSeconds?: number | null;
+  /** Free device RAM in MB; null when unavailable. */
+  memoryAvailableMb?: number | null;
   warnings: string[];
 }
 
