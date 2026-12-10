@@ -10,7 +10,10 @@ starting work.
 2. Verify through the shipped Docker image, not only host dev servers. Build the
    root `Dockerfile`, run it with the documented env/volume/ports, and exercise
    the changed flow through the container's published ports. Host commands are
-   only quick pre-checks.
+   only quick pre-checks. When work is ready for developer verification, always
+   remove intermediate/test containers (keeping the `/data` volume) and create
+   a fresh container from a fresh build — never hand over a container left over
+   from an earlier iteration.
 3. Run the relevant build, test, lint, and format checks before declaring work
    complete.
 4. Distinguish "implemented" from "verified"; never describe unverified work as

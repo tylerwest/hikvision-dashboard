@@ -11,6 +11,7 @@ export const ENDPOINTS = {
   ntpServers: '/ISAPI/System/time/ntpServers',
   ntpServer: '/ISAPI/System/time/ntpServers/1',
   status: '/ISAPI/System/status',
+  logSearch: '/ISAPI/ContentMgmt/logSearch',
   network: '/ISAPI/System/Network/interfaces',
   upnp: '/ISAPI/System/Network/UPnP',
   users: '/ISAPI/Security/users',

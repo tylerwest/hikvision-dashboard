@@ -16,6 +16,7 @@ import { registerEventRoutes } from './routes/events.js';
 import { registerExportRoutes } from './routes/exports.js';
 import { registerHealthRoutes } from './routes/health.js';
 import { registerLiveViewRoutes } from './routes/live-view.js';
+import { registerDeviceLogRoutes } from './routes/logs.js';
 import { registerPlaybackRoutes } from './routes/playback.js';
 import { registerRecordingPlanRoutes } from './routes/recording-plan.js';
 import { registerRecordingRoutes } from './routes/recordings.js';
@@ -49,6 +50,7 @@ export interface BuiltApp {
   client: ReturnType<typeof createServices>['client'];
   channels: ReturnType<typeof createServices>['channels'];
   system: ReturnType<typeof createServices>['system'];
+  logs: ReturnType<typeof createServices>['logs'];
   go2rtc: ReturnType<typeof createServices>['go2rtc'];
   live: ReturnType<typeof createServices>['live'];
   recordings: ReturnType<typeof createServices>['recordings'];
@@ -81,6 +83,7 @@ export function buildApp(config: AppConfig, options: BuildAppOptions = {}): Buil
     health,
     channels,
     system,
+    logs,
     go2rtc,
     live,
     recordings,
@@ -129,6 +132,7 @@ export function buildApp(config: AppConfig, options: BuildAppOptions = {}): Buil
   registerHealthRoutes(app, health);
   registerChannelRoutes(app, channels);
   registerSystemRoutes(app, system, health, config);
+  registerDeviceLogRoutes(app, { logs, health });
   registerStreamRoutes(app, config);
   registerSnapshotRoutes(app, { channels, client });
   registerRecordingRoutes(app, {
@@ -224,6 +228,7 @@ export function buildApp(config: AppConfig, options: BuildAppOptions = {}): Buil
     client,
     channels,
     system,
+    logs,
     go2rtc,
     live,
     recordings,
