@@ -18,6 +18,7 @@ const SYSTEM_NAV = [
   { label: 'Storage', href: '/system/storage' },
   { label: 'Users', href: '/system/users' },
   { label: 'Audit', href: '/system/audit' },
+  { label: 'Device log', href: '/system/logs' },
   { label: 'Tasks', href: '/system/tasks' },
 ];
 

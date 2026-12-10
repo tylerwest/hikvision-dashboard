@@ -7,6 +7,7 @@ import { LoginRateLimiter } from './auth/rate-limit.js';
 import { InMemorySessionStore, type SessionStore } from './auth/session-store.js';
 import type { AppConfig } from './config.js';
 import { IsapiClient } from './isapi/client.js';
+import { DeviceLogService, type LogClient } from './isapi/logs.js';
 import type { RecordingClient } from './isapi/recordings.js';
 import { RecordingsService } from './isapi/recordings.js';
 import type { SegmentDownloadClient, SegmentDownloader } from './jobs/download.js';
@@ -33,6 +34,7 @@ export interface ServiceOverrides {
   healthService?: HealthService;
   channelService?: ChannelService;
   systemService?: SystemService;
+  logsService?: DeviceLogService;
   go2rtc?: Go2RtcClient;
   liveStreams?: LiveStreamsService;
   recordings?: RecordingsService;
@@ -57,6 +59,7 @@ export interface AppServices {
   health: HealthService;
   channels: ChannelService;
   system: SystemService;
+  logs: DeviceLogService;
   go2rtc: Go2RtcClient;
   live: LiveStreamsService;
   recordings: RecordingsService;
@@ -114,6 +117,8 @@ export function createServices(
 
   const channels = options.channelService ?? new ChannelService(client);
   const system = options.systemService ?? new SystemService(client);
+  const logs =
+    options.logsService ?? new DeviceLogService({ client: client as unknown as LogClient });
   const go2rtc =
     options.go2rtc ??
     new Go2RtcClient({
@@ -257,6 +262,7 @@ export function createServices(
     health,
     channels,
     system,
+    logs,
     go2rtc,
     live,
     recordings,

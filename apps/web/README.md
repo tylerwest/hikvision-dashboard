@@ -55,24 +55,25 @@ the Fastify service so cookies and CSRF stay same-origin:
 
 ## Routes
 
-| Route                   | Purpose                                                          |
-| ----------------------- | ---------------------------------------------------------------- |
-| `/login`                | Credential form; generic failure message; returns to `?next=`.   |
-| `/setup`                | First-run NVR connection wizard; public only while unconfigured. |
-| `/`                     | Authenticated dashboard with the live grid and health strip.     |
-| `/playback`             | Calendar, newest-first segments, timeline player, download.      |
-| `/events`               | Polled recent recordings with the documented delay.              |
-| `/channels`             | All channels plus admin-only name/stream/plan/geometry editing.  |
-| `/system`               | Device identity, CPU/memory, uptime, warnings.                   |
-| `/system/configuration` | Stored NVR connection, preview retention, deployment facts.      |
-| `/system/time`          | Device local time, time-zone editor, and NTP server config.      |
-| `/system/network`       | IP/mask/gateway, DNS servers, MAC address, and an UPnP toggle.   |
-| `/system/storage`       | Disk health, capacity, free space, rolling work mode.            |
-| `/system/users`         | Admin-only device account list.                                  |
-| `/system/audit`         | Admin-only write audit log with a change summary.                |
-| `/system/tasks`         | Background timeline-preview task, queue, and storage summary.    |
-| `/offline`              | Cached PWA shell shown when the network is unavailable.          |
-| `/logout`               | Client-side logout action; also available from the user menu.    |
+| Route                   | Purpose                                                           |
+| ----------------------- | ----------------------------------------------------------------- |
+| `/login`                | Credential form; generic failure message; returns to `?next=`.    |
+| `/setup`                | First-run NVR connection wizard; public only while unconfigured.  |
+| `/`                     | Authenticated dashboard with the live grid and health strip.      |
+| `/playback`             | Calendar, newest-first segments, timeline player, download.       |
+| `/events`               | Polled recent recordings with the documented delay.               |
+| `/channels`             | All channels plus admin-only name/stream/plan/geometry editing.   |
+| `/system`               | Device identity, CPU/memory, uptime, warnings.                    |
+| `/system/configuration` | Stored NVR connection, preview retention, deployment facts.       |
+| `/system/time`          | Device local time, time-zone editor, and NTP server config.       |
+| `/system/network`       | IP/mask/gateway, DNS servers, MAC address, and an UPnP toggle.    |
+| `/system/storage`       | Disk health, capacity, free space, rolling work mode.             |
+| `/system/users`         | Admin-only device account list.                                   |
+| `/system/audit`         | Admin-only write audit log with a change summary.                 |
+| `/system/logs`          | Device log search by major/minor type and time range, CSV export. |
+| `/system/tasks`         | Background timeline-preview task, queue, and storage summary.     |
+| `/offline`              | Cached PWA shell shown when the network is unavailable.           |
+| `/logout`               | Client-side logout action; also available from the user menu.     |
 
 ## Live view
 
@@ -146,10 +147,13 @@ second timer.
   as overwriting the oldest recordings, not as a fault.
 - `/system/network` shows IP, mask, gateway, primary/secondary DNS, MAC address,
   and UPnP state, and states when the device reports no DNS server;
-  `/system/users` shows the account list.
+  `/system/users` shows the account list. `/system/logs` searches the device's
+  own log by major and minor type over a time range; it opens on the last hour,
+  offers Last hour / Last 24 hours / Today presets, and exports the same filter
+  as CSV (up to 1,000 entries). Times are the device clock, not the browser's.
 - The sidebar enables Live / Playback / Channels / System and adds a System
-  sub-nav (Time, Network, Storage, Users, Audit, Tasks) with active-route
-  highlighting.
+  sub-nav (Time, Network, Storage, Users, Audit, Device log, Tasks) with
+  active-route highlighting.
 - Read views are available to the signed-in operator; writes are enabled for the
   same session and enforced server-side.
 
