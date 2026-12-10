@@ -1,13 +1,12 @@
 # API image. Build from the repository root:
 #   docker build -f apps/api/Dockerfile -t hikvision-dashboard-api .
 #
-# ffmpeg is part of the runtime image because exports, the IMKH->MSE playback
-# bridge, and playback snapshots spawn it. The device's IMKH recordings are not
-# browser-playable and recorded RTSP is rejected, so this is a runtime need, not
-# a test tool. Do not rely on a host binary: the container has no host PATH.
+# ffmpeg is part of the runtime image because exports, playback media, and
+# snapshots spawn it. The container has no host PATH, so do not rely on a host
+# binary.
 # syntax=docker/dockerfile:1
 
-FROM node:22-bookworm-slim AS build
+FROM node:22-trixie-slim AS build
 RUN corepack enable
 WORKDIR /app
 
@@ -18,7 +17,7 @@ RUN pnpm install --frozen-lockfile --filter api
 COPY apps/api ./apps/api
 RUN pnpm --filter api build
 
-FROM node:22-bookworm-slim AS runtime
+FROM node:22-trixie-slim AS runtime
 RUN apt-get update \
   && apt-get install -y --no-install-recommends ffmpeg ca-certificates \
   && rm -rf /var/lib/apt/lists/*

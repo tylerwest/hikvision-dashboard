@@ -158,7 +158,32 @@ describe('ExportQueue', () => {
     queue.cancelAll();
   });
 
-  it('uses the ISAPI download first when a playback URI is supplied', async () => {
+  it('uses recorded RTSP first when a playback URI is supplied', async () => {
+    const runner = new FakeRunner();
+    const downloader = new FakeDownloader();
+    const queue = queueWith(runner, { downloader });
+
+    const created = queue.create({
+      channel: 1,
+      start: '1970-06-03T01:53:29Z',
+      end: '1970-06-03T02:23:28Z',
+      playbackUri:
+        'rtsp://192.0.2.10/Streaming/tracks/101/?starttime=19700603T015329Z&endtime=19700603T022328Z&name=00000000020000000&size=816918136',
+    });
+
+    const done = await waitFor(queue, created.id, 'succeeded');
+    expect(done.bytes).toBe(MP4.length);
+    expect(downloader.calls).toHaveLength(0);
+    expect(runner.calls).toHaveLength(1);
+    expect(runner.calls[0]?.input).toBe('rtsp');
+    // The RTSP source keeps the track path and times but drops name/size.
+    expect(runner.calls[0]?.source).toContain('starttime=19700603T015329Z');
+    expect(runner.calls[0]?.source).not.toContain('name=');
+    expect(runner.calls[0]?.source).not.toContain('size=');
+    queue.cancelAll();
+  });
+
+  it('falls back to the ISAPI download only when RTSP fails', async () => {
     const runner = new FakeRunner();
     runner.failRtsp = true;
     const downloader = new FakeDownloader();
@@ -177,36 +202,14 @@ describe('ExportQueue', () => {
     expect(downloader.calls).toHaveLength(1);
     expect(downloader.calls[0]?.playbackUri).toContain('size=816918136');
     expect(downloader.calls[0]?.expectedBytes).toBe(816918136);
-    // No RTSP attempt: that would spend a failed device authentication.
-    expect(runner.calls).toHaveLength(1);
-    expect(runner.calls[0]?.input).toBe('file');
+    expect(runner.calls).toHaveLength(2);
+    expect(runner.calls[0]?.input).toBe('rtsp');
+    expect(runner.calls[1]?.input).toBe('file');
     await expect(stat(join(dir, `${created.id}.mp4.imkh`))).rejects.toThrow();
     queue.cancelAll();
   });
 
-  it('falls back to RTSP only when the ISAPI download fails', async () => {
-    const runner = new FakeRunner();
-    const downloader = new FakeDownloader();
-    downloader.fail = true;
-    const queue = queueWith(runner, { downloader });
-
-    const created = queue.create({
-      channel: 1,
-      start: '1970-06-03T01:53:29Z',
-      end: '1970-06-03T02:23:28Z',
-      playbackUri:
-        'rtsp://192.0.2.10/Streaming/tracks/101/?starttime=19700603T015329Z&endtime=19700603T022328Z&name=00000000020000000&size=816918136',
-    });
-
-    const done = await waitFor(queue, created.id, 'succeeded');
-    expect(done.bytes).toBe(MP4.length);
-    expect(downloader.calls).toHaveLength(1);
-    expect(runner.calls).toHaveLength(1);
-    expect(runner.calls[0]?.input).toBe('rtsp');
-    queue.cancelAll();
-  });
-
-  it('does not fall back to RTSP when the download exceeds the size cap', async () => {
+  it('does not fall back to the download when the RTSP output exceeds the size cap', async () => {
     const runner = new FakeRunner();
     const downloader = new FakeDownloader();
     const queue = queueWith(runner, { downloader, maxBytes: 10 });
@@ -221,7 +224,9 @@ describe('ExportQueue', () => {
 
     const failed = await waitFor(queue, created.id, 'failed');
     expect(failed.error).toContain('GB limit');
-    expect(runner.calls).toHaveLength(0);
+    expect(downloader.calls).toHaveLength(0);
+    expect(runner.calls).toHaveLength(1);
+    expect(runner.calls[0]?.input).toBe('rtsp');
     queue.cancelAll();
   });
 

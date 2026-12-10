@@ -16,14 +16,12 @@ import type { FrameExtractor, ExportRunner } from './jobs/ffmpeg.js';
 import { FfmpegExportRunner, FfmpegFrameExtractor } from './jobs/ffmpeg.js';
 import { ExportQueue } from './jobs/export-queue.js';
 import { PlaybackMediaService, type PlaybackMedia } from './jobs/playback-media.js';
-import { PlaybackSnapshotService, type PlaybackSnapshot } from './jobs/playback-snapshot.js';
 import { ThumbnailIndexService, type Thumbnails } from './jobs/thumbnail-index.js';
 import { ThumbnailScheduler } from './jobs/thumbnail-scheduler.js';
 import { ChannelService, type LiveClient } from './lib/channels.js';
 import { Go2RtcClient } from './lib/go2rtc.js';
 import { HealthService } from './lib/health.js';
 import { LiveStreamsService } from './lib/live.js';
-import { LiveViewRegistry } from './lib/live-view.js';
 import { PlaybackService } from './lib/playback.js';
 import { SystemService } from './lib/system.js';
 import type { WriteClient } from './write/update-isapi.js';
@@ -40,7 +38,6 @@ export interface ServiceOverrides {
   recordings?: RecordingsService;
   playbackService?: PlaybackService;
   playbackMedia?: PlaybackMedia;
-  playbackSnapshot?: PlaybackSnapshot;
   playbackThumbnails?: Thumbnails;
   thumbnailScheduler?: ThumbnailScheduler;
   exportQueue?: ExportQueue;
@@ -65,12 +62,10 @@ export interface AppServices {
   recordings: RecordingsService;
   playback: PlaybackService;
   playbackMedia: PlaybackMedia;
-  playbackSnapshot: PlaybackSnapshot;
   playbackThumbnails: Thumbnails;
   thumbnailScheduler: ThumbnailScheduler;
   /** Live preview retention; the Configuration pane updates it in place. */
   thumbnailPolicy: { retentionDays: number };
-  liveView: LiveViewRegistry;
   exportQueue: ExportQueue;
   frameExtractor: FrameExtractor;
   writeClient: WriteClient;
@@ -100,10 +95,9 @@ export function createServices(
       logger: app.log,
     });
 
-  // Playback holds one ISAPI socket open for the whole segment. Give the long
-  // downloads (media, snapshots, exports) their own two-socket pool so a
-  // snapshot or export does not queue behind the playing segment, while health,
-  // channels, and searches keep the single socket above.
+  // Export downloads hold one ISAPI socket open for the whole segment. Give
+  // them their own two-socket pool so a long download does not queue behind
+  // it, while health, channels, and searches keep the single socket above.
   const downloadClient =
     options.client ??
     new IsapiClient({
@@ -126,11 +120,6 @@ export function createServices(
       logger: app.log,
     });
 
-  // The media plane is independent of the NVR: health reports it separately so
-  // a working device with a dead go2rtc cannot look healthy.
-  const health =
-    options.healthService ?? new HealthService(client, { mediaCheck: () => go2rtc.isReachable() });
-
   const live =
     options.liveStreams ??
     new LiveStreamsService({
@@ -138,6 +127,20 @@ export function createServices(
       go2rtc,
       config,
       logger: app.log,
+    });
+
+  // The media plane is independent of the NVR: health reports it separately so
+  // a working device with a dead go2rtc cannot look healthy. Health also owns
+  // the device-recovery signal: an NVR reboot leaves go2rtc's producers dead,
+  // so the first healthy poll after a degraded one rebuilds the live sources
+  // instead of waiting for the five-minute sync.
+  const health =
+    options.healthService ??
+    new HealthService(client, {
+      mediaCheck: () => go2rtc.isReachable(),
+      onRecovered: () => {
+        void live.reconnect('device recovered');
+      },
     });
 
   const recordings =
@@ -148,34 +151,35 @@ export function createServices(
   const playback =
     options.playbackService ??
     new PlaybackService({
-      go2rtc,
       config,
       logger: app.log,
     });
   // Operator-owned preview policy; System → Configuration can change it at runtime.
   const thumbnailPolicy = { retentionDays: config.THUMBNAIL_RETENTION_DAYS };
+  // Snapshots in flight right now; thumbnail passes yield the recorded slot to them.
+  let snapshotsActive = 0;
+  const recordedBusy = () =>
+    (playbackMedia.isBusy?.() ?? false) || exportQueue.isRunning() || snapshotsActive > 0;
   const playbackThumbnails =
     options.playbackThumbnails ??
     new ThumbnailIndexService({
       config,
-      client: downloadClient as unknown as SegmentDownloadClient,
       ffmpegPath: config.FFMPEG_PATH,
       dir: config.THUMBNAIL_DIR,
       cacheBytes: config.THUMBNAIL_CACHE_BYTES,
       retentionDays: () => thumbnailPolicy.retentionDays,
       logger: app.log,
-      isDeviceBusy: () => playbackMedia.isStreaming?.() ?? false,
+      isDeviceBusy: recordedBusy,
     });
   const playbackMedia =
     options.playbackMedia ??
     new PlaybackMediaService({
       config,
-      client: downloadClient as unknown as SegmentDownloadClient,
       ffmpegPath: config.FFMPEG_PATH,
       logger: app.log,
-      // A preview pass must not sit in front of the player's download.
-      beforeOpen: () => {
-        playbackThumbnails.cancel();
+      // A preview pass must not sit in front of the player's stream.
+      beforeOpen: async () => {
+        await playbackThumbnails.cancel();
       },
       onIdle: () => {
         thumbnailScheduler.kick();
@@ -194,22 +198,30 @@ export function createServices(
       config,
       runner: exportRunner,
       downloader: segmentDownloader,
+      beforeRun: async () => {
+        await playbackThumbnails.cancel();
+      },
+      onIdle: () => {
+        thumbnailScheduler.kick();
+      },
       logger: app.log,
       maxDurationSeconds: config.EXPORT_MAX_MINUTES * 60,
       maxBytes: config.EXPORT_MAX_BYTES,
       ttlMs: config.EXPORT_TTL_MS,
     });
-  const frameExtractor =
+  const baseFrameExtractor =
     options.frameExtractor ?? new FfmpegFrameExtractor({ ffmpegPath: config.FFMPEG_PATH });
-  const playbackSnapshot =
-    options.playbackSnapshot ??
-    new PlaybackSnapshotService({
-      config,
-      client: downloadClient as unknown as SegmentDownloadClient,
-      ffmpegPath: config.FFMPEG_PATH,
-      logger: app.log,
-    });
-  const liveView = new LiveViewRegistry();
+  const frameExtractor: FrameExtractor = {
+    extract: async (extractionOptions) => {
+      snapshotsActive += 1;
+      try {
+        return await baseFrameExtractor.extract(extractionOptions);
+      } finally {
+        snapshotsActive -= 1;
+        thumbnailScheduler.kick();
+      }
+    },
+  };
   const thumbnailScheduler =
     options.thumbnailScheduler ??
     new ThumbnailScheduler({
@@ -217,9 +229,7 @@ export function createServices(
       thumbnails: playbackThumbnails,
       channels: { list: () => channels.list() },
       recordings: { search: (channel, start, end) => recordings.search(channel, start, end) },
-      liveStreams: () => go2rtc.activeLiveStreams(),
-      liveViewers: () => liveView.count(),
-      playbackBusy: () => playbackMedia.isStreaming?.() ?? false,
+      recordedBusy,
       retentionDays: () => thumbnailPolicy.retentionDays,
       deviceTime: async () => {
         const document = await health.get();
@@ -268,11 +278,9 @@ export function createServices(
     recordings,
     playback,
     playbackMedia,
-    playbackSnapshot,
     playbackThumbnails,
     thumbnailScheduler,
     thumbnailPolicy,
-    liveView,
     exportQueue,
     frameExtractor,
     writeClient: client as unknown as WriteClient,

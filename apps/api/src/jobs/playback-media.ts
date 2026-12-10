@@ -1,21 +1,19 @@
 import { spawn } from 'node:child_process';
 import type { Readable } from 'node:stream';
 import type { AppConfig } from '../config.js';
-import { ENDPOINTS } from '../isapi/endpoints.js';
-import { devicePlaybackUriFor, redactRtsp, type PlaybackSourceInput } from '../lib/playback.js';
-import { segmentDownloadBody, type SegmentDownloadClient } from './download.js';
+import { playbackSourceFor, redactRtsp, type PlaybackSourceInput } from '../lib/playback.js';
 
 /**
- * Playback counts as idle once it has not downloaded a byte for this long. A
- * paused player keeps its HTTP response open, so wall-clock liveness alone
- * cannot tell a watching user from an abandoned one.
+ * Playback counts as idle once the bridge has not delivered a frame for this
+ * long. A paused player keeps its HTTP response open, so wall-clock liveness
+ * alone cannot tell a watching user from an abandoned one.
  */
 const PLAYBACK_IDLE_MS = 1_500;
 
 export interface PlaybackMediaOpenResult {
   /** Fragmented MP4 suitable for `MediaSource`. */
   stream: Readable;
-  /** Kill ffmpeg, cancel the download, and release the single session slot. */
+  /** Kill ffmpeg and release the single session slot. */
   stop: () => void;
 }
 
@@ -26,11 +24,10 @@ export interface PlaybackMediaLogger {
 
 export interface PlaybackMediaServiceOptions {
   config: AppConfig;
-  client: SegmentDownloadClient;
   ffmpegPath: string;
   logger?: PlaybackMediaLogger;
-  /** Called before a new device download opens (stops a preview pass). */
-  beforeOpen?: () => void;
+  /** Called before a new recorded stream opens; awaited so its ffmpeg exits first. */
+  beforeOpen?: () => void | Promise<void>;
   /** Called when a session stops or goes idle, so a paused preview can resume. */
   onIdle?: () => void;
   /** Test seam; defaults to `child_process.spawn`. */
@@ -38,18 +35,16 @@ export interface PlaybackMediaServiceOptions {
 }
 
 /**
- * Turns the IMKH response from `ContentMgmt/download` into a fragmented MP4
- * stream. This is the playback path for firmware whose recorded-playback RTSP
- * rejects Digest: the same download that exports already use is remuxed in
- * flight and fed to the browser's MSE player.
+ * Remuxes the recorded RTSP stream into a fragmented MP4 for the browser's
+ * MSE player. RTSP seeks to the requested `starttime` on the device, so no
+ * segment download or offset trimming is needed.
  *
- * One session is allowed at a time. The NVR is sensitive to concurrent
- * downloads and the browser only plays one recording per tab, so a second
+ * One session is allowed at a time: the device permits a single recorded
+ * stream, and the browser only plays one recording per tab, so a second
  * request cancels the first instead of stacking device load.
  */
 export class PlaybackMediaService {
   private readonly config: AppConfig;
-  private readonly client: SegmentDownloadClient;
   private readonly ffmpegPath: string;
   private readonly logger: PlaybackMediaServiceOptions['logger'];
   private readonly beforeOpen: (() => void) | undefined;
@@ -57,15 +52,14 @@ export class PlaybackMediaService {
   private readonly spawnImpl: typeof spawn;
   private active: { stop: () => void } | undefined;
   private opening = false;
-  /** Last time playback downloaded a byte; an idle session must not block previews. */
+  /** Last time the bridge delivered output; an idle session must not block previews. */
   private lastActivityAt = 0;
-  /** Fires once a session stops sending bytes so a queued preview can start. */
+  /** Fires once a session stops delivering frames so a queued preview can start. */
   private idleTimer: ReturnType<typeof setTimeout> | undefined;
   private shutdown = false;
 
   constructor(options: PlaybackMediaServiceOptions) {
     this.config = options.config;
-    this.client = options.client;
     this.ffmpegPath = options.ffmpegPath;
     this.logger = options.logger;
     this.beforeOpen = options.beforeOpen;
@@ -73,16 +67,25 @@ export class PlaybackMediaService {
     this.spawnImpl = options.spawnImpl ?? spawn;
   }
 
-  /** Whether a playback download is open or about to open right now. */
+  /** Whether a playback stream is open or about to open right now. */
   isActive(): boolean {
     return this.active !== undefined || this.opening;
   }
 
   /**
-   * Whether playback is actively pulling bytes. A player left open but paused
-   * keeps its download registered, and the NVR can still hold it; only a
-   * session that is streaming right now should keep the preview indexer off the
-   * device.
+   * True from the moment a session starts opening until it is either
+   * delivering frames or gone. The scheduler must treat this as busy so a
+   * preview pass never races the player for the single recorded slot.
+   */
+  isBusy(): boolean {
+    return this.opening || this.isStreaming();
+  }
+
+  /**
+   * Whether playback is actively delivering frames. A player left open but
+   * paused keeps its recorded session registered, and the NVR can still hold
+   * it; only a session streaming right now should keep the preview indexer
+   * off the device.
    */
   isStreaming(): boolean {
     return this.active !== undefined && Date.now() - this.lastActivityAt < PLAYBACK_IDLE_MS;
@@ -93,65 +96,56 @@ export class PlaybackMediaService {
       throw new Error('playback media is shutting down');
     }
 
-    // Free the device before opening the player's download: a preview index
-    // pass would otherwise serialize in front of the very seek the user wants.
+    // Free the recorded slot before opening playback: a preview pass would
+    // otherwise sit in front of the very seek the user wants.
     try {
-      this.beforeOpen?.();
+      await this.beforeOpen?.();
     } catch (error) {
       this.logger?.warn(`playback beforeOpen failed: ${redactRtsp(String(error))}`);
     }
 
     // Stop the previous session before touching the device so the NVR never
-    // sees two open download requests.
+    // sees two recorded streams from this bridge.
     this.active?.stop();
 
-    const playbackUri = devicePlaybackUriFor(this.config, request);
+    const source = playbackSourceFor(this.config, {
+      channel: request.channel,
+      start: request.start,
+      end: request.end,
+      ...(request.playbackUri ? { playbackUri: request.playbackUri } : {}),
+    });
     this.opening = true;
     this.lastActivityAt = 0;
-    let response: Awaited<ReturnType<SegmentDownloadClient['postBinary']>>;
-    try {
-      response = await this.client.postBinary(
-        ENDPOINTS.recordDownload,
-        segmentDownloadBody(playbackUri),
-      );
-    } finally {
-      // The preview indexer must stay off the device from here until the
-      // session is registered below, so it cannot slip a pass into the gap.
-      this.opening = false;
-    }
 
-    const child = this.spawnImpl(this.ffmpegPath, ffmpegArguments(seekOffsetSeconds(request)), {
-      stdio: ['pipe', 'pipe', 'pipe'],
+    const child = this.spawnImpl(this.ffmpegPath, ffmpegArguments(source), {
+      stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
     });
     const stream = child.stdout;
     if (!stream) {
-      response.stream.destroy();
+      this.opening = false;
       child.kill();
       throw new Error('ffmpeg did not expose stdout');
     }
 
-    const input: Readable = response.stream;
     let stopped = false;
     let stderr = '';
     const stop = () => {
       if (stopped) return;
       stopped = true;
       this.clearIdleTimer();
-      response.stream.destroy();
-      input.destroy();
-      child.stdin?.destroy();
       child.kill();
+      this.opening = false;
       if (this.active === session) this.active = undefined;
       this.notifyIdle();
     };
     const session: { stop: () => void } = { stop };
 
-    // Track real activity so the indexer can use the device while the player is
-    // paused, and cancel a preview pass the moment playback resumes so a seek is
-    // never queued behind it. Attach after the pipes are wired: both the pipe
-    // and this listener receive every chunk, and no buffered byte is skipped.
-    input.on('data', () => {
+    // Track real delivery so the indexer can use the device while the player
+    // is paused, and cancel a preview pass the moment playback resumes so a
+    // seek is never queued behind it.
+    stream.on('data', () => {
+      this.opening = false;
       const now = Date.now();
       if (this.lastActivityAt !== 0 && now - this.lastActivityAt >= PLAYBACK_IDLE_MS) {
         try {
@@ -164,15 +158,6 @@ export class PlaybackMediaService {
       this.scheduleIdle();
     });
 
-    input.pipe(child.stdin!);
-    response.stream.on('error', (error) => {
-      this.logger?.warn(`playback download failed: ${redactRtsp(error.message)}`);
-      stop();
-      stream.destroy(error);
-    });
-    // ffmpeg exits as soon as the client disconnects; writing after that is a
-    // normal EPIPE, not a playback failure.
-    child.stdin?.on('error', () => undefined);
     child.stderr?.setEncoding('utf8');
     child.stderr?.on('data', (chunk: string) => {
       stderr = `${stderr}${chunk}`.slice(-2_000);
@@ -187,6 +172,7 @@ export class PlaybackMediaService {
       if (!stopped) {
         stopped = true;
         this.clearIdleTimer();
+        this.opening = false;
         if (this.active === session) this.active = undefined;
         this.notifyIdle();
         if (code && code !== 0) {
@@ -224,9 +210,10 @@ export class PlaybackMediaService {
   }
 
   /**
-   * Let the preview indexer start a request it queued while playback owned the
-   * device. This fires when a session stops (`ended`) or when an open session
-   * goes idle; another session still opening or streaming keeps the device.
+   * Let the preview indexer start a request it queued while playback owned
+   * the recorded slot. This fires when a session stops (`ended`) or when an
+   * open session goes idle; another session still opening or streaming
+   * keeps the device.
    */
   private notifyIdle(ended = true): void {
     if (this.opening) return;
@@ -249,21 +236,23 @@ export class PlaybackMediaService {
 }
 
 /**
- * `-f mpeg` is required because the IMKH body arrives on stdin and ffmpeg
- * cannot probe a pipe reliably. The output flags produce a fragmented MP4 whose
- * `moov` is first, which is what `MediaSource` expects.
- *
- * The device download always starts at the segment start, so a seek is applied
- * as an output-side `-ss`: ffmpeg demuxes and discards packets before the
- * requested offset while copying. Input-side seek fails on the non-seekable
- * pipe. A zero offset keeps the existing arguments.
+ * The output flags produce a fragmented MP4 whose `moov` is first, which is
+ * what `MediaSource` expects. TCP transport is the reliable choice on this
+ * firmware.
  */
-export function ffmpegArguments(offsetSeconds = 0): string[] {
-  const args = ['-hide_banner', '-loglevel', 'error', '-f', 'mpeg', '-i', 'pipe:0'];
-  if (offsetSeconds > 0) {
-    args.push('-ss', String(Number(offsetSeconds.toFixed(3))));
-  }
-  args.push(
+export function ffmpegArguments(source: string): string[] {
+  return [
+    '-hide_banner',
+    '-loglevel',
+    'error',
+    '-rtsp_transport',
+    'tcp',
+    '-timeout',
+    '30000000',
+    '-i',
+    source,
+    '-map',
+    '0:v:0',
     '-c',
     'copy',
     '-movflags',
@@ -271,16 +260,7 @@ export function ffmpegArguments(offsetSeconds = 0): string[] {
     '-f',
     'mp4',
     'pipe:1',
-  );
-  return args;
-}
-
-/** Seconds between the segment start and the requested seek position. */
-function seekOffsetSeconds(request: PlaybackSourceInput): number {
-  const start = Date.parse(request.start);
-  const segmentStart = Date.parse(request.segmentStart ?? request.start);
-  if (!Number.isFinite(start) || !Number.isFinite(segmentStart)) return 0;
-  return Math.max(0, (start - segmentStart) / 1_000);
+  ];
 }
 
 /** Narrow type used by routes/tests; keeps the child-process detail private. */
@@ -288,6 +268,8 @@ export interface PlaybackMedia {
   open(request: PlaybackSourceInput): Promise<PlaybackMediaOpenResult>;
   cancelAll(): void;
   isActive?(): boolean;
-  /** True only while the download is actually delivering bytes. */
+  /** True while opening or streaming; blocks the preview scheduler. */
+  isBusy?(): boolean;
+  /** True only while the bridge is actually delivering frames. */
   isStreaming?(): boolean;
 }

@@ -8,7 +8,7 @@ class StubClient implements HealthClient {
 
   constructor(
     private readonly documents: Record<string, unknown>,
-    private readonly failing: Set<string> = new Set(),
+    readonly failing: Set<string> = new Set(),
   ) {}
 
   async get<T>(path: string): Promise<T> {
@@ -145,6 +145,31 @@ describe('HealthService', () => {
     expect(health.channels).toEqual([]);
     expect(health.media?.reachable).toBe(false);
     expect(health.warnings).toHaveLength(5);
+  });
+
+  it('signals device recovery once so live streams can be rebuilt', async () => {
+    const client = new StubClient(documents(), new Set(Object.values(ENDPOINTS)));
+    let now = 0;
+    let recovered = 0;
+    const service = new HealthService(client, {
+      now: () => now,
+      onRecovered: () => {
+        recovered += 1;
+      },
+    });
+
+    await service.get();
+    expect(recovered).toBe(0);
+
+    client.failing.clear();
+    now += 11_000;
+    expect((await service.get()).degraded).toBe(false);
+    expect(recovered).toBe(1);
+
+    // A healthy build that follows another healthy one is not a recovery.
+    now += 11_000;
+    await service.get();
+    expect(recovered).toBe(1);
   });
 
   it('reports a locked device account separately from an offline device', async () => {

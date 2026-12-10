@@ -2,8 +2,6 @@ import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { PassThrough, Readable } from 'node:stream';
 import { describe, expect, it, vi } from 'vitest';
-import type { BinaryResponse } from '../src/isapi/client.js';
-import type { SegmentDownloadClient } from '../src/jobs/download.js';
 import { PlaybackMediaService, ffmpegArguments } from '../src/jobs/playback-media.js';
 import { PlaybackService } from '../src/lib/playback.js';
 import { login } from './helpers.js';
@@ -11,18 +9,6 @@ import { TEST_CONFIG, buildTestApp } from './helpers.js';
 
 const PLAYBACK_URI =
   'rtsp://192.0.2.10/Streaming/tracks/101/?starttime=19700603T015329Z&endtime=19700603T022328Z&name=00000000020000000&size=816918136';
-
-class StubDownloadClient implements SegmentDownloadClient {
-  readonly calls: Array<{ path: string; body: string }> = [];
-  readonly source = new PassThrough();
-  failWith: Error | undefined;
-
-  async postBinary(path: string, body: string): Promise<BinaryResponse> {
-    this.calls.push({ path, body });
-    if (this.failWith) throw this.failWith;
-    return { stream: this.source, contentType: 'Opaque/data' };
-  }
-}
 
 function fakeChild() {
   const child = new EventEmitter() as EventEmitter & {
@@ -39,13 +25,11 @@ function fakeChild() {
 }
 
 describe('PlaybackMediaService', () => {
-  it('downloads the IMKH segment and remuxes it to fragmented MP4 on stdin', async () => {
-    const client = new StubDownloadClient();
+  it('remuxes the recorded RTSP stream to fragmented MP4, seeking by starttime', async () => {
     const child = fakeChild();
     const spawnImpl = vi.fn(() => child) as unknown as typeof spawn;
     const service = new PlaybackMediaService({
       config: TEST_CONFIG,
-      client,
       ffmpegPath: 'ffmpeg',
       spawnImpl,
     });
@@ -58,49 +42,41 @@ describe('PlaybackMediaService', () => {
       playbackUri: PLAYBACK_URI,
     });
 
-    expect(client.calls[0]?.path).toBe('/ISAPI/ContentMgmt/download');
-    // The device ignores starttime with name/size, so the download starts at
-    // the segment start and ffmpeg trims the ten-second seek offset.
-    expect(client.calls[0]?.body).toContain('starttime=19700603T015329Z');
-    expect(client.calls[0]?.body).not.toContain(`${TEST_CONFIG.NVR_USER}:`);
-    expect(spawnImpl).toHaveBeenCalledWith(
-      'ffmpeg',
-      ffmpegArguments(10),
-      expect.objectContaining({ stdio: ['pipe', 'pipe', 'pipe'] }),
-    );
-    expect(ffmpegArguments()).toContain('frag_keyframe+empty_moov+default_base_moof');
-    expect(ffmpegArguments()).not.toContain('-ss');
-    const seekArgs = ffmpegArguments(10);
-    const seekIndex = seekArgs.indexOf('-ss');
-    expect(seekArgs.slice(seekIndex, seekIndex + 2)).toEqual(['-ss', '10']);
-    expect(seekIndex).toBeGreaterThan(seekArgs.indexOf('pipe:0'));
+    expect(spawnImpl).toHaveBeenCalledTimes(1);
+    const args = spawnImpl.mock.calls[0]?.[1] as string[];
+    const source = args[args.indexOf('-i') + 1] ?? '';
+    // RTSP seeks to the requested start directly; the search name/size must
+    // not reach the device (together they draw a 401 at OPTIONS).
+    expect(source).toContain(`/Streaming/tracks/101/?`);
+    expect(source).toContain('starttime=19700603T015339Z');
+    expect(source).toContain('endtime=19700603T022328Z');
+    expect(source).not.toContain('name=');
+    expect(source).not.toContain('size=');
+    expect(args).toContain('-rtsp_transport');
+    expect(args).toContain('tcp');
+    expect(ffmpegArguments(source)).toContain('frag_keyframe+empty_moov+default_base_moof');
+    expect(ffmpegArguments(source)).not.toContain('-ss');
+    expect(ffmpegArguments(source)).not.toContain('pipe:0');
 
-    client.source.write(Buffer.from('imkh-frame'));
-    await new Promise((resolve) => setImmediate(resolve));
-    expect(child.stdin.read()).toEqual(Buffer.from('imkh-frame'));
-
+    const chunks: Buffer[] = [];
+    opened.stream.on('data', (chunk: Buffer) => chunks.push(chunk));
     child.stdout.write(Buffer.from('mp4-frame'));
     await new Promise((resolve) => setImmediate(resolve));
-    expect(opened.stream.read()).toEqual(Buffer.from('mp4-frame'));
+    expect(Buffer.concat(chunks)).toEqual(Buffer.from('mp4-frame'));
 
     opened.stop();
     expect(child.kill).toHaveBeenCalled();
-    expect(client.source.destroyed).toBe(true);
   });
 
-  it('stops a pending preview pass before opening its download', async () => {
+  it('stops a pending preview pass before opening its stream', async () => {
     const order: string[] = [];
-    const client = new StubDownloadClient();
-    const original = client.postBinary.bind(client);
-    client.postBinary = async (path: string, body: string) => {
-      order.push('download');
-      return original(path, body);
-    };
     const child = fakeChild();
-    const spawnImpl = vi.fn(() => child) as unknown as typeof spawn;
+    const spawnImpl = vi.fn(() => {
+      order.push('spawn');
+      return child;
+    }) as unknown as typeof spawn;
     const service = new PlaybackMediaService({
       config: TEST_CONFIG,
-      client,
       ffmpegPath: 'ffmpeg',
       spawnImpl,
       beforeOpen: () => order.push('beforeOpen'),
@@ -114,18 +90,13 @@ describe('PlaybackMediaService', () => {
       playbackUri: PLAYBACK_URI,
     });
 
-    // The preview pass must release the single device slot first.
-    expect(order).toEqual(['beforeOpen', 'download']);
+    // The preview pass must release the single recorded slot first.
+    expect(order).toEqual(['beforeOpen', 'spawn']);
     opened.stop();
   });
 
   it('carries the segment start and rejects one outside the recording', async () => {
-    const fakeGo2Rtc = {
-      registerStream: vi.fn(async () => undefined),
-      deleteStream: vi.fn(async () => undefined),
-      listStreams: vi.fn(async () => ({})),
-    };
-    const playback = new PlaybackService({ go2rtc: fakeGo2Rtc, config: TEST_CONFIG });
+    const playback = new PlaybackService({ config: TEST_CONFIG });
 
     const session = await playback.start({
       channel: 1,
@@ -148,15 +119,13 @@ describe('PlaybackMediaService', () => {
     ).rejects.toThrow(/segmentStart/);
   });
 
-  it('cancels the previous session and the download on shutdown', async () => {
-    const client = new StubDownloadClient();
+  it('cancels the previous session and the stream on shutdown', async () => {
     const first = fakeChild();
     const second = fakeChild();
     const children = [first, second];
     const spawnImpl = vi.fn(() => children.shift()!) as unknown as typeof spawn;
     const service = new PlaybackMediaService({
       config: TEST_CONFIG,
-      client,
       ffmpegPath: 'ffmpeg',
       spawnImpl,
     });
@@ -175,15 +144,13 @@ describe('PlaybackMediaService', () => {
     await expect(service.open(request)).rejects.toThrow(/shutting down/);
   });
 
-  it('only reports streaming while bytes flow, so a paused player frees the device', async () => {
+  it('only reports streaming while frames flow, so a paused player frees the device', async () => {
     const clock = { now: 1_000_000 };
     const now = vi.spyOn(Date, 'now').mockImplementation(() => clock.now);
-    const client = new StubDownloadClient();
     const child = fakeChild();
     const beforeOpen = vi.fn();
     const service = new PlaybackMediaService({
       config: TEST_CONFIG,
-      client,
       ffmpegPath: 'ffmpeg',
       beforeOpen,
       spawnImpl: vi.fn(() => child) as unknown as typeof spawn,
@@ -199,19 +166,19 @@ describe('PlaybackMediaService', () => {
     expect(service.isActive()).toBe(true);
     expect(service.isStreaming()).toBe(false);
 
-    client.source.write(Buffer.from('imkh-frame'));
+    child.stdout.write(Buffer.from('mp4-frame'));
     await new Promise((resolve) => setImmediate(resolve));
     expect(service.isStreaming()).toBe(true);
 
-    // A paused player keeps the response open but sends no bytes: the device is
-    // no longer busy as far as the preview indexer is concerned.
+    // A paused player keeps the response open but delivers no frames: the
+    // device is no longer busy as far as the preview indexer is concerned.
     clock.now += 5_000;
     expect(service.isStreaming()).toBe(false);
 
     // When playback resumes after that gap, any preview pass still running must
-    // stop so the player's download is not queued behind it.
+    // stop so the player's stream is not queued behind it.
     beforeOpen.mockClear();
-    client.source.write(Buffer.from('imkh-frame'));
+    child.stdout.write(Buffer.from('mp4-frame'));
     await new Promise((resolve) => setImmediate(resolve));
     expect(service.isStreaming()).toBe(true);
     expect(beforeOpen).toHaveBeenCalledTimes(1);
@@ -223,12 +190,10 @@ describe('PlaybackMediaService', () => {
   it('frees the device when an open session stops sending bytes', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     try {
-      const client = new StubDownloadClient();
       const child = fakeChild();
       const onIdle = vi.fn();
       const service = new PlaybackMediaService({
         config: TEST_CONFIG,
-        client,
         ffmpegPath: 'ffmpeg',
         onIdle,
         spawnImpl: vi.fn(() => child) as unknown as typeof spawn,
@@ -241,7 +206,7 @@ describe('PlaybackMediaService', () => {
         segmentStart: '1970-06-03T01:53:29Z',
         playbackUri: PLAYBACK_URI,
       });
-      client.source.write(Buffer.from('imkh-frame'));
+      child.stdout.write(Buffer.from('mp4-frame'));
       await new Promise((resolve) => setImmediate(resolve));
       expect(onIdle).not.toHaveBeenCalled();
 
@@ -262,13 +227,7 @@ describe('PlaybackMediaService', () => {
   });
 
   it('serves the session media route and rejects unknown sessions', async () => {
-    const fakeGo2Rtc = {
-      registerStream: vi.fn(async () => undefined),
-      deleteStream: vi.fn(async () => undefined),
-      listStreams: vi.fn(async () => ({})),
-    };
     const playback = new PlaybackService({
-      go2rtc: fakeGo2Rtc,
       config: TEST_CONFIG,
       now: () => 1_700_000_000_000,
     });

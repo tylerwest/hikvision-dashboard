@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Page, type Route } from '@playwright/test';
 import { healthDocument } from './fixtures/health';
 
 const WEB_URL = process.env.WEB_URL ?? 'http://127.0.0.1:3001';
@@ -242,6 +242,77 @@ test.describe('Live UI behaviors (mocked media)', () => {
     );
     await expect(tile1).toHaveAttribute('data-state', 'playing');
     await expect(tile2).toHaveAttribute('data-state', 'playing');
+  });
+
+  test('reconnects a frozen tile instead of showing Live on a still frame', async ({ page }) => {
+    await installMockBrowserEnvironment(page);
+    await page.route('**/media/webrtc*', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/sdp',
+        body: 'v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\n',
+      }),
+    );
+
+    await page.goto('/');
+    const tile1 = page.locator('[data-channel-id="1"]');
+    await expect(tile1).toHaveAttribute('data-state', 'playing');
+
+    // A rebooted NVR leaves the transport "connected" while frames stop.
+    await page.evaluate(() => {
+      const video = document.querySelector('[data-channel-id="1"] video') as HTMLVideoElement;
+      Object.defineProperty(video, 'currentTime', { configurable: true, get: () => 5 });
+      Object.defineProperty(video, 'paused', { configurable: true, get: () => false });
+    });
+
+    await page.clock.runFor(12_500);
+    await expect(tile1).toHaveAttribute('data-state', 'connecting');
+    await expect(tile1).toContainText('Reconnecting in 1 s');
+  });
+
+  test('reattaches an exhausted tile when the device reports recovery', async ({ page }) => {
+    await installMockBrowserEnvironment(page);
+    let degraded = true;
+
+    await page.route('**/api/health', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(healthDocument({ degraded })),
+      }),
+    );
+    const media = (route: Route) =>
+      degraded
+        ? route.fulfill({ status: 503, body: 'unavailable' })
+        : route.fulfill({
+            status: 200,
+            contentType: 'application/sdp',
+            body: 'v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\n',
+          });
+    await page.route('**/media/webrtc*', media);
+    await page.route('**/media/stream.mp4*', (route) =>
+      route.fulfill({ status: 503, body: 'down' }),
+    );
+    await page.route('**/media/stream.m3u8*', (route) =>
+      route.fulfill({ status: 503, body: 'down' }),
+    );
+
+    await page.goto('/');
+    const tile1 = page.locator('[data-channel-id="1"]');
+
+    // Each clock jump fires one backoff step; the 503 round-trips need real
+    // time, so wait for the tile to reach its exhausted state.
+    for (let step = 0; step < 8; step += 1) {
+      if ((await tile1.getAttribute('data-state')) === 'error') break;
+      await page.clock.runFor(35_000);
+      await page.waitForTimeout(150);
+    }
+    await expect(tile1).toHaveAttribute('data-state', 'error');
+
+    // The first healthy poll after a degraded one reattaches without a click.
+    degraded = false;
+    await page.clock.runFor(30_000);
+    await expect(tile1).toHaveAttribute('data-state', 'playing');
   });
 
   test('backs off 1/2/4/8/16/30 s for 6 attempts and recovers on manual Retry', async ({

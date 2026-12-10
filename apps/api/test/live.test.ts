@@ -22,12 +22,13 @@ const CHANNEL = {
   snapshotUrl: '/ISAPI/Streaming/channels/101/picture',
 } as unknown as ChannelInfo;
 
-function buildService(sync: () => Promise<unknown>) {
+function buildService(sync: () => Promise<unknown>, channelsList: ChannelInfo[] = [CHANNEL]) {
   const channels = {
-    list: vi.fn().mockResolvedValue([CHANNEL]),
+    list: vi.fn().mockResolvedValue(channelsList),
   } as unknown as ChannelService;
   const go2rtc = {
     syncStreams: vi.fn(sync),
+    restartStreams: vi.fn(() => Promise.resolve({ added: [], removed: [], existing: [] })),
   } as unknown as Go2RtcClient;
   const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn() };
   const service = new LiveStreamsService({
@@ -41,6 +42,42 @@ function buildService(sync: () => Promise<unknown>) {
   });
   return { service, go2rtc, logger };
 }
+
+describe('LiveStreamsService reconnect after a device reboot', () => {
+  it('rebuilds the managed sources instead of reusing a dead producer', async () => {
+    const { service, go2rtc, logger } = buildService(() => Promise.resolve({}));
+
+    await service.reconnect('device recovered');
+
+    expect(go2rtc.restartStreams).toHaveBeenCalledWith({
+      ch1_main: expect.stringContaining('/Streaming/Channels/101'),
+      ch1_sub: expect.stringContaining('/Streaming/Channels/102'),
+    });
+    expect(logger.info).toHaveBeenLastCalledWith(
+      { reason: 'device recovered', added: 0, removed: 0 },
+      'live streams rebuilt',
+    );
+  });
+
+  it('does nothing when the device still reports no channels', async () => {
+    const { service, go2rtc } = buildService(() => Promise.resolve({}), []);
+
+    await service.reconnect();
+
+    expect(go2rtc.restartStreams).not.toHaveBeenCalled();
+  });
+
+  it('swallows a rebuild failure so the health request still answers', async () => {
+    const { service, go2rtc, logger } = buildService(() => Promise.resolve({}));
+    vi.mocked(go2rtc.restartStreams).mockRejectedValueOnce(new Error('go2rtc down'));
+
+    await expect(service.reconnect()).resolves.toBeUndefined();
+    expect(logger.warn).toHaveBeenLastCalledWith(
+      { reason: 'go2rtc down' },
+      'live stream rebuild failed',
+    );
+  });
+});
 
 describe('LiveStreamsService retry loop', () => {
   beforeEach(() => {
@@ -99,6 +136,22 @@ describe('LiveStreamsService retry loop', () => {
       { reason: 'go2rtc down', retryInMs: 60_000 },
       'go2rtc sync failed; retrying',
     );
+
+    service.stopPeriodic();
+  });
+
+  it('retries quickly when the device returns no channels, instead of waiting a full interval', async () => {
+    const { service, go2rtc } = buildService(() => Promise.resolve({}), []);
+
+    service.startPeriodic();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(go2rtc.syncStreams).toHaveBeenCalledTimes(1);
+
+    // The cold-device retry is 2 s, not the 300 s steady interval.
+    await vi.advanceTimersByTimeAsync(1_999);
+    expect(go2rtc.syncStreams).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(go2rtc.syncStreams).toHaveBeenCalledTimes(2);
 
     service.stopPeriodic();
   });

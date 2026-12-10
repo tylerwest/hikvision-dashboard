@@ -89,7 +89,7 @@ const USERS_DOC = [{ id: 1, userName: 'admin', userLevel: 'Administrator', inher
 
 const TASKS_DOC = {
   name: 'Timeline previews',
-  state: 'live',
+  state: 'paused',
   active: null,
   queue: [{ channel: 1, segmentStart: '2026-12-09T09:00:00Z', segmentEnd: '2026-12-09T09:30:00Z' }],
   queueCount: 1,
@@ -106,8 +106,7 @@ const TASKS_DOC = {
     bytesRead: 1_048_576,
   },
   diagnosis: { stalled: false, reason: null, detail: null },
-  liveView: { active: true, channels: 1 },
-  playbackActive: false,
+  recordedActive: true,
   held: false,
   retentionDays: 5,
   storageBytes: 2 * 1024 * 1024,
@@ -422,11 +421,11 @@ test.describe('Read-only system pages (mocked device)', () => {
     await page.getByRole('link', { name: 'Tasks', exact: true }).click();
     await expect(page.getByRole('heading', { name: 'Scheduled tasks', level: 1 })).toBeVisible();
     await expect(page.getByRole('heading', { name: 'Timeline previews' })).toBeVisible();
-    await expect(page.getByText('Paused for live view')).toBeVisible();
-    await expect(page.getByText('Live view is open; previews resume when it stops.')).toBeVisible();
+    await expect(page.getByText('Paused for playback')).toBeVisible();
+    await expect(
+      page.getByText('Another recording task is running; previews resume after it.'),
+    ).toBeVisible();
     await expect(page.getByText('1 segment', { exact: true })).toBeVisible();
-    await expect(page.getByText('1 streaming')).toBeVisible();
-    await expect(page.getByText('Previews pause while someone is watching')).toBeVisible();
     await expect(page.getByText('2 MB', { exact: true })).toBeVisible();
     await expect(page.getByText('Kept for 5 days')).toBeVisible();
     await expect(page.getByText('Complete')).toBeVisible();
@@ -456,7 +455,7 @@ test.describe('Read-only system pages (mocked device)', () => {
     });
 
     await page.goto('/system/tasks');
-    await expect(page.getByText('Paused for live view')).toBeVisible();
+    await expect(page.getByText('Paused for playback')).toBeVisible();
 
     await page.getByRole('button', { name: 'Pause' }).click();
     await expect(page.getByText('Paused', { exact: true })).toBeVisible();
@@ -466,7 +465,7 @@ test.describe('Read-only system pages (mocked device)', () => {
     expect(paused).toBe(true);
 
     await page.getByRole('button', { name: 'Resume' }).click();
-    await expect(page.getByText('Paused for live view')).toBeVisible();
+    await expect(page.getByText('Paused for playback')).toBeVisible();
     expect(paused).toBe(false);
   });
 

@@ -1,8 +1,6 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
-import { setLiveView } from '../lib/live-view';
-import { useSession } from '../lib/query';
 import {
   MAX_RECONNECT_ATTEMPTS,
   RECONNECT_DELAYS,
@@ -28,12 +26,6 @@ export interface UseLivePlayerOptions {
    * directly and WebRTC/HLS are skipped because there is no go2rtc stream.
    */
   directMseUrl?: string | null;
-  /**
-   * Announce the viewer so the background preview task releases the NVR while
-   * live video plays. Recorded playback has its own preemption and sets this
-   * off.
-   */
-  announceLiveView?: boolean;
   onError?: (message: string) => void;
 }
 
@@ -53,6 +45,14 @@ const TRANSPORT_TIMEOUTS: Record<Transport, number> = {
 };
 
 /**
+ * A live transport can stay "connected" after the NVR restarts while media
+ * stops arriving: the player keeps its last frame, no error fires, and the tile
+ * still says Live. Watch the playhead so a frozen stream reconnects on its own.
+ */
+const STALL_CHECK_MS = 2_000;
+const STALL_LIMIT_MS = 10_000;
+
+/**
  * Transport selector and reconnect loop. Tries WebRTC, then MSE, then HLS,
  * remembers the transport that last worked for this browser, and backs off
  * 1/2/4/8/16/30 s before giving up with a manual retry.
@@ -62,7 +62,6 @@ export function useLivePlayer({
   media,
   enabled,
   directMseUrl = null,
-  announceLiveView = true,
   onError,
 }: UseLivePlayerOptions): UseLivePlayerResult {
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -78,31 +77,6 @@ export function useLivePlayer({
   const startWhep = useWhep();
   const startMse = useMse();
   const startHls = useHls();
-
-  const session = useSession();
-  const csrfToken = session.data?.csrfToken;
-  const liveViewIdRef = useRef<string>('');
-  if (!liveViewIdRef.current) {
-    liveViewIdRef.current =
-      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-        ? crypto.randomUUID()
-        : `live-${Math.random().toString(36).slice(2)}`;
-  }
-  const liveViewReadyRef = useRef<Promise<void>>(Promise.resolve());
-  const liveViewEnabled =
-    announceLiveView && !directMseUrl && enabled && Boolean(source) && Boolean(media);
-
-  useEffect(() => {
-    if (!liveViewEnabled || !csrfToken) return;
-    const id = liveViewIdRef.current;
-    const announce = () => setLiveView(id, true, csrfToken);
-    liveViewReadyRef.current = announce();
-    const timer = window.setInterval(() => void announce(), 5_000);
-    return () => {
-      window.clearInterval(timer);
-      void setLiveView(id, false, csrfToken);
-    };
-  }, [liveViewEnabled, csrfToken]);
 
   const retry = useCallback(() => {
     setRetryIn(null);
@@ -127,22 +101,59 @@ export function useLivePlayer({
     let handle: PlaybackHandle | undefined;
     let currentController: AbortController | undefined;
     let retryTimer: number | undefined;
+    let stallTimer: number | undefined;
     let retryCount = 0;
     let attempting = false;
+
+    const stopWatchdog = () => {
+      if (stallTimer !== undefined) window.clearInterval(stallTimer);
+      stallTimer = undefined;
+    };
 
     const cleanup = () => {
       cancelled = true;
       if (retryTimer !== undefined) window.clearTimeout(retryTimer);
       retryTimer = undefined;
+      stopWatchdog();
       currentController?.abort();
       currentController = undefined;
       handle?.stop();
       handle = undefined;
     };
 
+    const startWatchdog = () => {
+      stopWatchdog();
+      let lastTime = video.currentTime;
+      let lastProgressAt = Date.now();
+
+      stallTimer = window.setInterval(() => {
+        if (cancelled || !handle) return;
+        // Recorded playback ends on its own; only live streams reconnect.
+        if (directMseUrl || document.visibilityState !== 'visible') {
+          lastTime = video.currentTime;
+          lastProgressAt = Date.now();
+          return;
+        }
+        if (video.paused || video.seeking) {
+          lastTime = video.currentTime;
+          lastProgressAt = Date.now();
+          return;
+        }
+        if (video.currentTime > lastTime + 0.1) {
+          lastTime = video.currentTime;
+          lastProgressAt = Date.now();
+          return;
+        }
+        if (Date.now() - lastProgressAt >= STALL_LIMIT_MS) {
+          scheduleRetry('Live stream stalled.');
+        }
+      }, STALL_CHECK_MS);
+    };
+
     const scheduleRetry = (reason: string) => {
       if (cancelled) return;
 
+      stopWatchdog();
       handle?.stop();
       handle = undefined;
 
@@ -168,15 +179,12 @@ export function useLivePlayer({
     const connect = async (): Promise<void> => {
       if (cancelled) return;
       setRetryIn(null);
+      stopWatchdog();
 
       if (typeof navigator !== 'undefined' && navigator.onLine === false) {
         scheduleRetry('The browser is offline.');
         return;
       }
-
-      // Wait for the live-view announcement so the preview task has released
-      // the NVR session before go2rtc opens its RTSP stream.
-      if (announceLiveView && !directMseUrl) await liveViewReadyRef.current;
 
       const candidates: Transport[] = directMseUrl ? ['mse'] : transportOrder(preferredRef.current);
 
@@ -241,6 +249,7 @@ export function useLivePlayer({
           setTransport(candidate);
           setState('playing');
           retryCount = 0;
+          startWatchdog();
           return;
         } catch {
           attempting = false;

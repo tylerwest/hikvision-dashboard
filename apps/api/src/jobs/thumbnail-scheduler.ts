@@ -4,17 +4,10 @@ import type { ThumbnailLastPass, ThumbnailSegment, Thumbnails } from './thumbnai
 
 /** Two minutes behind the device clock is enough for the last write to settle. */
 const FINALIZE_GRACE_MS = 2 * 60_000;
-/**
- * How often live-view consumers are checked. The reference NVR refuses a live
- * RTSP SETUP while an archive download is open, so previews pause for live
- * view and resume as soon as the last consumer leaves.
- */
-const LIVE_CHECK_MS = 3_000;
 /** After a device error, wait before trying the queue again. */
 const ERROR_BACKOFF_MS = 60_000;
 
-export type ScheduledTaskState =
-  'idle' | 'working' | 'live' | 'paused' | 'held' | 'retrying' | 'stalled';
+export type ScheduledTaskState = 'idle' | 'working' | 'paused' | 'held' | 'retrying' | 'stalled';
 
 export interface ScheduledTaskQueueItem {
   channel: number;
@@ -31,8 +24,8 @@ export interface ScheduledTasksDocument {
   queueCount: number;
   lastPass: ThumbnailLastPass | null;
   diagnosis: Awaited<ReturnType<Thumbnails['queue']>>['diagnosis'];
-  liveView: { active: boolean; channels: number };
-  playbackActive: boolean;
+  /** True while the single recorded-stream slot is held by playback, an export, or a snapshot. */
+  recordedActive: boolean;
   /** True when the operator paused previews from the Tasks page. */
   held: boolean;
   retentionDays: number;
@@ -54,11 +47,8 @@ export interface ThumbnailSchedulerOptions {
   recordings: {
     search(channel: number, start: string, end: string): Promise<{ items: RecordingItem[] }>;
   };
-  /** Local go2rtc consumer list; null means the probe failed. */
-  liveStreams: () => Promise<string[]>;
-  /** Dashboard tabs that announced a live stream before go2rtc connected. */
-  liveViewers?: () => number;
-  playbackBusy: () => boolean;
+  /** True while playback, an export, or a snapshot holds the recorded slot. */
+  recordedBusy: () => boolean;
   /** Device clock, not the server clock. */
   deviceTime: () => Promise<string | null>;
   logger?: ThumbnailSchedulerLogger;
@@ -70,16 +60,15 @@ export interface ThumbnailSchedulerOptions {
 
 /**
  * Discovers finalized segments and feeds them to the thumbnail indexer as a
- * background task. Nothing else may start an index pass. Recorded playback and
- * live view both preempt, because the device cannot serve them together.
+ * background task. Nothing else may start an index pass. Passes run alongside
+ * live view; they yield only when another consumer holds the single recorded
+ * stream slot (playback, an export, or a snapshot).
  */
 export class ThumbnailScheduler {
   private readonly thumbnails: Thumbnails;
   private readonly channels: ThumbnailSchedulerOptions['channels'];
   private readonly recordings: ThumbnailSchedulerOptions['recordings'];
-  private readonly liveStreams: () => Promise<string[]>;
-  private readonly liveViewers: () => number;
-  private readonly playbackBusy: () => boolean;
+  private readonly recordedBusy: () => boolean;
   private readonly deviceTime: () => Promise<string | null>;
   private readonly logger: ThumbnailSchedulerLogger | undefined;
   private readonly now: () => number;
@@ -88,12 +77,10 @@ export class ThumbnailScheduler {
   private readonly finalizeGraceMs: number;
   private queue: ThumbnailSegment[] = [];
   private timer: NodeJS.Timeout | undefined;
-  private liveTimer: NodeJS.Timeout | undefined;
   private discovering = false;
   private running = false;
   private stopped = false;
   private passActive = false;
-  private liveChannelCount = 0;
   private pauseUntilMs = 0;
   private held = false;
 
@@ -101,9 +88,7 @@ export class ThumbnailScheduler {
     this.thumbnails = options.thumbnails;
     this.channels = options.channels;
     this.recordings = options.recordings;
-    this.liveStreams = options.liveStreams;
-    this.liveViewers = options.liveViewers ?? (() => 0);
-    this.playbackBusy = options.playbackBusy;
+    this.recordedBusy = options.recordedBusy;
     this.deviceTime = options.deviceTime;
     this.logger = options.logger;
     this.now = options.now ?? Date.now;
@@ -118,7 +103,6 @@ export class ThumbnailScheduler {
     if (this.running) return;
     this.running = true;
     this.stopped = false;
-    this.startLiveChecks();
     this.schedule(5_000);
   }
 
@@ -126,17 +110,15 @@ export class ThumbnailScheduler {
     this.stopped = true;
     this.running = false;
     if (this.timer) clearTimeout(this.timer);
-    if (this.liveTimer) clearInterval(this.liveTimer);
     this.timer = undefined;
-    this.liveTimer = undefined;
     this.queue = [];
-    this.thumbnails.cancel();
+    void this.thumbnails.cancel();
   }
 
-  /** Wake the scheduler when playback or live view frees the device. */
+  /** Wake the scheduler when the recorded slot frees up. */
   kick(): void {
     if (this.stopped) return;
-    void this.refreshLive();
+    this.pump();
   }
 
   /** Operator pause: stop rendering and leave the device alone until resumed. */
@@ -145,7 +127,7 @@ export class ThumbnailScheduler {
     this.held = true;
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
-    if (this.passActive) this.thumbnails.cancel();
+    if (this.passActive) void this.thumbnails.cancel();
   }
 
   /** Operator resume: discover again now and continue the queue. */
@@ -169,7 +151,6 @@ export class ThumbnailScheduler {
     if (this.stopped || this.discovering || this.held) return;
     this.discovering = true;
     try {
-      await this.refreshLive();
       const deviceNowMs = await this.readDeviceNow();
       if (deviceNowMs !== null) {
         await this.reconcileQueue(deviceNowMs);
@@ -189,21 +170,18 @@ export class ThumbnailScheduler {
   /** Snapshot for the Scheduled tasks page. */
   async snapshot(): Promise<ScheduledTasksDocument> {
     const [base, stats] = await Promise.all([this.thumbnails.queue(), this.thumbnails.stats()]);
-    const playbackActive = this.playbackBusy();
-    const liveActive = this.liveChannelCount > 0;
+    const recordedActive = this.recordedBusy();
     const state: ScheduledTaskState = this.held
       ? 'held'
       : base.diagnosis.stalled
         ? 'stalled'
-        : playbackActive
+        : recordedActive
           ? 'paused'
-          : liveActive
-            ? 'live'
-            : base.active
-              ? 'working'
-              : this.pauseUntilMs > this.now()
-                ? 'retrying'
-                : 'idle';
+          : base.active
+            ? 'working'
+            : this.pauseUntilMs > this.now()
+              ? 'retrying'
+              : 'idle';
     return {
       name: 'Timeline previews',
       state,
@@ -216,11 +194,7 @@ export class ThumbnailScheduler {
       queueCount: this.queue.length,
       lastPass: base.lastPass,
       diagnosis: base.diagnosis,
-      liveView: {
-        active: liveActive,
-        channels: this.liveChannelCount,
-      },
-      playbackActive,
+      recordedActive,
       held: this.held,
       retentionDays: this.retentionDaysOf(),
       storageBytes: stats.bytes,
@@ -337,8 +311,7 @@ export class ThumbnailScheduler {
       this.schedule(Math.max(1_000, this.pauseUntilMs - this.now()));
       return;
     }
-    if (this.playbackBusy()) return;
-    if (this.liveChannelCount > 0) return;
+    if (this.recordedBusy()) return;
     const next = this.queue.shift();
     if (!next) return;
     this.passActive = true;
@@ -347,13 +320,6 @@ export class ThumbnailScheduler {
 
   private async runPass(segment: ThumbnailSegment): Promise<void> {
     try {
-      await this.refreshLive();
-      if (this.liveChannelCount > 0) {
-        // Live view owns the device session; keep the segment at the front.
-        this.queue.unshift(segment);
-        this.pauseUntilMs = this.now() + 5_000;
-        return;
-      }
       const result = await this.thumbnails.index(segment);
       if (result.outcome === 'busy') {
         this.queue.unshift(segment);
@@ -361,9 +327,10 @@ export class ThumbnailScheduler {
       } else if (result.outcome === 'error' || result.outcome === 'no-frames') {
         this.pauseUntilMs = this.now() + ERROR_BACKOFF_MS;
       } else if (result.outcome === 'cancelled' && !result.complete) {
-        // Recorded playback preempted the pass; resume once it is idle. The
-        // short pause keeps a cancellation from spinning if it came from a
-        // manual cancel while the device is free.
+        // A recorded-slot consumer (playback, export, or snapshot) preempted
+        // the pass; resume once it is idle. The short pause keeps a
+        // cancellation from spinning if it came from a manual cancel while
+        // the device is free.
         this.queue.unshift(segment);
         this.pauseUntilMs = this.now() + 5_000;
       }
@@ -384,31 +351,6 @@ export class ThumbnailScheduler {
       this.passActive = false;
       this.pump();
     }
-  }
-
-  private startLiveChecks(): void {
-    if (this.liveTimer) return;
-    this.liveTimer = setInterval(() => {
-      void this.refreshLive();
-    }, LIVE_CHECK_MS);
-    this.liveTimer.unref?.();
-  }
-
-  private async refreshLive(): Promise<void> {
-    let streams = 0;
-    try {
-      streams = (await this.liveStreams()).length;
-    } catch {
-      // A failed probe must not hide an announced viewer.
-    }
-    const channels = Math.max(streams, this.liveViewers());
-    this.liveChannelCount = channels;
-    if (channels > 0) {
-      // The device cannot serve live RTSP and an archive download together.
-      if (this.passActive) this.thumbnails.cancel();
-      return;
-    }
-    this.pump();
   }
 }
 

@@ -203,9 +203,6 @@ async function installMockEnvironment(
       }),
     }),
   );
-  // The live page announces itself so previews yield the device; mocked runs
-  // have no real session, so answer it here instead of reaching the API.
-  await page.route('**/api/live-view', (route) => route.fulfill({ status: 204, body: '' }));
   await page.route('**/api/health', (route) =>
     route.fulfill({
       status: 200,

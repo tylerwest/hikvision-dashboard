@@ -87,4 +87,9 @@ starting work.
     paths. Drop or split anything that does not answer "why is this in this
     commit".
 
+11. **Check the NVR clock first.** After a hard reboot (power cycle) the NVR
+    clock can reset to 1970 even with an NTP server configured. If the device
+    time is in 1970 or not today, correct it to today's date before any other
+    task — recordings, playback, and verification dates are wrong until then.
+
 **Important Note:** Prioritize brevity and concise thinking to preserve token usage.

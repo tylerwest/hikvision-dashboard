@@ -66,22 +66,22 @@ login budget in `apps/web/README.md`).
 
 ### ffmpeg dependency
 
-The API shells out to **ffmpeg**; the web app does not. The device stores
-recordings in the proprietary `IMKH` container, which browsers cannot play, and
-recorded-playback RTSP is rejected with `401` on this firmware. ffmpeg is
-therefore a required runtime remux/transcode/extract component, not a test-only
-tool. It is needed for:
+The API shells out to **ffmpeg**; the web app does not. Browsers cannot play
+the raw H.264 RTSP streams or the device's proprietary `IMKH` container, so
+ffmpeg is therefore a required runtime remux/transcode/extract component, not
+a test-only tool. It is needed for:
 
-- **Exports** (`jobs/ffmpeg.ts`): remux the RTSP or downloaded `IMKH` segment
-  into MP4 with `-c copy`, retrying once with `libx264`/AAC when the device
-  profile cannot be stream-copied, and parse `-progress` output for job status.
-- **Browser playback bridge** (`jobs/playback-media.ts`): demux the IMKH download
-  from stdin and remux it to fragmented MP4 for MSE. A seek is applied as an
-  output-side `-ss` before `-c copy`, because the device download always starts
-  at the segment start (see “Playback sources”).
-- **Playback snapshots** (`jobs/playback-snapshot.ts` and
-  `FfmpegFrameExtractor`): decode one frame from the IMKH download (or a direct
-  RTSP source when no `playbackUri` is supplied) and pipe it out as MJPEG/JPEG.
+- **Exports** (`jobs/ffmpeg.ts`): remux the recorded RTSP stream (or, as a
+  fallback, the downloaded `IMKH` segment) into MP4 with `-c copy`, retrying
+  once with `libx264`/AAC when the device profile cannot be stream-copied,
+  and parse `-progress` output for job status.
+- **Browser playback bridge** (`jobs/playback-media.ts`): remux the recorded
+  RTSP stream to fragmented MP4 for MSE. The device seeks to the requested
+  `starttime` itself (see “Playback sources”).
+- **Playback snapshots** (`FfmpegFrameExtractor`): decode one frame from the
+  recorded RTSP stream at the requested time and pipe it out as MJPEG/JPEG.
+- **Timeline previews** (`jobs/thumbnail-index.ts`): decode one I-frame per
+  10 s from the recorded RTSP stream while a background pass runs.
 - **Diagnostics only:** `ffprobe` is used by the acceptance checks and manual
   verification, not by the running API. `FFPROBE_PATH` is reserved config.
 
@@ -123,13 +123,12 @@ probe below; it is not the deployment artifact. In both images, ffmpeg belongs
   `FFMPEG_PATH=/usr/bin/ffmpeg` into the runtime stage. A host binary mounted
   into the container is architecture-dependent and is not a substitute.
 - Pin the ffmpeg version and record `ffmpeg -version` in the deployment notes;
-  remux behaviour varies across releases. A live export was verified
-  with ffmpeg 8.1.3 on a temporary host build; the media bridge and snapshot
-  fallback were verified 2026-12-01 inside `hikvision-dashboard-api:dev` with Debian
-  ffmpeg 5.1.9.
-- Mount a writable volume for `EXPORT_DIR`. Size it for the IMKH download plus
-  the output plus headroom — the 5 GiB cap applies to each file, so peak use can
-  approach twice the cap.
+  remux behaviour varies across releases. The shipped image uses Debian trixie's
+  ffmpeg 7.1.6. Older 5.1 builds were slower to surface a recorded-slot `453`
+  and could hang at `DESCRIBE` until the device's stale session expired.
+- Mount a writable volume for `EXPORT_DIR`. The RTSP-first export writes only
+  the output; the download fallback additionally needs a temp `IMKH` segment.
+  Size for the output plus headroom either way.
 - Run the API as a non-root user that owns that volume, and do not bake `.env`
   into the image. The container keeps the NVR settings in
   `/data/config.json`; `CONFIG_PATH` only changes that location.
@@ -191,9 +190,8 @@ both. The web app rewrites `/api/*` to the API (`API_ORIGIN`, default
 | `GET /api/recordings/snapshot`        | session      | JPEG extracted at a recording timestamp.                      |
 | `GET /api/recordings/thumbnail`       | session      | Cached preview JPEG at a time, with `X-Thumbnail-Time`.       |
 | `GET /api/scheduled-tasks`            | session      | Background preview task, queue, and storage summary.          |
-| `POST /api/live-view`                 | session+CSRF | Announce or clear a live viewer for preview preemption.       |
-| `POST /api/playback`                  | session+CSRF | Register a `pb_*` go2rtc playback source.                     |
-| `GET /api/playback/:stream/media`     | session      | Fragmented MP4 for MSE, remuxed from the IMKH download.       |
+| `POST /api/playback`                  | session+CSRF | Open a recorded-playback session.                             |
+| `GET /api/playback/:stream/media`     | session      | Fragmented MP4 for MSE, remuxed from recorded RTSP.           |
 | `DELETE /api/playback/:stream`        | session+CSRF | Remove a playback source.                                     |
 | `POST /api/exports`                   | session+CSRF | Queue an MP4 export job.                                      |
 | `GET /api/exports`                    | session      | List export jobs.                                             |
@@ -307,6 +305,26 @@ the work mode is not the confirmed rolling `quota` mode.
   private 2 s cache and returns 404 for unknown or offline channels.
 - `LiveStreamsService` registers and removes go2rtc streams idempotently at
   startup and every 5 minutes. Source URLs are never logged.
+- A sync that finds **no online channels** keeps the existing managed streams
+  and retries on the short backoff instead of the 5-minute interval. This is
+  deliberate: at boot the NVR can still be restarting, and pruning on an empty
+  channel list blanks live view until the next tick. Only a non-empty channel
+  list may remove streams for channels that are genuinely gone. See the
+  regression tests in `test/live.test.ts` and `test/channels.test.ts`.
+- **The NVR can reboot at any time.** go2rtc keeps the RTSP producer socket
+  open across that reboot, so viewers freeze on the last frame with no error.
+  When `/api/health` sees the device go from degraded back to healthy,
+  `HealthService` calls `LiveStreamsService.reconnect()`, which deletes and
+  re-registers every managed source so go2rtc dials again. Names the device is
+  not reporting yet are left alone; the five-minute sync still prunes channels
+  that are genuinely gone. Regression tests: `test/health.test.ts`
+  ("signals device recovery once") and `test/channels.test.ts`
+  ("restartStreams deletes and re-adds").
+- The browser player watches its own playhead: a live tile whose `currentTime`
+  stops advancing for 10 s reconnects through the normal backoff instead of
+  showing Live over a frozen frame, and the first healthy health poll after a
+  degraded one retries every tile that had given up. See
+  `apps/web/hooks/use-live-player.ts` and `test/live-behavior.spec.ts`.
 - The go2rtc deployment, pinned version, and stream naming are defined in the
   container configuration.
 
@@ -459,32 +477,28 @@ Health carries no capability flags; snapshots are always available.
 ### Playback sources
 
 - `POST /api/playback` accepts
-  `{ channel, start, end, segmentStart?, playbackUri? }`, registers
-  `pb_<channel>_<startEpoch>` in go2rtc with the credential-bearing playback
-  URI, and returns only the stream name and window. `segmentStart` is the start
+  `{ channel, start, end, segmentStart?, playbackUri? }`, opens
+  `pb_<channel>_<startEpoch>` for the bridge, and returns only the stream name
+  and window. It does not touch go2rtc or the device; the media route opens the
+  RTSP session when the browser starts playing. `segmentStart` is the start
   of the recording containing `start`; the API rejects a value after `start`,
   outside the recording, or more than a day earlier.
-- Old `pb_*` sources for the same channel are removed before a seek. `DELETE`
-  removes the source; shutdown calls `stopAll()`.
-- **Playback RTSP is blocked on this firmware:** a valid URI returns `401` at
-  `OPTIONS`, and go2rtc logs `streams: wrong user/pass` while live view works.
-- The browser therefore plays `GET /api/playback/:stream/media`, not the
-  go2rtc source. That route downloads the IMKH segment and remuxes it to
-  fragmented MP4, one session at a time. Verified live 2026-12-01 in the API
-  container: the first MP4 box was `ftyp` (fragmented MP4).
-- **Seek trimming:** the device ignores `starttime` while the search URI carries
-  `name`/`size`, so the download always starts at the segment start. The media
-  bridge builds the device URI from `segmentStart` and passes
-  `(start − segmentStart) / 1000` to ffmpeg as an output-side `-ss` before
-  `-c copy`. Verified on the container's ffmpeg 5.1.9: a 60 s MPEG-PS with
-  `-ss 10` after `-i` produced a 49 s file starting at 0. Input-side seek cannot
-  seek the non-seekable pipe and is not used. Stream copy starts on the first
-  keyframe after the requested time; observed first-frame lag was 1 s at 20 s,
-  60 s, and 383 s offsets, and 4 s for one late-in-segment click.
+- Old playback sessions for the same channel are dropped before a seek.
+  `DELETE` removes the session; shutdown calls `stopAll()`.
+- **Recorded RTSP works — without `name`/`size`.** The search URI's
+  `name`+`size` pair makes the device answer `401` at `OPTIONS`; dropping
+  both (keeping path and times) streams normally. The API therefore builds
+  RTSP playback URLs without them and keeps them only for downloads.
+- The browser plays `GET /api/playback/:stream/media`, not a go2rtc output.
+  That route remuxes the recorded RTSP stream to fragmented MP4, one
+  session at a time. The device allows a single recorded stream at a time
+  (device-global); live streams are unaffected and coexist with it.
+- **Seeking** is the device's own `starttime`: the bridge asks for the exact
+  requested start, so no segment download or offset trimming is needed.
+  Stream copy starts on the first keyframe at or after the requested time.
 - `GET /api/recordings/snapshot?channel=&at=&end=&playbackUri=` extracts a JPEG
-  with ffmpeg at `at`. With `playbackUri` it reads the IMKH download stream;
-  without it, it falls back to the blocked direct RTSP source. Verified live
-  2026-12-01: 115,025-byte JPEG with valid SOI/EOI markers.
+  with ffmpeg from the recorded RTSP stream at `at`; `playbackUri` contributes
+  only the track path.
 - **Timeline previews** are built by a background scheduler
   (`jobs/thumbnail-scheduler.ts`), not by a hover or playback request. Every
   `THUMBNAIL_POLL_SECONDS` it searches the last configured retention days for
@@ -493,22 +507,16 @@ Health carries no capability flags; snapshots are always available.
   saved as `thumbnails.retentionDays` in `/data/config.json`; `PUT
 /api/config/thumbnails` changes it in place, and the scheduler prunes and
   re-searches immediately. Each pass is one
-  sequential `ContentMgmt/download` read (`jobs/thumbnail-index.ts`) that keeps
-  one I-frame per 10 s with its source PTS. This firmware ignores `starttime`
-  and `Range`, so an arbitrary frame costs a read from the segment start; the
-  background pass is the only way a hover is instant. Only indexed frames are
+  sequential recorded-RTSP read (`jobs/thumbnail-index.ts`) that keeps
+  one I-frame per 10 s with its source PTS. Only indexed frames are
   served, with their own time; a miss is `404 thumbnail_unavailable`, never a
   neighbouring frame.
-  The reference NVR refuses a live RTSP `SETUP` (`500`) while an archive
-  download is open, so both live view and recorded playback preempt the task:
-  a live consumer or a playback stream cancels the active pass, and the queue
-  resumes when the last consumer or playback session ends. A live page also
-  announces itself to `POST /api/live-view` before go2rtc connects, with a 15 s
-  expiry heartbeat, because go2rtc cannot list a consumer until its RTSP setup
-  succeeds. Go2rtc consumers and announcements are checked every 3 s, so
-  resumption is prompt without polling the device.
+  Passes run alongside live view: recorded RTSP and live RTSP coexist on
+  this device. A pass yields only when another consumer holds the single
+  recorded slot — playback, an export, or a snapshot cancels the active pass
+  and the queue resumes afterwards.
   `GET /api/scheduled-tasks` exposes the active pass, waiting queue, last
-  result, live-view state, playback pause, retention, and stored bytes for the
+  result, recorded-slot state, retention, and stored bytes for the
   System → Tasks page. `POST /api/scheduled-tasks/pause` and `/resume` control
   it from that page. Both only read or change in-memory scheduler state.
 
@@ -522,12 +530,11 @@ Health carries no capability flags; snapshots are always available.
 - One job at a time; overlapping intervals return `409`.
 - Duration is capped at 60 minutes and output at 5 GiB.
 - When the request includes a `playbackUri` (the web app always sends it), the
-  worker downloads the `IMKH` segment with `POST /ISAPI/ContentMgmt/download`
-  and remuxes it. This is the primary path: probing recorded RTSP first would
-  spend a failed device authentication on every export. RTSP is tried only when
-  no `playbackUri` is supplied, or as a fallback if the download fails. The
-  `playbackUri` supplies the required `name`/`size`; it must target the
-  configured NVR and contain no credentials.
+  worker first exports from recorded RTSP in a single pass. If RTSP fails, it
+  falls back to downloading the `IMKH` segment with
+  `POST /ISAPI/ContentMgmt/download` and remuxing it. The `playbackUri`
+  supplies the track path (and, for the fallback, the required `name`/`size`);
+  it must target the configured NVR and contain no credentials.
 - `GET /api/exports/:id` exposes status/progress only, never the RTSP URL.
   `GET /api/exports/:id/download` returns `video/mp4` with
   `channel<N>_<timestamp>.mp4`.
@@ -535,14 +542,12 @@ Health carries no capability flags; snapshots are always available.
   the TTL. Startup and the cleanup timer reconcile `EXPORT_DIR`, deleting
   finished `.mp4`/`.imkh` files by mtime. `onClose` cancels ffmpeg.
 
-A live 38-minute export through the fallback produced a 1.02 GB MP4 that
-`ffprobe` reads as H.264 2560×1440. Browser playback uses the same download
-source through the MSE bridge; the server-side bridge and playback snapshot were
-verified live from the API container on 2026-12-01, and a live Chromium run on
-2026-12-01 played the current archive, seeked, changed rates, frame-stepped,
-downloaded a snapshot, and exported an MP4 that `ffprobe` read as H.264
-2560×1440, 238.016 s. Frame step is one second (~25 frames) because device
-`starttime` values have second precision.
+A live 38-minute export produced a 1.02 GB MP4 that `ffprobe` reads as H.264
+2560×1440. Browser playback and snapshots use the same recorded RTSP source;
+a live Chromium run verified playing the current archive, seeking, changing
+rates, frame-stepping, downloading a snapshot, and exporting an MP4 that
+`ffprobe` read as H.264 2560×1440, 238.016 s. Frame step is one second
+(~25 frames) because device `starttime` values have second precision.
 
 ## Test
 
@@ -557,12 +562,12 @@ session/CSRF round-trips, the auth guard, rate limits, failure delay,
 password/session leak regressions, channel parsing, stream routes, snapshot
 proxying, idempotent go2rtc registration, `dailyDistribution` and `CMSearch`
 parsing, pagination, deduplication, the ±1 day window, day/search caching,
-playback source registration, IMKH segment download, the IMKH→MSE media bridge,
-the IMKH→JPEG snapshot fallback, the export queue state machine, concurrency,
-limits, TTL cleanup, shutdown cancellation, the IMKH-first export path, the
-system parsers (info/status/time/network/storage/users), warning
-derivation, the no-write guarantee, event de-duplication and device-clock
-windows, and playback capacity.
+playback session registration, IMKH segment download (export fallback), the
+RTSP→MSE media bridge, the RTSP snapshot path, the export queue state machine,
+concurrency, limits, TTL cleanup, shutdown cancellation, the RTSP-first
+export path, the system parsers (info/status/time/network/storage/users),
+warning derivation, the no-write guarantee, event de-duplication and
+device-clock windows, and playback capacity.
 
 > **Do not test invalid credentials against the live NVR.** The device locks the
 > account after repeated failed logins. Failure-path tests must stub the

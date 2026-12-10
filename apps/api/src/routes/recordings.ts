@@ -2,7 +2,6 @@ import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import type { AppConfig } from '../config.js';
 import type { FrameExtractor } from '../jobs/ffmpeg.js';
-import type { PlaybackSnapshot } from '../jobs/playback-snapshot.js';
 import type { ThumbnailSegment, Thumbnails } from '../jobs/thumbnail-index.js';
 import { PlaybackError, playbackSourceFor, redactRtsp } from '../lib/playback.js';
 import type { RecordingsService } from '../isapi/recordings.js';
@@ -24,7 +23,7 @@ const snapshotQuerySchema = z.object({
   channel: z.coerce.number().int().min(1).max(64),
   at: z.string().min(1),
   end: z.string().min(1).optional(),
-  /** Search result URI; enables the IMKH download fallback. */
+  /** Search result URI; contributes the track path to the RTSP snapshot. */
   playbackUri: z.string().url().optional(),
 });
 
@@ -38,8 +37,6 @@ export interface RecordingRouteDependencies {
   recordings: RecordingsService;
   config: AppConfig;
   frameExtractor: FrameExtractor;
-  /** IMKH download fallback for firmware whose playback RTSP rejects Digest. */
-  snapshot: PlaybackSnapshot;
   /** Cached timeline previews built from recorded segments. */
   thumbnails: Thumbnails;
 }
@@ -109,12 +106,12 @@ export function registerRecordingRoutes(
   });
 
   /**
-   * Extract a still from a recording at an exact time. When the client supplies
-   * the search result's `playbackUri`, the frame comes from the IMKH download
-   * path, which is the only media path that works on firmware rejecting recorded
-   * playback RTSP. Without a URI it falls back to direct RTSP extraction. The
-   * source URL carries credentials, so failures are logged redacted and only a
-   * short code reaches the browser.
+   * Extract a still from a recording at an exact time over recorded RTSP.
+   * The search `playbackUri`, when supplied, contributes only the track
+   * path; the frame comes from the first frame at `at`. The source URL
+   * carries credentials, so failures are logged redacted and only a short
+   * code reaches the browser. A snapshot preempts a thumbnail pass (single
+   * recorded slot) and the scheduler resumes it afterwards.
    */
   app.get('/api/recordings/snapshot', async (request, reply) => {
     const query = snapshotQuerySchema.safeParse(request.query);
@@ -135,20 +132,15 @@ export function registerRecordingRoutes(
     const end = new Date(endMs).toISOString();
 
     try {
-      const frame = query.data.playbackUri
-        ? await dependencies.snapshot.capture({
-            channel: query.data.channel,
-            start: at,
-            end,
-            playbackUri: query.data.playbackUri,
-          })
-        : await dependencies.frameExtractor.extract({
-            source: playbackSourceFor(dependencies.config, {
-              channel: query.data.channel,
-              start: at,
-              end,
-            }),
-          });
+      await dependencies.thumbnails.cancel();
+      const frame = await dependencies.frameExtractor.extract({
+        source: playbackSourceFor(dependencies.config, {
+          channel: query.data.channel,
+          start: at,
+          end,
+          ...(query.data.playbackUri ? { playbackUri: query.data.playbackUri } : {}),
+        }),
+      });
       if (frame.length < 2 || frame[0] !== 0xff || frame[1] !== 0xd8) {
         return reply.code(502).send({ error: 'snapshot_unavailable' });
       }

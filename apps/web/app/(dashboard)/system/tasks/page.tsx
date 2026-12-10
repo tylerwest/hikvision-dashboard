@@ -118,12 +118,10 @@ function TaskDetails({
             {data.held
               ? 'Previews are paused. Resume to continue the queue.'
               : data.state === 'paused'
-                ? 'Playback is open; previews resume when it stops.'
-                : data.state === 'live'
-                  ? 'Live view is open; previews resume when it stops.'
-                  : data.state === 'retrying'
-                    ? 'The last pass failed; the queue will retry shortly.'
-                    : 'Nothing is rendering right now.'}
+                ? 'Another recording task is running; previews resume after it.'
+                : data.state === 'retrying'
+                  ? 'The last pass failed; the queue will retry shortly.'
+                  : 'Nothing is rendering right now.'}
           </p>
         )}
 
@@ -145,14 +143,6 @@ function TaskDetails({
           label="Waiting"
           value={`${data.queueCount} segment${data.queueCount === 1 ? '' : 's'}`}
           detail={data.queue.length > 0 ? segmentLabel(data.queue[0]!) : 'Queue is clear'}
-        />
-        <StatCard
-          label="Live view"
-          value={data.liveView.active ? `${data.liveView.channels} streaming` : 'Off'}
-          detail={
-            data.liveView.active ? 'Previews pause while someone is watching' : 'No live viewers'
-          }
-          tone={data.liveView.active ? 'ok' : 'neutral'}
         />
         <StatCard
           label="Stored previews"
@@ -210,7 +200,7 @@ function percent(value: number, total: number): number {
 }
 
 function stateTone(state: ScheduledTasksDocument['state']): string {
-  if (state === 'stalled' || state === 'live' || state === 'held') return 'pill-warning';
+  if (state === 'stalled' || state === 'held') return 'pill-warning';
   return '';
 }
 

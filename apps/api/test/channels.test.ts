@@ -426,6 +426,39 @@ describe('go2rtc stream registration', () => {
     expect(JSON.stringify(logger.info.mock.calls)).not.toContain('secret-password');
   });
 
+  it('restartStreams deletes and re-adds managed sources so go2rtc dials again', async () => {
+    const fake = fakeGo2Rtc({
+      ch1_main: 'rtsp://old',
+      ch1_sub: 'rtsp://old',
+      ch9_sub: 'rtsp://slow-to-wake',
+      'user-camera': 'rtsp://keep-me',
+    });
+    const client = new Go2RtcClient({ url: 'http://go2rtc:1984', fetchImpl: fake.fetch });
+
+    const desired = {
+      ch1_main: 'rtsp://nvr/Streaming/Channels/101',
+      ch1_sub: 'rtsp://nvr/Streaming/Channels/102',
+    };
+    const result = await client.restartStreams(desired);
+
+    expect(result.added.sort()).toEqual(['ch1_main', 'ch1_sub']);
+    expect(fake.requests.filter((r) => r.method === 'DELETE')).toHaveLength(2);
+    expect(fake.streams.get('ch1_main')).toBe('rtsp://nvr/Streaming/Channels/101');
+    // Names the device is not reporting are left alone until the full sync.
+    expect(fake.streams.get('ch9_sub')).toBe('rtsp://slow-to-wake');
+    expect(fake.streams.get('user-camera')).toBe('rtsp://keep-me');
+  });
+
+  it('keeps managed streams when the device is offline and the channel list is empty', async () => {
+    const fake = fakeGo2Rtc({ ch1_main: 'rtsp://old', ch1_sub: 'rtsp://old' });
+    const client = new Go2RtcClient({ url: 'http://go2rtc:1984', fetchImpl: fake.fetch });
+
+    const result = await client.syncStreams({});
+
+    expect(result.removed).toEqual([]);
+    expect([...fake.streams.keys()].sort()).toEqual(['ch1_main', 'ch1_sub']);
+  });
+
   it('throws a typed error when go2rtc rejects registration', async () => {
     const fetchImpl = (async () => new Response(null, { status: 500 })) as typeof fetch;
     const client = new Go2RtcClient({ url: 'http://go2rtc:1984', fetchImpl });

@@ -14,10 +14,10 @@ import {
 import {
   PlaybackError,
   PlaybackService,
+  devicePlaybackUriFor,
   playbackSourceFor,
   redactRtsp,
 } from '../src/lib/playback.js';
-import { Go2RtcClient } from '../src/lib/go2rtc.js';
 import { TEST_CONFIG, buildTestApp, login, loginWithCsrf } from './helpers.js';
 
 const JPEG = Buffer.concat([
@@ -232,37 +232,8 @@ describe('recording search contracts', () => {
   });
 });
 
-describe('playback source registration', () => {
-  function fakeGo2Rtc(initial: string[] = []): {
-    client: Go2RtcClient;
-    streams: Map<string, string>;
-  } {
-    const streams = new Map(initial.map((name) => [name, 'rtsp://old']));
-    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
-      const url = new URL(typeof input === 'string' ? input : input.toString());
-      const method = init?.method ?? 'GET';
-      if (url.pathname === '/api/streams' && method === 'GET') {
-        return new Response(
-          JSON.stringify(
-            Object.fromEntries([...streams.keys()].map((name) => [name, { producers: [] }])),
-          ),
-          { status: 200, headers: { 'content-type': 'application/json' } },
-        );
-      }
-      if (url.pathname === '/api/streams' && method === 'PUT') {
-        streams.set(url.searchParams.get('name')!, url.searchParams.get('src')!);
-        return new Response(null, { status: 200 });
-      }
-      if (url.pathname === '/api/streams' && method === 'DELETE') {
-        streams.delete(url.searchParams.get('src')!);
-        return new Response(null, { status: 200 });
-      }
-      return new Response(null, { status: 404 });
-    }) as typeof fetch;
-    return { client: new Go2RtcClient({ url: 'http://go2rtc:1984', fetchImpl }), streams };
-  }
-
-  it('injects credentials and preserves name/size from the device URI', () => {
+describe('playback session registration', () => {
+  it('injects credentials and drops name/size for RTSP; the download URI keeps them', () => {
     const source = playbackSourceFor(
       { ...TEST_CONFIG, NVR_USER: 'operator', NVR_PASS: 'p@ss word' },
       {
@@ -277,8 +248,19 @@ describe('playback source registration', () => {
     expect(source).toContain('/Streaming/tracks/101/');
     expect(source).toContain('starttime=19700511T234500Z');
     expect(source).toContain('endtime=19700512T002221Z');
-    expect(source).toContain('name=00000000020000000');
-    expect(source).toContain('size=1019216112');
+    // name+size together draw a 401 from recorded RTSP on this firmware.
+    expect(source).not.toContain('name=');
+    expect(source).not.toContain('size=');
+
+    const downloadUri = devicePlaybackUriFor(TEST_CONFIG, {
+      channel: 1,
+      start: '1970-05-11T23:45:00Z',
+      end: '1970-05-12T00:22:21Z',
+      playbackUri: ITEM_A.uri,
+    });
+    expect(downloadUri).toContain('name=00000000020000000');
+    expect(downloadUri).toContain('size=1019216112');
+    expect(downloadUri).not.toContain('@');
   });
 
   it('rejects playback URIs for another host', () => {
@@ -298,34 +280,38 @@ describe('playback source registration', () => {
     );
   });
 
-  it('registers a pb_ source, replaces an older channel source, and stops it', async () => {
-    const fake = fakeGo2Rtc(['pb_1_100', 'ch1_main']);
+  it('replaces an older session on the same channel and stops it', async () => {
     const service = new PlaybackService({
-      go2rtc: fake.client,
       config: TEST_CONFIG,
       now: () => 1_700_000_000_000,
     });
 
-    const session = await service.start({
+    const first = await service.start({
       channel: 1,
       start: '1970-05-11T23:44:22Z',
       end: '1970-05-12T00:22:21Z',
       playbackUri: ITEM_A.uri,
     });
+    expect(first.stream).toBe('pb_1_11317462');
 
-    expect(session.stream).toBe('pb_1_11317462');
-    expect(fake.streams.has(session.stream)).toBe(true);
-    expect(fake.streams.has('pb_1_100')).toBe(false);
-    expect(fake.streams.has('ch1_main')).toBe(true);
-    expect(fake.streams.get(session.stream)).toContain(TEST_CONFIG.NVR_PASS);
+    // A second seek on channel 1 replaces the first even though one playback
+    // slot is allowed: the old session is dropped before the capacity check.
+    const second = await service.start({
+      channel: 1,
+      start: '1970-05-11T23:50:00Z',
+      end: '1970-05-12T00:22:21Z',
+      playbackUri: ITEM_A.uri,
+    });
+    expect(second.stream).not.toBe(first.stream);
+    expect(service.requestFor(first.stream)).toBeNull();
+    expect(service.requestFor(second.stream)).not.toBeNull();
 
-    await service.stop(session.stream);
-    expect(fake.streams.has(session.stream)).toBe(false);
+    await service.stop(second.stream);
+    expect(service.requestFor(second.stream)).toBeNull();
   });
 
   it('reuses the same stream name when the same segment is opened again', async () => {
-    const fake = fakeGo2Rtc();
-    const service = new PlaybackService({ go2rtc: fake.client, config: TEST_CONFIG });
+    const service = new PlaybackService({ config: TEST_CONFIG });
 
     const request = {
       channel: 1,
@@ -338,13 +324,12 @@ describe('playback source registration', () => {
     const second = await service.start(request);
 
     expect(second.stream).toBe(first.stream);
-    expect(fake.streams.has(second.stream)).toBe(true);
+    expect(service.requestFor(second.stream)).not.toBeNull();
     await service.stopAll();
   });
 
-  it('allows one playback source at a time', async () => {
-    const fake = fakeGo2Rtc();
-    const service = new PlaybackService({ go2rtc: fake.client, config: TEST_CONFIG });
+  it('allows one playback session at a time', async () => {
+    const service = new PlaybackService({ config: TEST_CONFIG });
 
     await service.start({
       channel: 1,
@@ -397,9 +382,8 @@ describe('playback source registration', () => {
     await built.app.close();
   });
 
-  it('registers and stops a playback source through the API without leaking credentials', async () => {
-    const fake = fakeGo2Rtc();
-    const playback = new PlaybackService({ go2rtc: fake.client, config: TEST_CONFIG });
+  it('opens and stops a playback session through the API without leaking credentials', async () => {
+    const playback = new PlaybackService({ config: TEST_CONFIG });
     const built = buildTestApp({ playbackService: playback, authenticate: async () => true });
     const { sid, csrfCookie, csrfToken } = await loginWithCsrf(built.app);
 
@@ -426,7 +410,7 @@ describe('playback source registration', () => {
       headers: { 'x-csrf-token': csrfToken },
     });
     expect(stopped.statusCode).toBe(204);
-    expect(fake.streams.has('pb_1_11317462')).toBe(false);
+    expect(playback.requestFor('pb_1_11317462')).toBeNull();
     await built.app.close();
   });
 });

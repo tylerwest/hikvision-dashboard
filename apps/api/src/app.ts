@@ -15,7 +15,6 @@ import { registerEditorWriteRoutes } from './routes/editor-write.js';
 import { registerEventRoutes } from './routes/events.js';
 import { registerExportRoutes } from './routes/exports.js';
 import { registerHealthRoutes } from './routes/health.js';
-import { registerLiveViewRoutes } from './routes/live-view.js';
 import { registerDeviceLogRoutes } from './routes/logs.js';
 import { registerPlaybackRoutes } from './routes/playback.js';
 import { registerRecordingPlanRoutes } from './routes/recording-plan.js';
@@ -89,11 +88,9 @@ export function buildApp(config: AppConfig, options: BuildAppOptions = {}): Buil
     recordings,
     playback,
     playbackMedia,
-    playbackSnapshot,
     playbackThumbnails,
     thumbnailScheduler,
     thumbnailPolicy,
-    liveView,
     exportQueue,
     frameExtractor,
     writeClient,
@@ -139,12 +136,10 @@ export function buildApp(config: AppConfig, options: BuildAppOptions = {}): Buil
     recordings,
     config,
     frameExtractor,
-    snapshot: playbackSnapshot,
     thumbnails: playbackThumbnails,
   });
   registerPlaybackRoutes(app, playback, playbackMedia);
   registerScheduledTaskRoutes(app, thumbnailScheduler);
-  registerLiveViewRoutes(app, liveView);
   registerExportRoutes(app, exportQueue);
   registerAuditRoutes(app, audit);
   registerSystemWriteRoutes(app, {

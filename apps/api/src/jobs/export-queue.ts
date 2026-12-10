@@ -59,8 +59,12 @@ export interface ExportQueueLogger {
 export interface ExportQueueOptions {
   config: AppConfig;
   runner: ExportRunner;
-  /** Fallback for firmware whose playback RTSP rejects Digest. */
+  /** Fallback when the RTSP export fails. */
   downloader?: SegmentDownloader;
+  /** Called before a job runs to yield the recorded slot; awaited before spawn. */
+  beforeRun?: () => void | Promise<void>;
+  /** Called when the queue goes idle, so a paused preview pass can resume. */
+  onIdle?: () => void;
   logger?: ExportQueueLogger;
   now?: () => number;
   maxDurationSeconds?: number;
@@ -80,6 +84,8 @@ export class ExportQueue {
   private readonly config: AppConfig;
   private readonly runner: ExportRunner;
   private readonly downloader: SegmentDownloader | undefined;
+  private readonly beforeRun: (() => void) | undefined;
+  private readonly onIdle: (() => void) | undefined;
   private readonly logger: ExportQueueLogger | undefined;
   private readonly now: () => number;
   private readonly maxDurationSeconds: number;
@@ -96,6 +102,8 @@ export class ExportQueue {
     this.config = options.config;
     this.runner = options.runner;
     this.downloader = options.downloader;
+    this.beforeRun = options.beforeRun;
+    this.onIdle = options.onIdle;
     this.logger = options.logger;
     this.now = options.now ?? Date.now;
     this.maxDurationSeconds = options.maxDurationSeconds ?? 60 * 60;
@@ -205,6 +213,11 @@ export class ExportQueue {
     return [...this.jobs.values()].map(toView);
   }
 
+  /** True while a job is running (holds the recorded slot). */
+  isRunning(): boolean {
+    return this.current !== undefined;
+  }
+
   /** Absolute path for a completed download; throws when it is not ready. */
   fileFor(id: string): { path: string; filename: string; view: ExportJobView } {
     const job = this.jobs.get(id);
@@ -280,26 +293,33 @@ export class ExportQueue {
     this.logger?.info?.({ id: job.id }, 'export started');
 
     try {
+      try {
+        await this.beforeRun?.();
+      } catch (error) {
+        this.logger?.warn?.(
+          { id: job.id, reason: redactRtsp(messageOf(error)) },
+          'export beforeRun hook failed',
+        );
+      }
       await mkdir(this.config.EXPORT_DIR, { recursive: true });
       const downloader = this.downloader;
       const playbackUri = job.playbackUri;
       let result: { bytes: number };
 
       if (downloader && playbackUri) {
-        // Prefer the download path when the client supplied a playback URI.
-        // Recorded RTSP returns 401 on this firmware, so probing it first would
-        // spend a failed device authentication on every export.
+        // Prefer recorded RTSP: one pass, no temp segment file. The ISAPI
+        // download stays as the fallback when RTSP fails.
         try {
-          result = await this.runDownloaded(job, downloader, playbackUri, controller.signal);
+          result = await this.runRtsp(job, controller.signal);
         } catch (error) {
           if (error instanceof ExportCanceledError || controller.signal.aborted) throw error;
           if (error instanceof ExportRequestError) throw error;
           this.logger?.warn?.(
             { id: job.id, reason: redactRtsp(messageOf(error)) },
-            'download export failed; falling back to RTSP',
+            'rtsp export failed; falling back to download',
           );
           await unlink(job.filePath).catch(() => undefined);
-          result = await this.runRtsp(job, controller.signal);
+          result = await this.runDownloaded(job, downloader, playbackUri, controller.signal);
         }
       } else {
         result = await this.runRtsp(job, controller.signal);
@@ -332,6 +352,14 @@ export class ExportQueue {
     } finally {
       if (this.current === job) this.current = undefined;
       if (this.controller === controller) this.controller = undefined;
+      try {
+        this.onIdle?.();
+      } catch (error) {
+        this.logger?.warn?.(
+          { id: job.id, reason: redactRtsp(messageOf(error)) },
+          'export idle hook failed',
+        );
+      }
       void this.pump();
     }
   }
@@ -341,6 +369,7 @@ export class ExportQueue {
       channel: job.channel,
       start: job.start,
       end: job.end,
+      ...(job.playbackUri ? { playbackUri: job.playbackUri } : {}),
     });
     return this.runner.run({
       source,

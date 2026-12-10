@@ -1,7 +1,7 @@
 'use client';
 
 import { useSearchParams } from 'next/navigation';
-import { Suspense, useCallback, useEffect, useState } from 'react';
+import { Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { Freshness } from '@/components/shell/freshness';
 import { LiveGrid } from '@/components/live/live-grid';
 import { queryFreshness, useChannels, useHealth, useStreams } from '@/lib/query';
@@ -45,7 +45,21 @@ function DashboardPageInner() {
   const online = data?.channels.filter((channel) => channel.online).length ?? 0;
   const total = data?.channels.length ?? 0;
   const loading = channels.isPending || streams.isPending;
-  const failed = channels.isError || streams.isError;
+  // A failed refresh while cached data exists must not replace the grid: an
+  // NVR reboot briefly fails the channel read, and the existing tiles (or their
+  // reconnect loop) keep working. Only a first load with no data is fatal.
+  const failed = (channels.isError || streams.isError) && (!channels.data || !streams.data);
+
+  // The device going down and coming back is a normal event on this NVR. Bump a
+  // key on recovery so tiles that exhausted their reconnect budget attach again
+  // without an operator click.
+  const [recoveryKey, setRecoveryKey] = useState(0);
+  const wasDegraded = useRef(false);
+  useEffect(() => {
+    if (!data) return;
+    if (wasDegraded.current && !data.degraded) setRecoveryKey((value) => value + 1);
+    wasDegraded.current = data.degraded;
+  }, [data]);
 
   return (
     <>
@@ -95,6 +109,7 @@ function DashboardPageInner() {
           channels={channels.data}
           media={streams.data}
           initialFocusId={initialFocusId}
+          recoveryKey={recoveryKey}
           onToast={showToast}
         />
       ) : null}

@@ -1,11 +1,8 @@
 import { spawn } from 'node:child_process';
 import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { Readable } from 'node:stream';
 import type { AppConfig } from '../config.js';
-import { ENDPOINTS } from '../isapi/endpoints.js';
-import { devicePlaybackUriFor, redactRtsp } from '../lib/playback.js';
-import { segmentDownloadBody, type SegmentDownloadClient } from './download.js';
+import { playbackSourceFor, isRecordedSlotBusy, redactRtsp } from '../lib/playback.js';
 
 /** Seconds between preview frames. One frame per 10 s keeps a segment small. */
 export const THUMBNAIL_INTERVAL_SECONDS = 10;
@@ -13,9 +10,9 @@ export const THUMBNAIL_INTERVAL_SECONDS = 10;
 const THUMBNAIL_WIDTH = 192;
 /** Reject a frame further than this many intervals from the requested time. */
 const NEAREST_TOLERANCE = 1.5;
-/** A device download request that takes this long to return has stalled. */
+/** A recorded stream request that takes this long to return has stalled. */
 const OPEN_STALL_MS = 20_000;
-/** No download bytes for this long means the device stopped sending. */
+/** No stream bytes for this long means the device stopped sending. */
 const DATA_STALL_MS = 25_000;
 /** Bytes are arriving but no frame is stored for this long. */
 const FRAME_STALL_MS = 45_000;
@@ -26,7 +23,7 @@ export interface ThumbnailSegment {
   channel: number;
   /** Start of the recorded segment the frame belongs to. */
   segmentStart: string;
-  /** End of the segment; the device download is requested up to here. */
+  /** End of the segment; the recorded stream is read up to here. */
   segmentEnd: string;
   /** Device playback URI from the search result. */
   playbackUri?: string;
@@ -99,7 +96,7 @@ export interface ThumbnailActivePass {
   frames: number;
   /** Frames the whole segment yields at this interval. */
   expectedFrames: number;
-  /** True until the device download request returns. */
+  /** True until the device answers the recorded stream request. */
   opening: boolean;
   /** True when the stored manifest covers the whole segment. */
   complete: boolean;
@@ -107,17 +104,17 @@ export interface ThumbnailActivePass {
   manifestBytes: number;
   startedAt: string;
   elapsedMs: number;
-  /** Bytes received from the download for this pass. */
+  /** Bytes received from the recorded stream for this pass. */
   bytesRead: number;
   lastDataAt: string | null;
-  /** Milliseconds since the last download byte; null before the first byte. */
+  /** Milliseconds since the last stream byte; null before the first byte. */
   noDataForMs: number | null;
   lastFrameAt: string | null;
   /** Milliseconds since the last frame was stored; null before the first. */
   sinceLastFrameMs: number | null;
 }
 
-export type ThumbnailStallReason = 'download-opening' | 'download-silent' | 'no-frames';
+export type ThumbnailStallReason = 'opening' | 'silent' | 'no-frames';
 
 export interface ThumbnailDiagnosis {
   stalled: boolean;
@@ -142,7 +139,6 @@ export interface ThumbnailLogger {
 
 export interface ThumbnailIndexOptions {
   config: AppConfig;
-  client: SegmentDownloadClient;
   ffmpegPath: string;
   dir: string;
   /** Bytes kept under `dir`; 0 disables pruning (tests). */
@@ -150,7 +146,7 @@ export interface ThumbnailIndexOptions {
   /** Days of previews kept, when a device clock is available. */
   retentionDays?: number | (() => number);
   logger?: ThumbnailLogger;
-  /** True while a recorded-playback download is open. */
+  /** True while a recorded-playback stream is open. */
   isDeviceBusy?: () => boolean;
   /** Test seam; defaults to `child_process.spawn`. */
   spawnImpl?: typeof spawn;
@@ -159,14 +155,13 @@ export interface ThumbnailIndexOptions {
 
 /**
  * Builds one small JPEG per 10 s for a finalized recorded segment by reading
- * the same `ContentMgmt/download` stream the media bridge uses. The scheduler
- * is the only caller: previews are never generated from a hover, selection, or
- * playback request. This firmware ignores `starttime` and HTTP `Range`, so a
- * pass reads the segment sequentially.
+ * the segment over recorded RTSP. The scheduler is the only caller: previews
+ * are never generated from a hover, selection, or playback request. RTSP
+ * honours `starttime`, so a pass seeks to the segment start and reads
+ * sequentially; live streams are unaffected (they use separate sessions).
  */
 export class ThumbnailIndexService {
   private readonly config: AppConfig;
-  private readonly client: SegmentDownloadClient;
   private readonly ffmpegPath: string;
   private readonly dir: string;
   private readonly cacheBytes: number;
@@ -178,7 +173,6 @@ export class ThumbnailIndexService {
   private activeKey: string | null = null;
   private activeSegment: ThumbnailSegment | null = null;
   private activeChild: ReturnType<typeof spawn> | null = null;
-  private activeStream: Readable | null = null;
   private activeStartedAtMs = 0;
   private activeOpening = false;
   private activeBytesRead = 0;
@@ -186,20 +180,21 @@ export class ThumbnailIndexService {
   private activeLastDataAtMs: number | null = null;
   private activeLastFrameAtMs: number | null = null;
   /**
-   * Frames already on disk when the pass started. The device ignores range
-   * requests, so a resumed pass re-reads the whole download and stores nothing
-   * until it passes them; that catch-up must not read as a stall.
+   * Frames already on disk when the pass started. A resumed pass re-reads the
+   * segment from its start and stores nothing until it passes them; that
+   * catch-up must not read as a stall.
    */
   private activeResumeFrames = 0;
   /** How the previous pass ended, so a stuck slot has a visible cause. */
   private lastPass: ThumbnailLastPass | null = null;
-  /** Bumped by `cancel()` so a download that resolves late is discarded. */
+  /** Bumped by `cancel()` so a pass that ends late is discarded. */
   private generation = 0;
   private cancelled = false;
+  /** Resolves when the active ffmpeg process has actually exited. */
+  private activeClosed: Promise<void> | null = null;
 
   constructor(options: ThumbnailIndexOptions) {
     this.config = options.config;
-    this.client = options.client;
     this.ffmpegPath = options.ffmpegPath;
     this.dir = options.dir;
     this.cacheBytes = options.cacheBytes ?? 0;
@@ -214,7 +209,7 @@ export class ThumbnailIndexService {
   /**
    * Run one pass for a finalized segment and resolve when it ends. The
    * scheduler owns ordering and never calls this while another pass or a
-   * recorded-playback download is active.
+   * recorded-playback stream is active.
    */
   async index(segment: ThumbnailSegment): Promise<ThumbnailPassResult> {
     if (this.activeKey !== null) {
@@ -246,42 +241,9 @@ export class ThumbnailIndexService {
     this.activeResumeFrames = manifest?.frames.length ?? 0;
     this.activeOpening = true;
 
-    let response: Awaited<ReturnType<SegmentDownloadClient['postBinary']>>;
     try {
-      const playbackUri = devicePlaybackUriFor(this.config, {
-        channel: segment.channel,
-        start: segment.segmentStart,
-        end: segment.segmentEnd,
-        segmentStart: segment.segmentStart,
-        ...(segment.playbackUri ? { playbackUri: segment.playbackUri } : {}),
-      });
-      response = await this.client.postBinary(
-        ENDPOINTS.recordDownload,
-        segmentDownloadBody(playbackUri),
-      );
-    } catch (error) {
-      this.activeOpening = false;
-      if (this.generation === generation) this.clearActive();
-      const reason = redactRtsp(error instanceof Error ? error.message : String(error));
-      this.logger?.warn({ reason, channel: segment.channel });
-      this.recordPass(segment, 'error', reason);
-      return { outcome: 'error', frames: 0, complete: false, reason };
-    }
-    this.activeOpening = false;
-
-    if (this.generation !== generation) {
-      response.stream.destroy();
-      return {
-        outcome: 'cancelled',
-        frames: manifest?.frames.length ?? 0,
-        complete: Boolean(manifest?.complete),
-        reason: null,
-      };
-    }
-
-    try {
-      const result = await this.consumeStream(response.stream, segment);
-      if (this.cancelled) {
+      const result = await this.consumeWithSlotRetry(segment);
+      if (this.cancelled || this.generation !== generation) {
         this.recordPass(segment, 'cancelled', null);
         return {
           outcome: 'cancelled',
@@ -407,17 +369,22 @@ export class ThumbnailIndexService {
   }
 
   /**
-   * Stop the active pass before a recorded-playback download opens. The
+   * Stop the active pass before a recorded stream opens. Resolves once the
+   * ffmpeg process has exited, so the caller does not open a second recorded
+   * `tracks` session while the first is still registered on the device. The
    * partial manifest stays on disk and the scheduler retries it later.
    */
-  cancel(): void {
+  async cancel(): Promise<void> {
+    const child = this.activeChild;
+    const closed = this.activeClosed;
     this.generation += 1;
     this.cancelled = true;
-    this.activeChild?.kill();
-    this.activeStream?.destroy();
-    this.activeStream = null;
-    this.activeChild = null;
     this.clearActive();
+    if (!child) return;
+    child.kill();
+    if (closed) {
+      await Promise.race([closed, new Promise((resolve) => setTimeout(resolve, 2_000))]);
+    }
   }
 
   /** Remember how a pass ended so the Scheduled tasks page can explain it. */
@@ -445,8 +412,8 @@ export class ThumbnailIndexService {
   private clearActive(): void {
     this.activeKey = null;
     this.activeSegment = null;
-    this.activeStream = null;
     this.activeChild = null;
+    this.activeClosed = null;
   }
 
   /** Start counting a new pass: wall clock, bytes, and frame writes. */
@@ -522,19 +489,49 @@ export class ThumbnailIndexService {
     }
   }
 
+  /**
+   * A preempting consumer (playback, export, snapshot) may still be closing its
+   * recorded session when this pass starts. The device answers `453` until that
+   * session is gone, so retry within a bounded window instead of failing and
+   * backing off for a minute.
+   */
+  private async consumeWithSlotRetry(
+    segment: ThumbnailSegment,
+  ): Promise<{ frames: number; complete: boolean }> {
+    const deadline = Date.now() + 30_000;
+    for (;;) {
+      try {
+        return await this.consumeStream(segment);
+      } catch (error) {
+        if (
+          this.cancelled ||
+          this.activeKey !== keyFor(segment) ||
+          !isRecordedSlotBusy(error instanceof Error ? error.message : String(error)) ||
+          Date.now() >= deadline
+        ) {
+          throw error;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 1_000));
+      }
+    }
+  }
+
   private async consumeStream(
-    stream: Readable,
     segment: ThumbnailSegment,
   ): Promise<{ frames: number; complete: boolean }> {
     const dir = this.segmentDir(segment);
     await mkdir(dir, { recursive: true });
     const existing = await this.readManifest(segment);
     if (this.activeKey !== keyFor(segment)) {
-      stream.destroy();
       return { frames: existing?.frames.length ?? 0, complete: Boolean(existing?.complete) };
     }
 
-    this.activeStream = stream;
+    const source = playbackSourceFor(this.config, {
+      channel: segment.channel,
+      start: segment.segmentStart,
+      end: segment.segmentEnd,
+      ...(segment.playbackUri ? { playbackUri: segment.playbackUri } : {}),
+    });
     const child = this.spawnImpl(
       this.ffmpegPath,
       [
@@ -542,13 +539,19 @@ export class ThumbnailIndexService {
         '-nostdin',
         '-loglevel',
         'info',
-        '-f',
-        'mpeg',
+        '-analyzeduration',
+        '10000000',
+        '-probesize',
+        '10000000',
+        '-rtsp_transport',
+        'tcp',
+        '-timeout',
+        '30000000',
         '-skip_frame',
         'nokey',
         '-an',
         '-i',
-        'pipe:0',
+        source,
         '-vf',
         `select='eq(pict_type,I)',fps=1/${THUMBNAIL_INTERVAL_SECONDS},scale=${THUMBNAIL_WIDTH}:-2,showinfo`,
         '-fps_mode',
@@ -559,9 +562,14 @@ export class ThumbnailIndexService {
         'mjpeg',
         'pipe:1',
       ],
-      { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true },
+      { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true },
     );
     this.activeChild = child;
+
+    let resolveClosed!: () => void;
+    this.activeClosed = new Promise<void>((resolve) => {
+      resolveClosed = resolve;
+    });
 
     let jpegBuffer: Buffer = Buffer.alloc(0);
     let stderr = '';
@@ -618,6 +626,11 @@ export class ThumbnailIndexService {
     };
 
     child.stdout?.on('data', (chunk: Buffer) => {
+      if (this.activeKey === keyFor(segment)) {
+        this.activeOpening = false;
+        this.activeBytesRead += chunk.length;
+        this.activeLastDataAtMs = this.now();
+      }
       jpegBuffer = Buffer.concat([jpegBuffer, chunk]);
       drainFrames(false);
     });
@@ -638,29 +651,13 @@ export class ThumbnailIndexService {
     });
 
     const finished = new Promise<void>((resolve) => {
-      child.on('close', () => resolve());
-      child.on('error', () => resolve());
+      const done = () => {
+        resolve();
+        resolveClosed();
+      };
+      child.on('close', done);
+      child.on('error', done);
     });
-
-    stream.on('data', (chunk: Buffer) => {
-      if (this.activeKey !== keyFor(segment)) return;
-      this.activeBytesRead += chunk.length;
-      this.activeLastDataAtMs = this.now();
-    });
-    stream.pipe(child.stdin!);
-    stream.on('error', () => undefined);
-    child.stdin?.on('error', () => undefined);
-    // A destroyed download emits `close` without `end`, which never reaches
-    // `pipe`. Without this, ffmpeg waits on stdin forever.
-    let inputEnded = false;
-    const endInput = () => {
-      if (inputEnded) return;
-      inputEnded = true;
-      const stdin = child.stdin;
-      if (stdin && !stdin.destroyed) stdin.end();
-    };
-    stream.on('end', endInput);
-    stream.on('close', endInput);
 
     await finished;
     // Fall back to the segment clock for any frame whose showinfo line never
@@ -670,7 +667,6 @@ export class ThumbnailIndexService {
       const tail = redactRtsp(stderr.trim().split(/\r?\n/).slice(-2).join(' '));
       throw new Error(`thumbnail pass produced no frames${tail ? `: ${tail}` : ''}`);
     }
-    stream.unpipe(child.stdin!);
     await writeQueue;
     // A cancelled pass ends early; only a pass that reached the end of the
     // segment is complete, and only when it also covers the start.
@@ -812,7 +808,7 @@ export interface Thumbnails {
   progress(segment: ThumbnailSegment): Promise<ThumbnailProgress>;
   queue(): Promise<ThumbnailQueueSnapshot>;
   nearest(segment: ThumbnailSegment, atMs: number): Promise<ThumbnailHit | null>;
-  cancel(): void;
+  cancel(): Promise<void>;
   prune(deviceNowMs?: number | null): Promise<void>;
   reconcile(): Promise<void>;
   stats(): Promise<{ segments: number; bytes: number }>;
@@ -855,8 +851,8 @@ function diagnose(input: {
   if (active.opening && active.elapsedMs >= OPEN_STALL_MS) {
     return {
       stalled: true,
-      reason: 'download-opening',
-      detail: `The device has not answered the download request for ${seconds(active.elapsedMs)}.`,
+      reason: 'opening',
+      detail: `The device has not answered the preview stream request for ${seconds(active.elapsedMs)}.`,
     };
   }
   if (!active.opening) {
@@ -864,8 +860,8 @@ function diagnose(input: {
     if (silent >= DATA_STALL_MS) {
       return {
         stalled: true,
-        reason: 'download-silent',
-        detail: `No download bytes for ${seconds(silent)}; the device stream looks stopped.`,
+        reason: 'silent',
+        detail: `No preview data for ${seconds(silent)}; the device stream looks stopped.`,
       };
     }
     const sinceFrame = active.sinceLastFrameMs ?? active.elapsedMs;

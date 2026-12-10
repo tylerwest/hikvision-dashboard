@@ -69,8 +69,7 @@ function scheduler(
         ],
       }),
     },
-    liveStreams: async () => [],
-    playbackBusy: () => false,
+    recordedBusy: () => false,
     deviceTime: async () => '2026-12-09T12:00:00Z',
     now: () => NOW,
     pollMs: 60_000,
@@ -132,95 +131,32 @@ describe('ThumbnailScheduler', () => {
     expect(calls).toEqual(['2026-12-09T21:25:32Z']);
   });
 
-  it('pauses for live view and resumes when the last viewer leaves', async () => {
-    let live = true;
+  it('runs alongside live view: no live state gates a pass', async () => {
     const thumbnails = stubThumbnails();
-    const task = scheduler(thumbnails, {
-      liveStreams: async () => (live ? ['ch1_main', 'ch1_sub'] : []),
-    });
+    const task = scheduler(thumbnails);
     schedulers.push(task);
 
     await task.tick();
-    await new Promise((resolve) => setTimeout(resolve, 30));
-    expect(thumbnails.index).not.toHaveBeenCalled();
-    await expect(task.snapshot()).resolves.toMatchObject({
-      state: 'live',
-      queueCount: 2,
-      liveView: { active: true, channels: 2 },
-    });
-
-    live = false;
-    task.kick();
     await waitFor(
-      () => vi.mocked(thumbnails.index).mock.calls.length >= 1,
-      'resume after live view',
+      () => vi.mocked(thumbnails.index).mock.calls.length === 2,
+      'passes with no live gating',
     );
+    const snapshot = await task.snapshot();
+    expect(snapshot).not.toHaveProperty('liveView');
+    expect(snapshot.state).not.toBe('live');
+    expect(snapshot.recordedActive).toBe(false);
   });
 
-  it('pauses for an announced live viewer before go2rtc connects', async () => {
-    let viewers = 1;
-    const thumbnails = stubThumbnails();
-    const task = scheduler(thumbnails, { liveViewers: () => viewers });
-    schedulers.push(task);
-
-    await task.tick();
-    await new Promise((resolve) => setTimeout(resolve, 30));
-    expect(thumbnails.index).not.toHaveBeenCalled();
-    await expect(task.snapshot()).resolves.toMatchObject({
-      state: 'live',
-      liveView: { active: true, channels: 1 },
-    });
-
-    viewers = 0;
-    task.kick();
-    await waitFor(
-      () => vi.mocked(thumbnails.index).mock.calls.length >= 1,
-      'resume after the announced viewer',
-    );
-  });
-
-  it('cancels the active pass when live view starts', async () => {
-    let live = false;
-    let release: (() => void) | undefined;
-    const thumbnails = stubThumbnails({
-      index: vi.fn(
-        () =>
-          new Promise((resolve) => {
-            release = () =>
-              resolve({ outcome: 'cancelled', frames: 0, complete: false, reason: null });
-          }),
-      ),
-    });
-    const task = scheduler(thumbnails, {
-      liveStreams: async () => (live ? ['ch1_main'] : []),
-    });
-    schedulers.push(task);
-
-    await task.tick();
-    await waitFor(() => release !== undefined, 'the active pass');
-    live = true;
-    task.kick();
-    await waitFor(() => vi.mocked(thumbnails.cancel).mock.calls.length > 0, 'live cancellation');
-    await expect(task.snapshot()).resolves.toMatchObject({
-      state: 'live',
-      liveView: { active: true, channels: 1 },
-    });
-
-    release?.();
-    await new Promise((resolve) => setTimeout(resolve, 30));
-    expect(thumbnails.cancel).toHaveBeenCalledTimes(1);
-  });
-
-  it('pauses while recorded playback holds the device', async () => {
+  it('pauses while the recorded slot is busy and resumes on kick', async () => {
     const thumbnails = stubThumbnails();
     let busy = true;
-    const task = scheduler(thumbnails, { playbackBusy: () => busy });
+    const task = scheduler(thumbnails, { recordedBusy: () => busy });
     schedulers.push(task);
 
     await task.tick();
     await new Promise((resolve) => setTimeout(resolve, 30));
     expect(thumbnails.index).not.toHaveBeenCalled();
-    await expect(task.snapshot()).resolves.toMatchObject({ state: 'paused', playbackActive: true });
+    await expect(task.snapshot()).resolves.toMatchObject({ state: 'paused', recordedActive: true });
 
     expect((await task.snapshot()).queueCount).toBe(2);
     busy = false;
@@ -285,7 +221,7 @@ describe('scheduled task route', () => {
   it('serves the current queue snapshot without caching', async () => {
     const snapshot = {
       name: 'Timeline previews',
-      state: 'live' as const,
+      state: 'working' as const,
       active: null,
       queue: [
         { channel: 1, segmentStart: '2026-12-09T10:00:00Z', segmentEnd: '2026-12-09T10:10:00Z' },
@@ -293,8 +229,7 @@ describe('scheduled task route', () => {
       queueCount: 1,
       lastPass: null,
       diagnosis: { stalled: false, reason: null, detail: null },
-      liveView: { active: true, channels: 1 },
-      playbackActive: false,
+      recordedActive: false,
       held: false,
       retentionDays: 5,
       storageBytes: 0,

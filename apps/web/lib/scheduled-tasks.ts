@@ -2,8 +2,7 @@
 
 import { apiFetch } from './api';
 
-export type ScheduledTaskState =
-  'idle' | 'working' | 'live' | 'paused' | 'held' | 'retrying' | 'stalled';
+export type ScheduledTaskState = 'idle' | 'working' | 'paused' | 'held' | 'retrying' | 'stalled';
 
 export interface ScheduledTaskSegment {
   channel: number;
@@ -45,11 +44,10 @@ export interface ScheduledTasksDocument {
   lastPass: ScheduledTaskLastPass | null;
   diagnosis: {
     stalled: boolean;
-    reason: 'download-opening' | 'download-silent' | 'no-frames' | null;
+    reason: 'opening' | 'silent' | 'no-frames' | null;
     detail: string | null;
   };
-  liveView: { active: boolean; channels: number };
-  playbackActive: boolean;
+  recordedActive: boolean;
   /** True when the operator paused previews from this page. */
   held: boolean;
   retentionDays: number;
@@ -73,8 +71,6 @@ export function scheduledTaskStateLabel(state: ScheduledTaskState): string {
   switch (state) {
     case 'working':
       return 'Working';
-    case 'live':
-      return 'Paused for live view';
     case 'paused':
       return 'Paused for playback';
     case 'held':

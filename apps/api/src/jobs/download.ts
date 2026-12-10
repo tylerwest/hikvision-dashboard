@@ -25,8 +25,8 @@ export interface SegmentDownloader {
 
 /**
  * Downloads a recorded segment through `ContentMgmt/download`, which returns the
- * device's `IMKH` container. This is the fallback when RTSP playback rejects the
- * Digest handshake on this firmware; ffmpeg can demux `IMKH` as MPEG.
+ * device's `IMKH` container. Export fallback when the RTSP export fails;
+ * ffmpeg can demux `IMKH` as MPEG.
  */
 export class IsapiSegmentDownloader implements SegmentDownloader {
   private readonly client: SegmentDownloadClient;

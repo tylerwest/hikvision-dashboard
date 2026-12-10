@@ -31,13 +31,12 @@ export function registerPlaybackRoutes(
       return reply.send(session);
     } catch (error) {
       if (error instanceof PlaybackError) {
-        const status =
-          error.code === 'register_failed' ? 502 : error.code === 'capacity_reached' ? 409 : 400;
+        const status = error.code === 'capacity_reached' ? 409 : 400;
         request.log.warn({ code: error.code }, 'playback source rejected');
         return reply.code(status).send({ error: error.code });
       }
       request.log.warn({ reason: 'unexpected playback failure' }, 'playback source failed');
-      return reply.code(502).send({ error: 'register_failed' });
+      return reply.code(502).send({ error: 'playback_failed' });
     }
   });
 

@@ -1,6 +1,17 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { stat, unlink } from 'node:fs/promises';
-import { redactRtsp } from '../lib/playback.js';
+import { isRecordedSlotBusy, redactRtsp } from '../lib/playback.js';
+
+/** Longest to keep retrying a recorded `tracks` open while the slot clears. */
+const SLOT_WAIT_MS = 30_000;
+/** Gap between slot-retry attempts. */
+const SLOT_RETRY_MS = 1_000;
+
+const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
 
 export interface ExportProgress {
   percent: number;
@@ -62,11 +73,11 @@ export class FfmpegExportRunner implements ExportRunner {
 
   async run(options: ExportRunOptions): Promise<{ bytes: number }> {
     try {
-      await this.runAttempt(options, 'copy');
+      await this.runAttemptWithSlotRetry(options, 'copy');
     } catch (error) {
       if (error instanceof ExportCanceledError) throw error;
       await safeUnlink(options.outputPath);
-      await this.runAttempt(options, 'transcode');
+      await this.runAttemptWithSlotRetry(options, 'transcode');
     }
 
     const info = await stat(options.outputPath);
@@ -78,18 +89,52 @@ export class FfmpegExportRunner implements ExportRunner {
     return { bytes: info.size };
   }
 
+  /**
+   * Retry only while the single recorded `tracks` slot is still clearing after
+   * a preempted pass. Any other failure returns immediately so the real
+   * copy-to-transcode fallback still runs.
+   */
+  private async runAttemptWithSlotRetry(
+    options: ExportRunOptions,
+    mode: 'copy' | 'transcode',
+  ): Promise<void> {
+    const deadline = Date.now() + SLOT_WAIT_MS;
+    for (;;) {
+      try {
+        await this.runAttempt(options, mode);
+        return;
+      } catch (error) {
+        if (
+          error instanceof ExportCanceledError ||
+          options.signal?.aborted ||
+          !isRecordedSlotBusy(messageOf(error)) ||
+          Date.now() >= deadline
+        ) {
+          throw error;
+        }
+        await delay(SLOT_RETRY_MS);
+      }
+    }
+  }
+
   private runAttempt(options: ExportRunOptions, mode: 'copy' | 'transcode'): Promise<void> {
     const duration = Math.max(0.1, options.durationSeconds);
     const args = ['-hide_banner', '-nostdin', '-y'];
     if (options.input !== 'file') {
-      args.push('-rtsp_transport', 'tcp', '-rw_timeout', '30000000');
+      args.push('-rtsp_transport', 'tcp', '-timeout', '30000000');
     }
     args.push('-i', options.source, '-t', duration.toFixed(3));
+    if (options.input !== 'file') {
+      // Recorded RTSP advertises an audio track with no usable codec;
+      // mapping video only keeps copy/transcode from failing on it.
+      args.push('-map', '0:v:0');
+    }
 
     if (mode === 'copy') {
       args.push('-c', 'copy');
     } else {
-      args.push('-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-c:a', 'aac');
+      args.push('-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23');
+      if (options.input === 'file') args.push('-c:a', 'aac');
     }
     args.push('-movflags', '+faststart', '-progress', 'pipe:1', '-nostats', options.outputPath);
 
@@ -170,11 +215,26 @@ export class FfmpegFrameExtractor implements FrameExtractor {
     this.ffmpegPath = options.ffmpegPath;
   }
 
-  extract(options: FrameExtractOptions): Promise<Buffer> {
-    const timeoutMs = options.timeoutMs ?? 30_000;
+  async extract(options: FrameExtractOptions): Promise<Buffer> {
+    const deadline = Date.now() + (options.timeoutMs ?? 30_000);
+    for (;;) {
+      try {
+        return await this.extractOnce(options, Math.max(1_000, deadline - Date.now()));
+      } catch (error) {
+        if (!isRecordedSlotBusy(messageOf(error)) || Date.now() >= deadline) throw error;
+        await delay(SLOT_RETRY_MS);
+      }
+    }
+  }
+
+  private extractOnce(options: FrameExtractOptions, timeoutMs: number): Promise<Buffer> {
     const args = [
       '-hide_banner',
       '-nostdin',
+      '-analyzeduration',
+      '10000000',
+      '-probesize',
+      '10000000',
       '-rtsp_transport',
       'tcp',
       '-i',

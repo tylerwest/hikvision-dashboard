@@ -92,18 +92,32 @@ describeLive('live device integration', () => {
     expect(Number.isNaN(deviceTime.getTime())).toBe(false);
 
     const recordings = new RecordingsService({ client });
-    // The loop recorder rotates and the clock drifts, so the current device
-    // month can briefly have no recordings. Walk back a few months until a
-    // populated archive is found instead of failing on the rotation boundary.
-    let year = deviceTime.getUTCFullYear();
-    let month = deviceTime.getUTCMonth() + 1;
-    let days = await recordings.days(1, year, month);
-    for (let attempt = 0; attempt < 4 && days.days.length === 0; attempt += 1) {
-      month -= 1;
-      if (month === 0) {
-        month = 12;
-        year -= 1;
+    // The loop recorder rotates and the clock can reset on a power cycle, so
+    // walk back from the device month and, if that archive is empty (clock at
+    // 1970), fall back to the host's current month instead of failing.
+    const hostNow = new Date();
+    const candidates: Array<[number, number]> = [];
+    {
+      let candidateYear = deviceTime.getUTCFullYear();
+      let candidateMonth = deviceTime.getUTCMonth() + 1;
+      for (let step = 0; step < 4; step += 1) {
+        candidates.push([candidateYear, candidateMonth]);
+        candidateMonth -= 1;
+        if (candidateMonth === 0) {
+          candidateMonth = 12;
+          candidateYear -= 1;
+        }
       }
+    }
+    candidates.push([hostNow.getUTCFullYear(), hostNow.getUTCMonth() + 1]);
+
+    let year = candidates[0]![0];
+    let month = candidates[0]![1];
+    let days = await recordings.days(1, year, month);
+    for (const [candidateYear, candidateMonth] of candidates) {
+      if (days.days.length > 0) break;
+      year = candidateYear;
+      month = candidateMonth;
       days = await recordings.days(1, year, month);
     }
     expect(days.recordType).toBe('time');

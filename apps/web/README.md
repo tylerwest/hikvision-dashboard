@@ -7,8 +7,8 @@ download), the read-only system pages (system, time, network, storage, channels,
 users), the editors and audit log, and the Events page. Live
 video uses WebRTC/WHEP first, then MSE, then HLS (`hls.js`), with snapshots,
 fullscreen, reconnect, and idle teardown. Recorded playback uses the API's
-IMKH-to-MSE bridge because the NVR rejects recorded RTSP with `401`; exports use
-the same IMKH fallback. System pages render live device data behind a shared warning
+MSE bridge over recorded RTSP; exports use the same RTSP source first, with
+the device download as fallback. System pages render live device data behind a shared warning
 banner, and the app ships a PWA manifest plus an offline shell.
 
 ## Deployment model
@@ -81,8 +81,12 @@ the Fastify service so cookies and CSRF stay same-origin:
   placeholders, and focus state.
 - `components/live/video-tile.tsx` — transport player, focus, fullscreen,
   snapshot, stop/retry, and status overlays.
-- `hooks/use-live-player.ts` — WebRTC → MSE → HLS selection, last-working
+- `hooks/use-live-player.ts` - WebRTC → MSE → HLS selection, last-working
   transport remembered per browser, and 1/2/4/8/16/30 s reconnect backoff.
+  A live tile whose playhead stops advancing for 10 s reconnects through the
+  same backoff, and the first healthy health poll after a degraded one retries
+  every tile that had exhausted it. This is what makes an NVR reboot a
+  non-event: the tile freezes for a few seconds instead of claiming Live.
 - Firefox fails WebRTC ICE on this host and plays through MSE; stopping an MSE
   tile aborts its fetch so go2rtc releases the producer.
 - `hooks/use-visible.ts` — releases a source after 30 s hidden or offscreen.
@@ -210,15 +214,15 @@ second timer.
   device-clock window so archive timestamps align. Rows are de-duplicated by
   playback URI.
 - `/playback` is one player and one recording at a time. The device's current day
-  is selected on first load and its newest segment is selected, but the device
-  download waits for Play so timeline previews stay fast. If that day has no
+  is selected on first load and its newest segment is selected, but the playback
+  stream waits for Play so timeline previews stay fast. If that day has no
   footage, the newest recorded day in the month is selected. Event links carry
   `channel`, `start`, `end`, and `autoplay=1` and open the exact segment. The
   Latest jump searches back up to 12 months and shows an explicit empty-archive
   action when nothing is found. Segments are filtered to the selected day and
   listed newest first; each row can
-  download the whole segment, which stops the player first because the recorder
-  rejects a download while a playback stream is open. Clicking the timeline seeks
+  save the whole segment, which stops the player first because the device allows
+  one recorded stream at a time. Clicking the timeline seeks
   to that time; dragging shows the playhead timestamp so the user can release at
   the time they want. Hovering or dragging also shows a preview card from the
   server's background index; the card's clock is the frame's own source time,
@@ -228,8 +232,8 @@ second timer.
   buffer so a long segment does not restart the player when the browser quota is
   reached.
 - `/system/tasks` shows the **Timeline previews** background task: the active
-  segment and progress, waiting queue, last result, live-view pause, playback
-  pause, and retention/storage summary. It polls while open and can pause or
+  segment and progress, waiting queue, last result, recorded-consumer pause,
+  and retention/storage summary. It polls while open and can pause or
   resume the task.
 - `public/manifest.webmanifest` and `public/sw.js` provide the installable PWA.
   The worker precaches the shell and excludes every `/api/` and `/ws/` request,
@@ -321,16 +325,17 @@ REQUIRE_LIVE=1 pnpm --filter web test
 On PowerShell: `$env:REQUIRE_LIVE='1'; pnpm --filter web test`.
 
 `test/live-behavior.spec.ts` covers the grid, stop/start, idle
-teardown, reconnect backoff, snapshot error handling, and the health strip with
-a mocked media stack.
+teardown, reconnect backoff, frozen-stream recovery, reattach after device
+recovery, snapshot error handling, and the health strip with a mocked media
+stack.
 
 The playback suite (`test/playback.spec.ts`) mocks the recording, playback, and
 export APIs plus the media transport. It covers the calendar month view and
 recording-day marks, the timeline's segments/gaps and click/drag/wheel seek,
 play/pause, frame step, rate selection, snapshot download, and export job
 polling and download. The player prefers a session `mediaPath` (fragmented MP4
-over MSE from `GET /api/playback/:stream/media`) because recorded RTSP returns
-`401` on the reference firmware; the mocked suite exercises the mocked WebRTC
+over MSE from `GET /api/playback/:stream/media`, remuxed by the API from
+recorded RTSP); the mocked suite exercises the mocked WebRTC
 transport, so the direct-MSE branch is covered by the live suite instead.
 
 `test/live-playback.spec.ts` is the live counterpart (Chromium only). It derives

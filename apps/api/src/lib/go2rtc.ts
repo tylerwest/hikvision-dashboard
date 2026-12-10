@@ -75,23 +75,6 @@ export class Go2RtcClient {
     return isRecord(payload) ? (payload as Record<string, Go2RtcStreamInfo>) : {};
   }
 
-  /**
-   * Managed live-view streams that currently have a consumer. The browser
-   * connects to go2rtc directly, so this is the only API-side signal that a
-   * user is watching live video. A failed probe reports no viewers rather than
-   * blocking the caller forever.
-   */
-  async activeLiveStreams(): Promise<string[]> {
-    try {
-      const streams = await this.listStreams();
-      return Object.entries(streams)
-        .filter(([name, info]) => /^ch\d+_(main|sub)$/.test(name) && hasConsumer(info))
-        .map(([name]) => name);
-    } catch {
-      return [];
-    }
-  }
-
   async registerStream(name: string, source: string): Promise<void> {
     const query = new URLSearchParams({ name, src: source });
     const response = await this.request(`/api/streams?${query.toString()}`, 'PUT');
@@ -108,6 +91,39 @@ export class Go2RtcClient {
       throw new Go2RtcError('delete_stream', response.status, name);
     }
     this.logger?.debug({ stream: name }, 'go2rtc stream removed');
+  }
+
+  /**
+   * Drop and re-register managed sources so go2rtc opens fresh connections.
+   *
+   * go2rtc can hold a producer socket open across an NVR reboot: the consumer
+   * stays attached to a producer that will never receive another packet, so
+   * every viewer shows a frozen frame and no error. Removing the source closes
+   * that producer; the caller then syncs it back.
+   */
+  async restartStreams(
+    desired: Record<string, string>,
+    options: Go2RtcSyncOptions = {},
+  ): Promise<Go2RtcSyncResult> {
+    const managedPattern = options.managedPattern ?? /^ch\d+_(main|sub)$/;
+    const existing = await this.listStreams();
+    const added: string[] = [];
+    const removed: string[] = [];
+
+    // Only cycle the names the device reports right now. A channel that is
+    // still waking up after the reboot is left registered: pruning here would
+    // blank it until the next full sync.
+    for (const [name, source] of Object.entries(desired)) {
+      if (!managedPattern.test(name)) continue;
+      if (name in existing) {
+        await this.deleteStream(name);
+        removed.push(name);
+      }
+      await this.registerStream(name, source);
+      added.push(name);
+    }
+
+    return { added, removed, existing: Object.keys(existing) };
   }
 
   /**
@@ -130,11 +146,18 @@ export class Go2RtcClient {
       added.push(name);
     }
 
+    // An empty desired set means the channel list was empty or the device was
+    // unreachable at startup, not that every camera disappeared. Removing the
+    // managed streams here would blank live view until the next successful
+    // sync, so keep them; the following non-empty sync prunes genuinely gone
+    // channels.
     const removed: string[] = [];
-    for (const name of Object.keys(existing)) {
-      if (desiredNames.has(name) || !managedPattern.test(name)) continue;
-      await this.deleteStream(name);
-      removed.push(name);
+    if (desiredNames.size > 0) {
+      for (const name of Object.keys(existing)) {
+        if (desiredNames.has(name) || !managedPattern.test(name)) continue;
+        await this.deleteStream(name);
+        removed.push(name);
+      }
     }
 
     const result = { added, removed, existing: Object.keys(existing) };
@@ -178,8 +201,4 @@ export function rtspUrl(config: AppConfig, streamId: number): string {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function hasConsumer(info: Go2RtcStreamInfo): boolean {
-  return Array.isArray(info.consumers) && info.consumers.length > 0;
 }

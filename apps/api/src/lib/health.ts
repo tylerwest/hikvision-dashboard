@@ -64,6 +64,12 @@ export interface HealthServiceOptions {
   now?: () => number;
   /** Cheap go2rtc reachability probe; omitted in unit tests that do not care. */
   mediaCheck?: () => Promise<boolean>;
+  /**
+   * Called once when a build follows a degraded one. A rebooted NVR leaves
+   * stale media producers behind, so the caller rebuilds the live streams here
+   * instead of waiting for the next scheduled sync.
+   */
+  onRecovered?: (document: HealthDocument) => void;
 }
 
 const FETCHES = [
@@ -81,15 +87,19 @@ export class HealthService {
   private readonly ttlMs: number;
   private readonly now: () => number;
   private readonly mediaCheck: (() => Promise<boolean>) | undefined;
+  private readonly onRecovered: ((document: HealthDocument) => void) | undefined;
   private cached: HealthDocument | undefined;
   private cachedAt = 0;
   private inflight: Promise<HealthDocument> | undefined;
+  /** Undefined until the first build, so boot is not treated as a recovery. */
+  private wasDegraded: boolean | undefined;
 
   constructor(client: HealthClient, options: HealthServiceOptions = {}) {
     this.client = client;
     this.ttlMs = options.ttlMs ?? 10_000;
     this.now = options.now ?? Date.now;
     this.mediaCheck = options.mediaCheck;
+    this.onRecovered = options.onRecovered;
   }
 
   async get(): Promise<HealthDocument> {
@@ -103,6 +113,10 @@ export class HealthService {
 
     this.inflight = this.build(now)
       .then((document) => {
+        if (this.wasDegraded === true && !document.degraded) {
+          this.onRecovered?.(document);
+        }
+        this.wasDegraded = document.degraded;
         this.cached = document;
         this.cachedAt = this.now();
         return document;

@@ -34,6 +34,8 @@ export class LiveStreamsService {
   private syncing: Promise<Go2RtcSyncResult> | undefined;
   private active = false;
   private failures = 0;
+  /** True when the last sync had no online channels, so it may be transient. */
+  private desiredEmpty = false;
 
   constructor(options: LiveStreamsServiceOptions) {
     this.channels = options.channels;
@@ -50,6 +52,30 @@ export class LiveStreamsService {
       this.syncing = undefined;
     });
     return this.syncing;
+  }
+
+  /**
+   * Rebuild the managed sources after the device comes back. A rebooted NVR
+   * leaves go2rtc holding a dead producer socket, so a plain sync (which only
+   * adds missing names) would leave every tile frozen forever.
+   */
+  async reconnect(reason = 'device recovered'): Promise<void> {
+    try {
+      const channels = await this.channels.list();
+      const desired = desiredStreams(channels, this.config);
+      if (Object.keys(desired).length === 0) return;
+      this.desiredEmpty = false;
+      const result = await this.go2rtc.restartStreams(desired);
+      this.failures = 0;
+      this.logger?.info(
+        { reason, added: result.added.length, removed: result.removed.length },
+        'live streams rebuilt',
+      );
+    } catch (error: unknown) {
+      // The periodic loop keeps retrying; a failed rebuild must never throw
+      // into the health request that triggered it.
+      this.logger?.warn({ reason: reasonOf(error) }, 'live stream rebuild failed');
+    }
   }
 
   /**
@@ -82,6 +108,19 @@ export class LiveStreamsService {
   private async attempt(intervalMs: number): Promise<void> {
     try {
       await this.sync();
+      if (this.desiredEmpty) {
+        // A cold NVR or a failed channel read yields nothing to register. Retry
+        // on the short backoff rather than waiting a full interval, otherwise
+        // live view stays blank until the next steady tick.
+        this.failures += 1;
+        const delay = Math.min(
+          this.retryMaxMs,
+          this.retryBaseMs * 2 ** Math.min(this.failures - 1, 16),
+        );
+        this.logger?.debug({ retryInMs: delay }, 'no live channels yet; retrying');
+        if (this.active) this.schedule(delay, intervalMs);
+        return;
+      }
       this.failures = 0;
       if (this.active) this.schedule(intervalMs, intervalMs);
     } catch (error: unknown) {
@@ -100,7 +139,9 @@ export class LiveStreamsService {
 
   private async runSync(): Promise<Go2RtcSyncResult> {
     const channels = await this.channels.list();
-    return this.go2rtc.syncStreams(desiredStreams(channels, this.config));
+    const desired = desiredStreams(channels, this.config);
+    this.desiredEmpty = Object.keys(desired).length === 0;
+    return this.go2rtc.syncStreams(desired);
   }
 }
 

@@ -13,6 +13,8 @@ export interface VideoTileProps {
   focused: boolean;
   /** False when a 1×1 layout has another focused channel in the slot. */
   slotVisible: boolean;
+  /** Increments when the device recovers; the tile reattaches without a click. */
+  recoveryKey?: number;
   onFocus: () => void;
   onToast: (message: string, tone: 'error' | 'info') => void;
 }
@@ -22,6 +24,7 @@ export function VideoTile({
   media,
   focused,
   slotVisible,
+  recoveryKey = 0,
   onFocus,
   onToast,
 }: VideoTileProps) {
@@ -41,6 +44,16 @@ export function VideoTile({
     enabled: !stopped && active && slotVisible,
     onError: (message) => onToast(`${channel.name}: ${message}`, 'error'),
   });
+
+  // After the device comes back, attach again even if the tile had already
+  // exhausted its reconnect budget and was waiting for a manual Retry.
+  const seenRecoveryKey = useRef(recoveryKey);
+  const retry = player.retry;
+  useEffect(() => {
+    if (recoveryKey === seenRecoveryKey.current) return;
+    seenRecoveryKey.current = recoveryKey;
+    if (!stopped) retry();
+  }, [recoveryKey, stopped, retry]);
 
   useEffect(() => {
     const onFullscreenChange = () => {
@@ -160,7 +173,7 @@ export function VideoTile({
           ) : player.state === 'error' ? (
             <>
               <p className="tile-overlay-title">Stream unavailable</p>
-              <p className="muted small">Check the media server, then retry the tile.</p>
+              <p className="muted small">The device or media server is not answering.</p>
               <button type="button" className="button primary" onClick={player.retry}>
                 Retry
               </button>
