@@ -19,10 +19,8 @@ const OPEN_STALL_MS = 20_000;
 const DATA_STALL_MS = 25_000;
 /** Bytes are arriving but no frame is stored for this long. */
 const FRAME_STALL_MS = 45_000;
-/** A queued request waiting this long while the device is free is orphaned. */
-const PENDING_STALL_MS = 15_000;
-/** Skipped frames kept in memory so a later, earlier hover can still be written. */
-const MAX_DEFERRED_FRAMES = 720;
+/** Ignore age pruning if the device clock is this far from the newest manifest. */
+const CLOCK_TRUST_MS = 30 * 86_400_000;
 
 export interface ThumbnailSegment {
   channel: number;
@@ -51,7 +49,7 @@ export interface ThumbnailManifest {
   frames: ThumbnailFrame[];
 }
 
-export type ThumbnailState = 'missing' | 'indexing' | 'partial' | 'complete' | 'busy' | 'error';
+export type ThumbnailState = 'missing' | 'indexing' | 'partial' | 'complete' | 'error';
 
 export interface ThumbnailProgress {
   state: ThumbnailState;
@@ -66,7 +64,15 @@ export interface ThumbnailHit {
 }
 
 export type ThumbnailPassOutcome =
-  'complete' | 'partial' | 'cancelled' | 'preempted' | 'error' | 'no-frames';
+  'complete' | 'partial' | 'cancelled' | 'busy' | 'error' | 'no-frames';
+
+export interface ThumbnailPassResult {
+  outcome: ThumbnailPassOutcome;
+  frames: number;
+  complete: boolean;
+  /** Redacted one-line failure reason, when the pass errored. */
+  reason: string | null;
+}
 
 /** How the last pass ended, kept so a stuck slot has a visible cause. */
 export interface ThumbnailLastPass {
@@ -83,20 +89,14 @@ export interface ThumbnailLastPass {
   bytesRead: number;
 }
 
-export interface ThumbnailQueueEntry {
+export interface ThumbnailActivePass {
   channel: number;
   segmentStart: string;
   segmentEnd: string;
-  /** Hovered time the pass writes next, when the pointer set one. */
-  priorityAt: string | null;
   /** Frames written so far for this segment. */
   frames: number;
   /** Frames the whole segment yields at this interval. */
   expectedFrames: number;
-  /** Frames read before the hovered slot and held until it is reached. */
-  deferredFrames: number;
-  /** True when the pass reads a tee of the playback download. */
-  tee: boolean;
   /** True until the device download request returns. */
   opening: boolean;
   /** True when the stored manifest covers the whole segment. */
@@ -115,17 +115,7 @@ export interface ThumbnailQueueEntry {
   sinceLastFrameMs: number | null;
 }
 
-export interface ThumbnailQueuePending {
-  channel: number;
-  segmentStart: string;
-  segmentEnd: string;
-  at: string | null;
-  /** Milliseconds this request has waited for the device. */
-  waitingMs: number;
-}
-
-export type ThumbnailStallReason =
-  'download-opening' | 'download-silent' | 'no-frames' | 'tee-idle' | 'pending-orphaned';
+export type ThumbnailStallReason = 'download-opening' | 'download-silent' | 'no-frames';
 
 export interface ThumbnailDiagnosis {
   stalled: boolean;
@@ -134,14 +124,12 @@ export interface ThumbnailDiagnosis {
   detail: string | null;
 }
 
-/** Developer view of the single render slot and the request waiting behind it. */
+/** Read-only view of the one background pass. */
 export interface ThumbnailQueueSnapshot {
-  active: ThumbnailQueueEntry | null;
-  pending: ThumbnailQueuePending | null;
+  active: ThumbnailActivePass | null;
   lastPass: ThumbnailLastPass | null;
   diagnosis: ThumbnailDiagnosis;
   intervalSeconds: number;
-  /** True while playback is actively streaming, which keeps a new pass queued. */
   deviceBusy: boolean;
 }
 
@@ -157,8 +145,10 @@ export interface ThumbnailIndexOptions {
   dir: string;
   /** Bytes kept under `dir`; 0 disables pruning (tests). */
   cacheBytes?: number;
+  /** Days of previews kept, when a device clock is available. */
+  retentionDays?: number;
   logger?: ThumbnailLogger;
-  /** True while another device download is open, so no second one is started. */
+  /** True while a recorded-playback download is open. */
   isDeviceBusy?: () => boolean;
   /** Test seam; defaults to `child_process.spawn`. */
   spawnImpl?: typeof spawn;
@@ -166,14 +156,11 @@ export interface ThumbnailIndexOptions {
 }
 
 /**
- * Builds one small JPEG per 10 s for a recorded segment by reading the same
- * `ContentMgmt/download` stream the media bridge uses. This firmware ignores
- * `starttime` and HTTP `Range`, so the only way to preview an arbitrary moment
- * is to have read that part of the segment already.
- *
- * A pass runs from either its own download or a tee of an active playback
- * session. Only one pass runs at a time: the NVR serializes downloads, so a
- * second connection would starve the player instead of running in parallel.
+ * Builds one small JPEG per 10 s for a finalized recorded segment by reading
+ * the same `ContentMgmt/download` stream the media bridge uses. The scheduler
+ * is the only caller: previews are never generated from a hover, selection, or
+ * playback request. This firmware ignores `starttime` and HTTP `Range`, so a
+ * pass reads the segment sequentially.
  */
 export class ThumbnailIndexService {
   private readonly config: AppConfig;
@@ -181,6 +168,7 @@ export class ThumbnailIndexService {
   private readonly ffmpegPath: string;
   private readonly dir: string;
   private readonly cacheBytes: number;
+  private readonly retentionDays: number;
   private readonly logger: ThumbnailIndexOptions['logger'];
   private readonly isDeviceBusy: () => boolean;
   private readonly spawnImpl: typeof spawn;
@@ -189,21 +177,18 @@ export class ThumbnailIndexService {
   private activeSegment: ThumbnailSegment | null = null;
   private activeChild: ReturnType<typeof spawn> | null = null;
   private activeStream: Readable | null = null;
-  /** True when the active pass reads a tee of the playback download. */
-  private activeTee = false;
-  /** Source time the current pass should reach first; null keeps every frame. */
-  private activePriorityAtMs: number | null = null;
-  /** When the current pass claimed the device slot (a download may still open). */
   private activeStartedAtMs = 0;
   private activeOpening = false;
   private activeBytesRead = 0;
   private activeFramesWritten = 0;
-  private activeDeferredFrames = 0;
   private activeLastDataAtMs: number | null = null;
   private activeLastFrameAtMs: number | null = null;
-  /** The newest standalone request waiting for the device. */
-  private pending: { segment: ThumbnailSegment; atMs: number | null } | null = null;
-  private pendingSinceMs = 0;
+  /**
+   * Frames already on disk when the pass started. The device ignores range
+   * requests, so a resumed pass re-reads the whole download and stores nothing
+   * until it passes them; that catch-up must not read as a stall.
+   */
+  private activeResumeFrames = 0;
   /** How the previous pass ended, so a stuck slot has a visible cause. */
   private lastPass: ThumbnailLastPass | null = null;
   /** Bumped by `cancel()` so a download that resolves late is discarded. */
@@ -216,62 +201,42 @@ export class ThumbnailIndexService {
     this.ffmpegPath = options.ffmpegPath;
     this.dir = options.dir;
     this.cacheBytes = options.cacheBytes ?? 0;
+    this.retentionDays = options.retentionDays ?? 5;
     this.logger = options.logger;
     this.isDeviceBusy = options.isDeviceBusy ?? (() => false);
     this.spawnImpl = options.spawnImpl ?? spawn;
     this.now = options.now ?? Date.now;
   }
 
-  /** Whether a pass is running (for the active playback session's segment). */
-  isIndexing(segment: ThumbnailSegment): boolean {
-    return this.activeKey === keyFor(segment);
-  }
-
   /**
-   * Start, re-target, or preempt a pass. The newest pointer position wins:
-   * a pass for another segment is cancelled, and a running pass keeps its
-   * priority target updated so the frame nearest the pointer is emitted first.
-   * Never waits for a pass to finish. `atMs`, when given, is the hovered time.
+   * Run one pass for a finalized segment and resolve when it ends. The
+   * scheduler owns ordering and never calls this while another pass or a
+   * recorded-playback download is active.
    */
-  async ensure(segment: ThumbnailSegment, atMs?: number): Promise<ThumbnailProgress> {
-    const key = keyFor(segment);
-    const startMs = Date.parse(segment.segmentStart);
-    const endMs = Date.parse(segment.segmentEnd);
-    const priorityAt = Number.isFinite(atMs)
-      ? Math.min(Math.max(atMs as number, startMs), endMs)
-      : null;
-    const manifest = await this.readManifest(segment);
-    if (manifest?.complete) return progressOf(manifest, 'complete');
-
-    if (this.activeKey === key) {
-      if (priorityAt !== null) this.activePriorityAtMs = priorityAt;
-      return progressOf(manifest, 'indexing');
-    }
+  async index(segment: ThumbnailSegment): Promise<ThumbnailPassResult> {
     if (this.activeKey !== null) {
-      // A playback tee is cancelled rather than queued: cancelling only stops
-      // the index copy, the player's stream keeps running. The device is only
-      // truly owned while playback is actually pulling bytes.
-      if (this.isDeviceBusy()) {
-        this.pending = { segment, atMs: priorityAt };
-        this.pendingSinceMs = this.now();
-        return progressOf(manifest, manifest ? 'partial' : 'busy');
-      }
-      this.cancel();
-    } else if (this.isDeviceBusy()) {
-      this.pending = { segment, atMs: priorityAt };
-      this.pendingSinceMs = this.now();
-      return progressOf(manifest, manifest ? 'partial' : 'busy');
+      return { outcome: 'busy', frames: 0, complete: false, reason: null };
+    }
+    if (this.isDeviceBusy()) {
+      return { outcome: 'busy', frames: 0, complete: false, reason: null };
     }
 
-    // Claim the single slot before the first await so two requests cannot open
-    // two downloads. Each claim is tagged so a late response can be discarded.
+    const manifest = await this.readManifest(segment);
+    if (manifest?.complete) {
+      return {
+        outcome: 'complete',
+        frames: manifest.frames.length,
+        complete: true,
+        reason: null,
+      };
+    }
+
     const generation = this.generation;
-    this.activeKey = key;
+    this.activeKey = keyFor(segment);
     this.activeSegment = segment;
-    this.activeTee = false;
-    this.activePriorityAtMs = priorityAt;
     this.cancelled = false;
     this.startActivity();
+    this.activeResumeFrames = manifest?.frames.length ?? 0;
     this.activeOpening = true;
 
     let response: Awaited<ReturnType<SegmentDownloadClient['postBinary']>>;
@@ -289,53 +254,55 @@ export class ThumbnailIndexService {
       );
     } catch (error) {
       this.activeOpening = false;
-      if (this.generation === generation) {
-        this.activeKey = null;
-        this.activeSegment = null;
-        this.activePriorityAtMs = null;
-      }
+      if (this.generation === generation) this.clearActive();
       const reason = redactRtsp(error instanceof Error ? error.message : String(error));
       this.logger?.warn({ reason, channel: segment.channel });
       this.recordPass(segment, 'error', reason);
-      return progressOf(manifest, 'error');
+      return { outcome: 'error', frames: 0, complete: false, reason };
     }
     this.activeOpening = false;
 
     if (this.generation !== generation) {
       response.stream.destroy();
-      return progressOf(manifest, manifest?.complete ? 'complete' : 'partial');
+      return {
+        outcome: 'cancelled',
+        frames: manifest?.frames.length ?? 0,
+        complete: Boolean(manifest?.complete),
+        reason: null,
+      };
     }
-    this.run(segment, response.stream);
-    return {
-      state: 'indexing',
-      frames: manifest?.frames ?? [],
-      complete: false,
-    };
-  }
 
-  /**
-   * Feed a copy of an active playback download into the index. Playback owns
-   * the device, so this preempts a standalone pass immediately; the tee then
-   * indexes from the playback position as the player reads.
-   */
-  consume(stream: Readable, segment: ThumbnailSegment): void {
-    if (this.activeKey !== null && !this.activeTee) this.cancel();
-    if (this.activeKey !== null) return;
-    const key = keyFor(segment);
-    this.activeKey = key;
-    this.activeSegment = segment;
-    this.activeTee = true;
-    this.activePriorityAtMs = null;
-    this.cancelled = false;
-    this.startActivity();
-    this.run(segment, stream);
-  }
-
-  /** Stop a standalone pass before playback opens its own device download. */
-  cancelStandalone(): boolean {
-    if (this.activeKey === null || this.activeTee) return false;
-    this.cancel();
-    return true;
+    try {
+      const result = await this.consumeStream(response.stream, segment);
+      if (this.cancelled) {
+        this.recordPass(segment, 'cancelled', null);
+        return {
+          outcome: 'cancelled',
+          frames: result.frames,
+          complete: false,
+          reason: null,
+        };
+      }
+      const outcome: ThumbnailPassOutcome = result.complete ? 'complete' : 'partial';
+      this.recordPass(segment, outcome, null);
+      return { outcome, frames: result.frames, complete: result.complete, reason: null };
+    } catch (error) {
+      const message = redactRtsp(error instanceof Error ? error.message : String(error));
+      if (this.cancelled) {
+        this.recordPass(segment, 'cancelled', null);
+        return { outcome: 'cancelled', frames: 0, complete: false, reason: null };
+      }
+      const outcome: ThumbnailPassOutcome = message.startsWith('thumbnail pass produced no frames')
+        ? 'no-frames'
+        : 'error';
+      this.logger?.warn({ reason: message, channel: segment.channel });
+      this.recordPass(segment, outcome, message);
+      return { outcome, frames: 0, complete: false, reason: message };
+    } finally {
+      if (this.activeKey === keyFor(segment)) this.clearActive();
+      this.resetActivity();
+      void this.prune();
+    }
   }
 
   async progress(segment: ThumbnailSegment): Promise<ThumbnailProgress> {
@@ -345,7 +312,16 @@ export class ThumbnailIndexService {
     return progressOf(manifest, manifest?.complete ? 'complete' : manifest ? 'partial' : 'missing');
   }
 
-  /** Developer snapshot of the render slot and the request waiting behind it. */
+  /** Segment count and stored bytes for the Scheduled tasks page. */
+  async stats(): Promise<{ segments: number; bytes: number }> {
+    const { valid } = await this.listSegments();
+    return {
+      segments: valid.length,
+      bytes: valid.reduce((sum, item) => sum + item.bytes, 0),
+    };
+  }
+
+  /** View of the active pass and the last result for the Scheduled tasks page. */
   async queue(): Promise<ThumbnailQueueSnapshot> {
     const segment = this.activeSegment;
     const manifest = segment ? await this.readManifest(segment) : null;
@@ -362,11 +338,8 @@ export class ThumbnailIndexService {
           channel: segment.channel,
           segmentStart: segment.segmentStart,
           segmentEnd: segment.segmentEnd,
-          priorityAt: isoOrNull(this.activePriorityAtMs),
           frames: manifest?.frames.length ?? 0,
           expectedFrames,
-          deferredFrames: this.activeDeferredFrames,
-          tee: this.activeTee,
           opening: this.activeOpening,
           complete: Boolean(manifest?.complete),
           manifestBytes: manifest?.bytes ?? 0,
@@ -379,33 +352,16 @@ export class ThumbnailIndexService {
           sinceLastFrameMs,
         }
       : null;
-    const pending = this.pending
-      ? {
-          channel: this.pending.segment.channel,
-          segmentStart: this.pending.segment.segmentStart,
-          segmentEnd: this.pending.segment.segmentEnd,
-          at: isoOrNull(this.pending.atMs),
-          waitingMs: Math.max(0, nowMs - (this.pendingSinceMs || nowMs)),
-        }
-      : null;
-    const deviceBusy = this.isDeviceBusy();
     return {
       active,
-      pending,
       lastPass: this.lastPass,
-      diagnosis: diagnose({ active, pending, deviceBusy }),
+      diagnosis: diagnose({
+        active,
+        catchingUp: this.activeResumeFrames > 0 && this.activeFramesWritten === 0,
+      }),
       intervalSeconds: THUMBNAIL_INTERVAL_SECONDS,
-      deviceBusy,
+      deviceBusy: this.isDeviceBusy(),
     };
-  }
-
-  /**
-   * Start the queued request when the device is free. Playback calls this when
-   * its session ends; without it a request queued behind playback waits for the
-   * next pointer move.
-   */
-  pump(): void {
-    this.startPending();
   }
 
   /**
@@ -443,29 +399,21 @@ export class ThumbnailIndexService {
     }
   }
 
-  /** Stop the active pass; the API calls this on shutdown or preemption. */
+  /**
+   * Stop the active pass before a recorded-playback download opens. The
+   * partial manifest stays on disk and the scheduler retries it later.
+   */
   cancel(): void {
     this.generation += 1;
     this.cancelled = true;
-    const segment = this.activeSegment;
-    const wasTee = this.activeTee;
-    const stdin = this.activeChild?.stdin;
-    if (stdin) this.activeStream?.unpipe(stdin);
     this.activeChild?.kill();
-    // Destroy our own download so the device connection closes now. A tee is
-    // shared with the player and is left to the playback session.
-    if (!wasTee) this.activeStream?.destroy();
+    this.activeStream?.destroy();
     this.activeStream = null;
     this.activeChild = null;
-    this.activeKey = null;
-    this.activeSegment = null;
-    this.activeTee = false;
-    this.activePriorityAtMs = null;
-    if (segment) this.recordPass(segment, 'cancelled', null);
-    this.resetActivity();
+    this.clearActive();
   }
 
-  /** Remember how a pass ended so the developer panel can explain a stall. */
+  /** Remember how a pass ended so the Scheduled tasks page can explain it. */
   private recordPass(
     segment: ThumbnailSegment,
     outcome: ThumbnailPassOutcome,
@@ -486,15 +434,23 @@ export class ThumbnailIndexService {
       bytesRead: this.activeBytesRead,
     };
   }
+
+  private clearActive(): void {
+    this.activeKey = null;
+    this.activeSegment = null;
+    this.activeStream = null;
+    this.activeChild = null;
+  }
+
   /** Start counting a new pass: wall clock, bytes, and frame writes. */
   private startActivity(): void {
     this.activeStartedAtMs = this.now();
     this.activeOpening = false;
     this.activeBytesRead = 0;
     this.activeFramesWritten = 0;
-    this.activeDeferredFrames = 0;
     this.activeLastDataAtMs = null;
     this.activeLastFrameAtMs = null;
+    this.activeResumeFrames = 0;
   }
 
   private resetActivity(): void {
@@ -502,17 +458,43 @@ export class ThumbnailIndexService {
     this.activeOpening = false;
     this.activeBytesRead = 0;
     this.activeFramesWritten = 0;
-    this.activeDeferredFrames = 0;
     this.activeLastDataAtMs = null;
     this.activeLastFrameAtMs = null;
+    this.activeResumeFrames = 0;
   }
 
-  /** Drop the oldest segments until the cache is inside its byte cap. */
-  async prune(): Promise<void> {
-    if (this.cacheBytes <= 0) return;
+  /**
+   * Drop segments older than `retentionDays` using the device clock, then drop
+   * the oldest until the byte cap is met. Age pruning is skipped when the
+   * device clock is unavailable or disagrees with the newest manifest, so a
+   * bad NVR clock never wipes the cache.
+   */
+  async prune(deviceNowMs?: number | null): Promise<void> {
     const { valid } = await this.listSegments();
-    let total = valid.reduce((sum, item) => sum + item.bytes, 0);
-    for (const item of valid) {
+    let items = valid;
+
+    if (this.retentionDays > 0 && deviceNowMs != null && Number.isFinite(deviceNowMs)) {
+      const newestEnd = items.reduce(
+        (latest, item) => Math.max(latest, Date.parse(item.segmentEnd)),
+        -Infinity,
+      );
+      if (Number.isFinite(newestEnd) && Math.abs(deviceNowMs - newestEnd) <= CLOCK_TRUST_MS) {
+        const cutoff = deviceNowMs - this.retentionDays * 86_400_000;
+        const keep: typeof items = [];
+        for (const item of items) {
+          if (Date.parse(item.segmentEnd) < cutoff && item.key !== this.activeKey) {
+            await rm(item.path, { recursive: true, force: true }).catch(() => undefined);
+          } else {
+            keep.push(item);
+          }
+        }
+        items = keep;
+      }
+    }
+
+    if (this.cacheBytes <= 0) return;
+    let total = items.reduce((sum, item) => sum + item.bytes, 0);
+    for (const item of items) {
       if (total <= this.cacheBytes) break;
       if (item.key === this.activeKey) continue;
       await rm(item.path, { recursive: true, force: true }).catch(() => undefined);
@@ -532,86 +514,19 @@ export class ThumbnailIndexService {
     }
   }
 
-  /**
-   * Run a pass whose slot is already claimed. `activePriorityAtMs` is read live
-   * so a hover that moves mid-pass retargets what is written next.
-   */
-  private run(segment: ThumbnailSegment, stream: Readable): void {
-    const key = keyFor(segment);
-    this.activeStream = stream;
-    let outcome: ThumbnailPassOutcome = 'partial';
-    let reason: string | null = null;
-
-    void this.consumeStream(
-      stream,
-      segment,
-      () => (this.activeKey === key ? this.activePriorityAtMs : null),
-      () => this.activeKey === key && this.activeStream === stream,
-      !this.activeTee,
-    )
-      .then((result) => {
-        outcome = result.preempted ? 'preempted' : result.complete ? 'complete' : 'partial';
-      })
-      .catch((error) => {
-        const message = redactRtsp(error instanceof Error ? error.message : String(error));
-        if (this.cancelled) return;
-        outcome = message.startsWith('thumbnail pass produced no frames') ? 'no-frames' : 'error';
-        reason = message;
-        this.logger?.warn({ reason: message, channel: segment.channel });
-      })
-      .finally(() => {
-        // A preempted pass no longer owns the slot; the pass that replaced it
-        // must not lose its stream or child to this cleanup. Stream identity is
-        // checked because a replacement for the same segment reuses its key.
-        if (this.activeKey !== key || this.activeStream !== stream) return;
-        this.recordPass(segment, outcome, reason);
-        this.activeKey = null;
-        this.activeSegment = null;
-        this.activeTee = false;
-        this.activePriorityAtMs = null;
-        this.activeStream = null;
-        this.activeChild = null;
-        this.resetActivity();
-        void this.prune();
-        this.startPending();
-      });
-  }
-
-  /** Start the newest queued standalone request once the device is free. */
-  private startPending(): void {
-    const next = this.pending;
-    if (!next) return;
-    if (this.activeKey !== null || this.isDeviceBusy()) return;
-    this.pending = null;
-    this.pendingSinceMs = 0;
-    void this.ensure(next.segment, next.atMs ?? undefined);
-  }
-
   private async consumeStream(
     stream: Readable,
     segment: ThumbnailSegment,
-    priorityAt: () => number | null,
-    isCurrent: () => boolean,
-    ownsStream: boolean,
-  ): Promise<{ frames: number; complete: boolean; preempted: boolean }> {
+  ): Promise<{ frames: number; complete: boolean }> {
     const dir = this.segmentDir(segment);
     await mkdir(dir, { recursive: true });
-    // Read the existing manifest before spawning: no await may sit between the
-    // spawn call and the stream listeners, or an early ffmpeg exit is lost.
     const existing = await this.readManifest(segment);
-    // The pass may have been preempted while those awaits ran; never spawn a
-    // child that would steal the replacement pass's stream.
-    if (!isCurrent()) {
-      // A tee belongs to the player; destroying it would end playback. Only a
-      // stream this pass opened itself may be closed here.
-      if (ownsStream) stream.destroy();
-      return {
-        frames: existing?.frames.length ?? 0,
-        complete: Boolean(existing?.complete),
-        preempted: true,
-      };
+    if (this.activeKey !== keyFor(segment)) {
+      stream.destroy();
+      return { frames: existing?.frames.length ?? 0, complete: Boolean(existing?.complete) };
     }
 
+    this.activeStream = stream;
     const child = this.spawnImpl(
       this.ffmpegPath,
       [
@@ -648,15 +563,13 @@ export class ThumbnailIndexService {
     const ptsQueue: number[] = [];
     let totalBytes = existing?.bytes ?? 0;
     const startedAt = this.now();
-    /** Frames read before the hovered slot; written when they become eligible. */
-    const deferred: Array<{ jpg: Buffer; atMs: number }> = [];
 
     const storeFrame = (jpg: Buffer, atMs: number) => {
       const at = new Date(atMs).toISOString().replace(/\.\d{3}Z$/, 'Z');
       const file = join(dir, `${atMs}.jpg`);
       frames.push({ at, bytes: jpg.length });
       this.activeFramesWritten += 1;
-      // Wall clock, not the frame's source time: the panel reports how long ago
+      // Wall clock, not the frame's source time: the page reports how long ago
       // a frame was stored, and source times can be days behind the wall clock.
       this.activeLastFrameAtMs = this.now();
       frames.sort((left, right) => Date.parse(left.at) - Date.parse(right.at));
@@ -672,36 +585,9 @@ export class ThumbnailIndexService {
         });
     };
 
-    /** Store every held frame at or after `slot`; null clears the hold. */
-    const flushDeferred = (slot: number | null) => {
-      for (let index = 0; index < deferred.length;) {
-        const item = deferred[index]!;
-        if (slot !== null && item.atMs < slot) {
-          index += 1;
-          continue;
-        }
-        deferred.splice(index, 1);
-        storeFrame(item.jpg, item.atMs);
-      }
-      this.activeDeferredFrames = deferred.length;
-    };
-
     const writeFrame = (jpg: Buffer, atMs: number) => {
-      if (!isCurrent()) return;
+      if (this.activeKey !== keyFor(segment)) return;
       if (frames.some((frame) => Date.parse(frame.at) === atMs)) return;
-      // The pointer is the priority: hold back frames before the slot that
-      // covers the hovered time so the first frame written is the one nearest
-      // it. Held frames are still written when the pass ends or the pointer
-      // moves earlier, so a hover never strands the start of a segment.
-      const target = priorityAt();
-      const slot = target === null ? null : slotFor(segment, target);
-      if (slot !== null && atMs < slot) {
-        if (deferred.length >= MAX_DEFERRED_FRAMES) deferred.shift();
-        deferred.push({ jpg, atMs });
-        this.activeDeferredFrames = deferred.length;
-        return;
-      }
-      flushDeferred(slot);
       storeFrame(jpg, atMs);
     };
 
@@ -749,18 +635,15 @@ export class ThumbnailIndexService {
     });
 
     stream.on('data', (chunk: Buffer) => {
-      if (!isCurrent()) return;
+      if (this.activeKey !== keyFor(segment)) return;
       this.activeBytesRead += chunk.length;
       this.activeLastDataAtMs = this.now();
     });
     stream.pipe(child.stdin!);
-    // Both sides end by design: playback closes the download, or the download
-    // ends and ffmpeg exits. EPIPE is not an error here.
     stream.on('error', () => undefined);
     child.stdin?.on('error', () => undefined);
-    // A destroyed tee or download emits `close` without `end`, which never
-    // reaches `pipe`. Without this, ffmpeg waits on stdin forever and the slot
-    // stays claimed after the player closes its tab.
+    // A destroyed download emits `close` without `end`, which never reaches
+    // `pipe`. Without this, ffmpeg waits on stdin forever.
     let inputEnded = false;
     const endInput = () => {
       if (inputEnded) return;
@@ -775,18 +658,14 @@ export class ThumbnailIndexService {
     // Fall back to the segment clock for any frame whose showinfo line never
     // arrived, so a log-level change cannot leave the index empty.
     drainFrames(true);
-    // Nothing is held back once the pass ends: write the whole prefix.
-    flushDeferred(null);
     if (frames.length === 0) {
       const tail = redactRtsp(stderr.trim().split(/\r?\n/).slice(-2).join(' '));
       throw new Error(`thumbnail pass produced no frames${tail ? `: ${tail}` : ''}`);
     }
-    // Detach only this consumer; the tee also feeds the player.
     stream.unpipe(child.stdin!);
     await writeQueue;
-    // A tee ends early when the player stops. Only a pass that reached the end
-    // of the segment is complete, and only when it also covers the start; a
-    // pass that began at a hovered position leaves a resumable prefix.
+    // A cancelled pass ends early; only a pass that reached the end of the
+    // segment is complete, and only when it also covers the start.
     const lastAt = Date.parse(frames[frames.length - 1]!.at);
     const firstAt = Date.parse(frames[0]!.at);
     const startAt = Date.parse(segment.segmentStart);
@@ -800,7 +679,7 @@ export class ThumbnailIndexService {
       complete,
       ms: this.now() - startedAt,
     });
-    return { frames: frames.length, complete, preempted: false };
+    return { frames: frames.length, complete };
   }
 
   private async writeManifest(
@@ -851,10 +730,22 @@ export class ThumbnailIndexService {
   }
 
   private async listSegments(): Promise<{
-    valid: Array<{ key: string; path: string; bytes: number }>;
+    valid: Array<{
+      key: string;
+      path: string;
+      bytes: number;
+      segmentStart: string;
+      segmentEnd: string;
+    }>;
     invalid: string[];
   }> {
-    const valid: Array<{ key: string; path: string; bytes: number }> = [];
+    const valid: Array<{
+      key: string;
+      path: string;
+      bytes: number;
+      segmentStart: string;
+      segmentEnd: string;
+    }> = [];
     const invalid: string[] = [];
     let channels: string[];
     try {
@@ -889,6 +780,8 @@ export class ThumbnailIndexService {
             key: `${channel}/${segmentStart}`,
             path,
             bytes: Number.isFinite(manifest.bytes) ? manifest.bytes : info.size,
+            segmentStart: manifest.segmentStart,
+            segmentEnd: manifest.segmentEnd,
           });
         } catch {
           // No readable manifest: crash residue that can never be served.
@@ -907,30 +800,18 @@ export class ThumbnailIndexService {
 
 /** Narrow type used by routes/tests; keeps the child-process detail private. */
 export interface Thumbnails {
-  ensure(segment: ThumbnailSegment, atMs?: number): Promise<ThumbnailProgress>;
+  index(segment: ThumbnailSegment): Promise<ThumbnailPassResult>;
   progress(segment: ThumbnailSegment): Promise<ThumbnailProgress>;
   queue(): Promise<ThumbnailQueueSnapshot>;
   nearest(segment: ThumbnailSegment, atMs: number): Promise<ThumbnailHit | null>;
-  consume(stream: Readable, segment: ThumbnailSegment): void;
-  isIndexing(segment: ThumbnailSegment): boolean;
   cancel(): void;
-  /** Optional so alternate implementations need not preempt for playback. */
-  cancelStandalone?(): boolean;
-  /** Optional: start a queued pass when playback frees the device. */
-  pump?(): void;
-  prune(): Promise<void>;
+  prune(deviceNowMs?: number | null): Promise<void>;
   reconcile(): Promise<void>;
+  stats(): Promise<{ segments: number; bytes: number }>;
 }
 
 export function keyFor(segment: ThumbnailSegment): string {
   return `${segment.channel}/${Date.parse(segment.segmentStart)}`;
-}
-
-/** The 10 s frame slot that covers `targetMs` inside the segment. */
-function slotFor(segment: ThumbnailSegment, targetMs: number): number {
-  const step = THUMBNAIL_INTERVAL_SECONDS * 1_000;
-  const startAt = Date.parse(segment.segmentStart);
-  return startAt + Math.floor((targetMs - startAt) / step) * step;
 }
 
 function isoOrNull(ms: number | null): string | null {
@@ -954,62 +835,44 @@ function seconds(ms: number): string {
 }
 
 /**
- * Decide whether the slot looks stuck. The panel shows this verdict instead of
+ * Decide whether the slot looks stuck. The page shows this verdict instead of
  * making the operator compare timestamps, so "stuck" has a named cause.
  */
 function diagnose(input: {
-  active: ThumbnailQueueEntry | null;
-  pending: ThumbnailQueueSnapshot['pending'];
-  deviceBusy: boolean;
+  active: ThumbnailActivePass | null;
+  catchingUp?: boolean;
 }): ThumbnailDiagnosis {
-  const { active, pending, deviceBusy } = input;
-  if (active) {
-    if (active.opening && active.elapsedMs >= OPEN_STALL_MS) {
-      return {
-        stalled: true,
-        reason: 'download-opening',
-        detail: `The device has not answered the download request for ${seconds(active.elapsedMs)}.`,
-      };
-    }
-    if (!active.opening) {
-      const silent = active.noDataForMs ?? active.elapsedMs;
-      if (silent >= DATA_STALL_MS) {
-        return active.tee
-          ? {
-              stalled: true,
-              reason: 'tee-idle',
-              detail: `The player has sent no bytes for ${seconds(silent)}; the preview follows playback.`,
-            }
-          : {
-              stalled: true,
-              reason: 'download-silent',
-              detail: `No download bytes for ${seconds(silent)}; the device stream looks stopped.`,
-            };
-      }
-      // Until the hovered slot is reached, frames are held on purpose and the
-      // manifest stays at zero; that wait is not a stalled decoder.
-      const sinceFrame = active.sinceLastFrameMs ?? active.elapsedMs;
-      if (
-        active.bytesRead > 0 &&
-        active.frames < active.expectedFrames &&
-        active.deferredFrames === 0 &&
-        sinceFrame >= FRAME_STALL_MS
-      ) {
-        return {
-          stalled: true,
-          reason: 'no-frames',
-          detail: `Bytes are arriving but no frame has been written for ${seconds(sinceFrame)}.`,
-        };
-      }
-    }
-    return { stalled: false, reason: null, detail: null };
-  }
-  if (pending && !deviceBusy && pending.waitingMs >= PENDING_STALL_MS) {
+  const { active } = input;
+  if (!active) return { stalled: false, reason: null, detail: null };
+  if (active.opening && active.elapsedMs >= OPEN_STALL_MS) {
     return {
       stalled: true,
-      reason: 'pending-orphaned',
-      detail: `The device is free but the queued request has waited ${seconds(pending.waitingMs)}.`,
+      reason: 'download-opening',
+      detail: `The device has not answered the download request for ${seconds(active.elapsedMs)}.`,
     };
+  }
+  if (!active.opening) {
+    const silent = active.noDataForMs ?? active.elapsedMs;
+    if (silent >= DATA_STALL_MS) {
+      return {
+        stalled: true,
+        reason: 'download-silent',
+        detail: `No download bytes for ${seconds(silent)}; the device stream looks stopped.`,
+      };
+    }
+    const sinceFrame = active.sinceLastFrameMs ?? active.elapsedMs;
+    if (
+      !input.catchingUp &&
+      active.bytesRead > 0 &&
+      active.frames < active.expectedFrames &&
+      sinceFrame >= FRAME_STALL_MS
+    ) {
+      return {
+        stalled: true,
+        reason: 'no-frames',
+        detail: `Bytes are arriving but no frame has been written for ${seconds(sinceFrame)}.`,
+      };
+    }
   }
   return { stalled: false, reason: null, detail: null };
 }

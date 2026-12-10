@@ -1,10 +1,9 @@
 import { spawn } from 'node:child_process';
-import { PassThrough, type Readable } from 'node:stream';
+import type { Readable } from 'node:stream';
 import type { AppConfig } from '../config.js';
 import { ENDPOINTS } from '../isapi/endpoints.js';
 import { devicePlaybackUriFor, redactRtsp, type PlaybackSourceInput } from '../lib/playback.js';
 import { segmentDownloadBody, type SegmentDownloadClient } from './download.js';
-import type { ThumbnailSegment } from './thumbnail-index.js';
 
 /**
  * Playback counts as idle once it has not downloaded a byte for this long. A
@@ -32,7 +31,7 @@ export interface PlaybackMediaServiceOptions {
   logger?: PlaybackMediaLogger;
   /** Called before a new device download opens (stops a preview pass). */
   beforeOpen?: () => void;
-  /** Called when a session stops or goes idle, so a queued preview can start. */
+  /** Called when a session stops or goes idle, so a paused preview can resume. */
   onIdle?: () => void;
   /** Test seam; defaults to `child_process.spawn`. */
   spawnImpl?: typeof spawn;
@@ -62,7 +61,6 @@ export class PlaybackMediaService {
   private lastActivityAt = 0;
   /** Fires once a session stops sending bytes so a queued preview can start. */
   private idleTimer: ReturnType<typeof setTimeout> | undefined;
-  private thumbnailSink: ((stream: Readable, segment: ThumbnailSegment) => void) | undefined;
   private shutdown = false;
 
   constructor(options: PlaybackMediaServiceOptions) {
@@ -73,15 +71,6 @@ export class PlaybackMediaService {
     this.beforeOpen = options.beforeOpen;
     this.onIdle = options.onIdle;
     this.spawnImpl = options.spawnImpl ?? spawn;
-  }
-
-  /**
-   * Receive a copy of every byte an active playback session downloads. The
-   * thumbnail indexer uses it so previews cost no extra device connection; the
-   * NVR serializes downloads and a second one would starve the player.
-   */
-  setThumbnailSink(sink: (stream: Readable, segment: ThumbnailSegment) => void): void {
-    this.thumbnailSink = sink;
   }
 
   /** Whether a playback download is open or about to open right now. */
@@ -142,25 +131,7 @@ export class PlaybackMediaService {
       throw new Error('ffmpeg did not expose stdout');
     }
 
-    // Tee the download so the indexer sees the same bytes. A failure in the
-    // indexer must never take playback down with it.
-    let input: Readable = response.stream;
-    if (this.thumbnailSink) {
-      const tee = new PassThrough();
-      response.stream.pipe(tee);
-      input = tee;
-      try {
-        this.thumbnailSink(tee, {
-          channel: request.channel,
-          segmentStart: request.segmentStart ?? request.start,
-          segmentEnd: request.end,
-          ...(request.playbackUri ? { playbackUri: request.playbackUri } : {}),
-        });
-      } catch (error) {
-        this.logger?.warn(`thumbnail tee failed: ${redactRtsp(String(error))}`);
-      }
-    }
-
+    const input: Readable = response.stream;
     let stopped = false;
     let stderr = '';
     const stop = () => {
@@ -316,8 +287,6 @@ function seekOffsetSeconds(request: PlaybackSourceInput): number {
 export interface PlaybackMedia {
   open(request: PlaybackSourceInput): Promise<PlaybackMediaOpenResult>;
   cancelAll(): void;
-  /** Optional so tests and alternate implementations can omit the tee. */
-  setThumbnailSink?(sink: (stream: Readable, segment: ThumbnailSegment) => void): void;
   isActive?(): boolean;
   /** True only while the download is actually delivering bytes. */
   isStreaming?(): boolean;

@@ -17,10 +17,12 @@ import { ExportQueue } from './jobs/export-queue.js';
 import { PlaybackMediaService, type PlaybackMedia } from './jobs/playback-media.js';
 import { PlaybackSnapshotService, type PlaybackSnapshot } from './jobs/playback-snapshot.js';
 import { ThumbnailIndexService, type Thumbnails } from './jobs/thumbnail-index.js';
+import { ThumbnailScheduler } from './jobs/thumbnail-scheduler.js';
 import { ChannelService, type LiveClient } from './lib/channels.js';
 import { Go2RtcClient } from './lib/go2rtc.js';
 import { HealthService } from './lib/health.js';
 import { LiveStreamsService } from './lib/live.js';
+import { LiveViewRegistry } from './lib/live-view.js';
 import { PlaybackService } from './lib/playback.js';
 import { SystemService } from './lib/system.js';
 import type { WriteClient } from './write/update-isapi.js';
@@ -38,6 +40,7 @@ export interface ServiceOverrides {
   playbackMedia?: PlaybackMedia;
   playbackSnapshot?: PlaybackSnapshot;
   playbackThumbnails?: Thumbnails;
+  thumbnailScheduler?: ThumbnailScheduler;
   exportQueue?: ExportQueue;
   exportRunner?: ExportRunner;
   segmentDownloader?: SegmentDownloader;
@@ -61,6 +64,8 @@ export interface AppServices {
   playbackMedia: PlaybackMedia;
   playbackSnapshot: PlaybackSnapshot;
   playbackThumbnails: Thumbnails;
+  thumbnailScheduler: ThumbnailScheduler;
+  liveView: LiveViewRegistry;
   exportQueue: ExportQueue;
   frameExtractor: FrameExtractor;
   writeClient: WriteClient;
@@ -148,8 +153,9 @@ export function createServices(
       ffmpegPath: config.FFMPEG_PATH,
       dir: config.THUMBNAIL_DIR,
       cacheBytes: config.THUMBNAIL_CACHE_BYTES,
+      retentionDays: config.THUMBNAIL_RETENTION_DAYS,
       logger: app.log,
-      isDeviceBusy: () => playbackMedia.isStreaming?.() ?? playbackMedia.isActive?.() ?? false,
+      isDeviceBusy: () => playbackMedia.isStreaming?.() ?? false,
     });
   const playbackMedia =
     options.playbackMedia ??
@@ -158,17 +164,14 @@ export function createServices(
       client: downloadClient as unknown as SegmentDownloadClient,
       ffmpegPath: config.FFMPEG_PATH,
       logger: app.log,
-      // A pending preview pass must not sit in front of the player's download.
+      // A preview pass must not sit in front of the player's download.
       beforeOpen: () => {
-        playbackThumbnails.cancelStandalone?.();
+        playbackThumbnails.cancel();
       },
       onIdle: () => {
-        playbackThumbnails.pump?.();
+        thumbnailScheduler.kick();
       },
     });
-  playbackMedia.setThumbnailSink?.((stream, segment) => {
-    playbackThumbnails.consume(stream, segment);
-  });
   const exportRunner =
     options.exportRunner ?? new FfmpegExportRunner({ ffmpegPath: config.FFMPEG_PATH });
   const segmentDownloader =
@@ -197,10 +200,28 @@ export function createServices(
       ffmpegPath: config.FFMPEG_PATH,
       logger: app.log,
     });
+  const liveView = new LiveViewRegistry();
+  const thumbnailScheduler =
+    options.thumbnailScheduler ??
+    new ThumbnailScheduler({
+      config,
+      thumbnails: playbackThumbnails,
+      channels: { list: () => channels.list() },
+      recordings: { search: (channel, start, end) => recordings.search(channel, start, end) },
+      liveStreams: () => go2rtc.activeLiveStreams(),
+      liveViewers: () => liveView.count(),
+      playbackBusy: () => playbackMedia.isStreaming?.() ?? false,
+      deviceTime: async () => {
+        const document = await health.get();
+        return document.clock?.deviceTime ?? null;
+      },
+      logger: app.log,
+    });
   void playbackThumbnails
     .reconcile()
     .then(() => playbackThumbnails.prune())
-    .catch(() => undefined);
+    .then(() => thumbnailScheduler.start())
+    .catch(() => thumbnailScheduler.start());
 
   const now = options.now ?? Date.now;
   const sessions = options.sessionStore ?? new InMemorySessionStore({ now });
@@ -238,6 +259,8 @@ export function createServices(
     playbackMedia,
     playbackSnapshot,
     playbackThumbnails,
+    thumbnailScheduler,
+    liveView,
     exportQueue,
     frameExtractor,
     writeClient: client as unknown as WriteClient,

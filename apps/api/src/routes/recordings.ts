@@ -28,15 +28,6 @@ const snapshotQuerySchema = z.object({
   playbackUri: z.string().url().optional(),
 });
 
-const thumbnailsQuerySchema = z.object({
-  channel: z.coerce.number().int().min(1).max(64),
-  segmentStart: z.string().min(1),
-  segmentEnd: z.string().min(1),
-  playbackUri: z.string().url().optional(),
-  /** Hovered time; the pass generates the nearest frame first. */
-  at: z.string().min(1).optional(),
-});
-
 const thumbnailQuerySchema = z.object({
   channel: z.coerce.number().int().min(1).max(64),
   segmentStart: z.string().min(1),
@@ -179,54 +170,6 @@ export function registerRecordingRoutes(
   });
 
   /**
-   * Preview index progress for one recorded segment. The first request starts a
-   * pass; later requests report it. The pass reads the device (never writes) and
-   * is serialized with playback so it cannot starve the player.
-   */
-  app.get('/api/recordings/thumbnails', async (request, reply) => {
-    const query = thumbnailsQuerySchema.safeParse(request.query);
-    if (!query.success) {
-      return reply.code(400).send({ error: 'invalid_request' });
-    }
-    const segment = segmentFromQuery(
-      query.data.channel,
-      query.data.segmentStart,
-      query.data.segmentEnd,
-      query.data.playbackUri,
-    );
-    if (!segment) {
-      return reply.code(400).send({ error: 'invalid_range' });
-    }
-
-    const atMs = query.data.at ? Date.parse(query.data.at) : Number.NaN;
-
-    try {
-      const progress = await dependencies.thumbnails.ensure(
-        segment,
-        Number.isNaN(atMs) ? undefined : atMs,
-      );
-      reply.header('Cache-Control', 'private, no-store');
-      return reply.send(progress);
-    } catch (error) {
-      request.log.warn(
-        { reason: redactRtsp(error instanceof Error ? error.message : String(error)) },
-        'thumbnail index failed',
-      );
-      return reply.code(502).send({ error: 'thumbnail_unavailable' });
-    }
-  });
-
-  /**
-   * Developer view of the render queue: the segment holding the single device
-   * slot, the frames it has written, and the newest request waiting behind it.
-   */
-  app.get('/api/recordings/thumbnails/queue', async (_request, reply) => {
-    const snapshot = await dependencies.thumbnails.queue();
-    reply.header('Cache-Control', 'private, no-store');
-    return reply.send(snapshot);
-  });
-
-  /**
    * The indexed frame at or before `at`, with its own source time. A miss
    * returns 404 rather than a frame from a different moment.
    */
@@ -262,29 +205,4 @@ export function registerRecordingRoutes(
       .header('X-Thumbnail-Time', hit.at);
     return reply.send(hit.jpeg);
   });
-}
-
-/** Validate a segment's bounds and turn it into the indexer's shape. */
-function segmentFromQuery(
-  channel: number,
-  segmentStart: string,
-  segmentEnd: string,
-  playbackUri?: string,
-): ThumbnailSegment | null {
-  const startMs = Date.parse(segmentStart);
-  const endMs = Date.parse(segmentEnd);
-  if (
-    Number.isNaN(startMs) ||
-    Number.isNaN(endMs) ||
-    endMs <= startMs ||
-    endMs - startMs > 7 * 86_400_000
-  ) {
-    return null;
-  }
-  return {
-    channel,
-    segmentStart: new Date(startMs).toISOString().replace(/\.\d{3}Z$/, 'Z'),
-    segmentEnd: new Date(endMs).toISOString().replace(/\.\d{3}Z$/, 'Z'),
-    ...(playbackUri ? { playbackUri } : {}),
-  };
 }

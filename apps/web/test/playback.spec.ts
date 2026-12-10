@@ -91,7 +91,6 @@ function dayRatio(iso: string): number {
   return (Date.parse(iso) - DAY_START_MS) / 86_400_000;
 }
 
-/** Click the timeline at a wall-clock time; the track owns the pointer events. */
 /** Wait for the drag label to show a time within two seconds of `iso`. */
 async function expectDragClockNear(page: Page, iso: string) {
   const target = new Date(iso);
@@ -108,8 +107,22 @@ async function expectDragClockNear(page: Page, iso: string) {
     .toBeLessThanOrEqual(2);
 }
 
+/**
+ * Wait for the device-clock day to be selected before choosing another day.
+ * The health query can resolve after the calendar and briefly re-select the
+ * device day, which would swap the segment list underneath the test.
+ */
+async function waitForDeviceDay(page: Page) {
+  await expect(page.getByRole('gridcell', { name: /12.*has recordings/ })).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  );
+}
+
+/** Click the timeline at a wall-clock time; the track owns the pointer events. */
 async function clickTimeline(page: Page, iso: string) {
   const track = page.locator('.timeline-track');
+  await track.scrollIntoViewIfNeeded();
   const box = await track.boundingBox();
   if (!box) throw new Error('timeline is not visible');
   await track.click({ position: { x: box.width * dayRatio(iso), y: box.height / 2 } });
@@ -190,6 +203,9 @@ async function installMockEnvironment(
       }),
     }),
   );
+  // The live page announces itself so previews yield the device; mocked runs
+  // have no real session, so answer it here instead of reaching the API.
+  await page.route('**/api/live-view', (route) => route.fulfill({ status: 204, body: '' }));
   await page.route('**/api/health', (route) =>
     route.fulfill({
       status: 200,
@@ -259,61 +275,6 @@ async function installMockEnvironment(
       status: 200,
       contentType: 'image/jpeg',
       body: JPEG,
-    }),
-  );
-  await page.route(/\/api\/recordings\/thumbnails\?/, (route) =>
-    route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({
-        state: options.thumbnailMiss ? 'missing' : 'complete',
-        frames: [],
-        complete: !options.thumbnailMiss,
-      }),
-    }),
-  );
-  await page.route('**/api/recordings/thumbnails/queue', (route) =>
-    route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({
-        active: {
-          channel: 1,
-          segmentStart: SEGMENT.start,
-          segmentEnd: SEGMENT.end,
-          priorityAt: '1970-05-11T22:15:00Z',
-          frames: 12,
-          expectedFrames: 18,
-          deferredFrames: 0,
-          tee: false,
-          opening: false,
-          complete: false,
-          manifestBytes: 2_048,
-          startedAt: '1970-05-11T22:10:00Z',
-          elapsedMs: 12_000,
-          bytesRead: 524_288,
-          lastDataAt: '1970-05-11T22:10:11Z',
-          noDataForMs: 1_500,
-          lastFrameAt: '1970-05-11T22:10:08Z',
-          sinceLastFrameMs: 4_500,
-        },
-        pending: null,
-        lastPass: {
-          channel: 1,
-          segmentStart: SEGMENT.start,
-          segmentEnd: SEGMENT.end,
-          frames: 18,
-          complete: true,
-          outcome: 'complete',
-          reason: null,
-          endedAt: '1970-05-11T22:09:00Z',
-          durationMs: 60_000,
-          bytesRead: 1_048_576,
-        },
-        diagnosis: { stalled: false, reason: null, detail: null },
-        intervalSeconds: 10,
-        deviceBusy: false,
-      }),
     }),
   );
   await page.route(/\/api\/recordings\/thumbnail\?/, (route) => {
@@ -564,6 +525,7 @@ test.describe('Playback UI (mocked device)', () => {
     const { playbackRequests } = await installMockEnvironment(page);
 
     await page.goto('/playback');
+    await waitForDeviceDay(page);
     await page.getByRole('gridcell', { name: /11.*has recordings/ }).click();
     await expect.poll(() => playbackRequests.length).toBe(0);
     await page.getByRole('button', { name: 'Reset' }).click();
@@ -617,6 +579,7 @@ test.describe('Playback UI (mocked device)', () => {
     await installMockEnvironment(page);
 
     await page.goto('/playback');
+    await waitForDeviceDay(page);
     await page.getByRole('gridcell', { name: /11.*has recordings/ }).click();
     await page.getByRole('button', { name: 'Reset' }).click();
 
@@ -645,6 +608,7 @@ test.describe('Playback UI (mocked device)', () => {
     });
 
     await page.goto('/playback');
+    await waitForDeviceDay(page);
     await page.getByRole('gridcell', { name: /11.*has recordings/ }).click();
     await page.getByRole('button', { name: 'Reset' }).click();
 
@@ -663,62 +627,40 @@ test.describe('Playback UI (mocked device)', () => {
     await expect(card.locator('img')).toHaveCount(0);
   });
 
-  test('shows the render queue only with the developer tools flag', async ({ page }) => {
+  test('never starts a thumbnail pass from hover, selection, or playback', async ({ page }) => {
     await installMockEnvironment(page);
+    const indexRequests: string[] = [];
+    page.on('request', (request) => {
+      if (/\/api\/recordings\/thumbnails\?/.test(request.url())) indexRequests.push(request.url());
+    });
 
     await page.goto('/playback');
-    await expect(page.locator('.render-queue')).toHaveCount(0);
+    await waitForDeviceDay(page);
+    await page.getByRole('gridcell', { name: /11.*has recordings/ }).click();
+    await page.getByRole('button', { name: 'Reset' }).click();
 
-    await page.addInitScript(() =>
-      window.localStorage.setItem('hikvision-dashboard:developer-tools', '1'),
+    const track = page.locator('.timeline-track');
+    await track.scrollIntoViewIfNeeded();
+    const box = await track.boundingBox();
+    if (!box) throw new Error('timeline is not visible');
+    await page.mouse.move(
+      box.x + box.width * dayRatio('1970-05-11T22:15:00Z'),
+      box.y + box.height / 2,
     );
-    await page.reload();
+    await page.locator('.recording-item').first().click();
+    await expect(page.locator('.transport-play')).toHaveAttribute('aria-label', 'Pause');
+    await page.waitForTimeout(300);
 
-    const panel = page.locator('.render-queue');
-    await expect(panel).toBeVisible();
-    await expect(panel).toContainText('CH 1');
-    await expect(panel).toContainText('reading');
-    await expect(panel).toContainText('12 / 18');
-    await expect(panel).toContainText('512 KB');
-    await expect(panel).toContainText('22:15:00');
-    await expect(panel).toContainText('Last pass: CH 1 · complete');
-
-    // A stalled pass names its cause instead of making the operator guess.
-    await page.route('**/api/recordings/thumbnails/queue', (route) =>
-      route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({
-          active: null,
-          pending: {
-            channel: 1,
-            segmentStart: SEGMENT.start,
-            segmentEnd: SEGMENT.end,
-            at: null,
-            waitingMs: 42_000,
-          },
-          lastPass: null,
-          diagnosis: {
-            stalled: true,
-            reason: 'pending-orphaned',
-            detail: 'The device is free but the queued request has waited 42s.',
-          },
-          intervalSeconds: 10,
-          deviceBusy: false,
-        }),
-      }),
-    );
-    await expect(panel).toContainText('stalled');
-    await expect(panel).toContainText('The device is free but the queued request has waited 42s.');
+    expect(indexRequests).toEqual([]);
   });
 
   test('steps ten seconds and seeks to the clicked time', async ({ page }) => {
     const { playbackRequests } = await installMockEnvironment(page);
 
     await page.goto('/playback');
+    await waitForDeviceDay(page);
     await page.getByRole('gridcell', { name: /11.*has recordings/ }).click();
     await expect(page.locator('.recording-item')).toHaveCount(2);
-    await page.getByRole('button', { name: 'Reset' }).click();
 
     // The selected day's newest segment is ready; skipping opens it at +10 s.
     await expect.poll(() => playbackRequests.length).toBe(0);
@@ -728,7 +670,11 @@ test.describe('Playback UI (mocked device)', () => {
     expect(Date.parse(skipped.start) - Date.parse(SEGMENT.start)).toBe(10_000);
     expect(skipped.segmentStart).toBe(SEGMENT.start);
 
-    // Clicking a timeline bar seeks to that x position inside the bar.
+    // Clicking a timeline bar seeks to that x position inside the bar. Reset
+    // first: opening the segment focuses the timeline on it.
+    const reset = page.getByRole('button', { name: 'Reset' });
+    await expect(reset).toBeEnabled();
+    await reset.click();
     await clickTimeline(page, '1970-05-11T22:15:00Z');
     await expect.poll(() => playbackRequests.length).toBe(2);
     const clicked = JSON.parse(playbackRequests[1] ?? '{}');
@@ -741,6 +687,7 @@ test.describe('Playback UI (mocked device)', () => {
     const { playbackRequests } = await installMockEnvironment(page);
 
     await page.goto('/playback');
+    await waitForDeviceDay(page);
     await page.getByRole('gridcell', { name: /11.*has recordings/ }).click();
     await expect(page.locator('.recording-item')).toHaveCount(2);
 
@@ -764,6 +711,7 @@ test.describe('Playback UI (mocked device)', () => {
     ]);
 
     await page.goto('/playback');
+    await waitForDeviceDay(page);
     await page.getByRole('gridcell', { name: /11.*has recordings/ }).click();
     // Select the ten-second recording; it ends where the next one starts.
     await page.locator('.recording-item', { hasText: '22:00:00–22:00:10' }).click();

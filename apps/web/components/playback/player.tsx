@@ -42,6 +42,7 @@ export function PlaybackPlayer({
     media,
     enabled: Boolean(session),
     directMseUrl: session?.mediaPath ?? null,
+    announceLiveView: false,
     onError,
   });
   const { videoRef } = player;

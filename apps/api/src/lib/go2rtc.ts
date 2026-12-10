@@ -75,6 +75,23 @@ export class Go2RtcClient {
     return isRecord(payload) ? (payload as Record<string, Go2RtcStreamInfo>) : {};
   }
 
+  /**
+   * Managed live-view streams that currently have a consumer. The browser
+   * connects to go2rtc directly, so this is the only API-side signal that a
+   * user is watching live video. A failed probe reports no viewers rather than
+   * blocking the caller forever.
+   */
+  async activeLiveStreams(): Promise<string[]> {
+    try {
+      const streams = await this.listStreams();
+      return Object.entries(streams)
+        .filter(([name, info]) => /^ch\d+_(main|sub)$/.test(name) && hasConsumer(info))
+        .map(([name]) => name);
+    } catch {
+      return [];
+    }
+  }
+
   async registerStream(name: string, source: string): Promise<void> {
     const query = new URLSearchParams({ name, src: source });
     const response = await this.request(`/api/streams?${query.toString()}`, 'PUT');
@@ -161,4 +178,8 @@ export function rtspUrl(config: AppConfig, streamId: number): string {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function hasConsumer(info: Go2RtcStreamInfo): boolean {
+  return Array.isArray(info.consumers) && info.consumers.length > 0;
 }

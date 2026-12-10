@@ -43,11 +43,16 @@ const baseEnvSchema = z.object({
 
   /** Timeline preview cache. One JPEG per 10 s per recorded segment. */
   THUMBNAIL_DIR: z.string().min(1).default('./.data/thumbnails'),
+  /** Secondary bound; 5-day retention is the primary bound. */
   THUMBNAIL_CACHE_BYTES: z.coerce
     .number()
     .int()
     .min(0)
     .default(512 * 1024 * 1024),
+  /** How often the background scheduler looks for finalized segments. */
+  THUMBNAIL_POLL_SECONDS: z.coerce.number().int().min(60).default(300),
+  /** Preview retention and discovery window, in days. */
+  THUMBNAIL_RETENTION_DAYS: z.coerce.number().int().min(1).default(5),
 
   /** Append-only JSONL audit log for every device write attempt. */
   AUDIT_LOG_PATH: z.string().min(1).default('./.data/audit.jsonl'),

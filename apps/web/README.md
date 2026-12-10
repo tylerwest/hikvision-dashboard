@@ -70,6 +70,7 @@ the Fastify service so cookies and CSRF stay same-origin:
 | `/system/storage`       | Disk health, capacity, free space, rolling work mode.            |
 | `/system/users`         | Admin-only device account list.                                  |
 | `/system/audit`         | Admin-only write audit log with a change summary.                |
+| `/system/tasks`         | Background timeline-preview task, queue, and storage summary.    |
 | `/offline`              | Cached PWA shell shown when the network is unavailable.          |
 | `/logout`               | Client-side logout action; also available from the user menu.    |
 
@@ -145,7 +146,8 @@ second timer.
   and UPnP state, and states when the device reports no DNS server;
   `/system/users` shows the account list.
 - The sidebar enables Live / Playback / Channels / System and adds a System
-  sub-nav (Time, Network, Storage, Users, Audit) with active-route highlighting.
+  sub-nav (Time, Network, Storage, Users, Audit, Tasks) with active-route
+  highlighting.
 - Read views are available to the signed-in operator; writes are enabled for the
   same session and enforced server-side.
 
@@ -212,17 +214,15 @@ second timer.
   rejects a download while a playback stream is open. Clicking the timeline seeks
   to that time; dragging shows the playhead timestamp so the user can release at
   the time they want. Hovering or dragging also shows a preview card from the
-  server's per-segment keyframe index; the card's clock is the frame's own source
-  time, and a miss reads "Preview not ready" rather than showing a frame from
-  another time. The settled hover time is debounced and sent to the indexer so
-  the nearest frame is generated first; a miss retries while the pointer holds
-  still, and each retry keeps that position at the front of the queue. Selecting
-  a segment starts its index so the near-start is ready before a drag. `-10 s`/`+10 s` can cross into the neighbouring segment. The
-  **Developers** toggle under `/system` (kept in browser storage) adds a
-  render-queue panel at the bottom of Playback: the active preview pass, its
-  frames and priority time, and the request waiting behind it.
-  recorded MSE path bounds its buffer so a long segment does not restart the
-  player when the browser quota is reached.
+  server's background index; the card's clock is the frame's own source time,
+  and a miss reads "Preview not ready" rather than showing a frame from another
+  time. A hover only reads the cache and never starts device work. `-10 s`/`+10 s`
+  can cross into the neighbouring segment. The recorded MSE path bounds its
+  buffer so a long segment does not restart the player when the browser quota is
+  reached.
+- `/system/tasks` shows the **Timeline previews** background task: the active
+  segment and progress, waiting queue, last result, live-view pause, playback
+  pause, and retention/storage summary. It polls while open.
 - `public/manifest.webmanifest` and `public/sw.js` provide the installable PWA.
   The worker precaches the shell and excludes every `/api/` and `/ws/` request,
   so device data and credentials are never cached. `pwa-register.tsx` registers
@@ -336,7 +336,7 @@ export H.264 2560×1440, 238 s. Frame step restarts the source by one second
 (~25 frames) because device timestamps are second-precision.
 
 The system suite (`test/system.spec.ts`) mocks the API and session and runs on
-Chromium. It covers live data on all six system pages, the offline-channel
+Chromium. It covers live data on the system pages, the offline-channel
 styling, stream parameters, the user list, serial/MAC/address rows, a degraded
 device with no warnings feed, and the per-channel edit buttons.
 `test/live-system.spec.ts` is the live counterpart and runs when

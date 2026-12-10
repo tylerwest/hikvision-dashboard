@@ -175,52 +175,6 @@ describe('PlaybackMediaService', () => {
     await expect(service.open(request)).rejects.toThrow(/shutting down/);
   });
 
-  it('tees the download to the thumbnail indexer without a second device read', async () => {
-    const client = new StubDownloadClient();
-    const child = fakeChild();
-    const spawnImpl = vi.fn(() => child) as unknown as typeof spawn;
-    const service = new PlaybackMediaService({
-      config: TEST_CONFIG,
-      client,
-      ffmpegPath: 'ffmpeg',
-      spawnImpl,
-    });
-    const received: Buffer[] = [];
-    const segments: unknown[] = [];
-    service.setThumbnailSink((stream, segment) => {
-      segments.push(segment);
-      stream.on('data', (chunk: Buffer) => received.push(chunk));
-    });
-
-    const request = {
-      channel: 1,
-      start: '1970-06-03T01:53:39Z',
-      end: '1970-06-03T02:23:28Z',
-      segmentStart: '1970-06-03T01:53:29Z',
-      playbackUri: PLAYBACK_URI,
-    };
-    expect(service.isActive()).toBe(false);
-    const opened = await service.open(request);
-    expect(service.isActive()).toBe(true);
-
-    client.source.write(Buffer.from('imkh-frame'));
-    await new Promise((resolve) => setImmediate(resolve));
-
-    expect(child.stdin.read()).toEqual(Buffer.from('imkh-frame'));
-    expect(Buffer.concat(received)).toEqual(Buffer.from('imkh-frame'));
-    expect(segments[0]).toEqual({
-      channel: 1,
-      segmentStart: '1970-06-03T01:53:29Z',
-      segmentEnd: '1970-06-03T02:23:28Z',
-      playbackUri: PLAYBACK_URI,
-    });
-    // One download feeds both the player and the index.
-    expect(client.calls).toHaveLength(1);
-
-    opened.stop();
-    expect(service.isActive()).toBe(false);
-  });
-
   it('only reports streaming while bytes flow, so a paused player frees the device', async () => {
     const clock = { now: 1_000_000 };
     const now = vi.spyOn(Date, 'now').mockImplementation(() => clock.now);
@@ -305,30 +259,6 @@ describe('PlaybackMediaService', () => {
     } finally {
       vi.useRealTimers();
     }
-  });
-
-  it('keeps playing when the thumbnail sink fails', async () => {
-    const client = new StubDownloadClient();
-    const child = fakeChild();
-    const service = new PlaybackMediaService({
-      config: TEST_CONFIG,
-      client,
-      ffmpegPath: 'ffmpeg',
-      spawnImpl: vi.fn(() => child) as unknown as typeof spawn,
-    });
-    service.setThumbnailSink(() => {
-      throw new Error('indexer exploded');
-    });
-
-    const opened = await service.open({
-      channel: 1,
-      start: '1970-06-03T01:53:29Z',
-      end: '1970-06-03T02:23:28Z',
-    });
-    client.source.write(Buffer.from('imkh-frame'));
-    await new Promise((resolve) => setImmediate(resolve));
-    expect(child.stdin.read()).toEqual(Buffer.from('imkh-frame'));
-    opened.stop();
   });
 
   it('serves the session media route and rejects unknown sessions', async () => {

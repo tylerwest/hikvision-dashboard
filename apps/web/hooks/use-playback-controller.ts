@@ -9,7 +9,6 @@ import { apiFetch } from '@/lib/api';
 import { clamp, dayWindow, formatDate, formatClock, monthLabel } from '@/lib/dates';
 import {
   isTerminalExport,
-  thumbnailIndexUrl,
   type RecordingDaysDocument,
   type RecordingItem,
   type RecordingsDocument,
@@ -101,12 +100,6 @@ export function usePlaybackController() {
       setSelected(recording);
       setPositionMs(start);
       setPlaying(autoplay);
-      // Start the preview index for the selected segment so a drag that follows
-      // finds frames instead of "not ready". Safe while playback is active: the
-      // server tees the live download instead of opening a second one.
-      void fetch(thumbnailIndexUrl(recording), { credentials: 'same-origin' }).catch(
-        () => undefined,
-      );
       const session = await playback.start(
         recording,
         new Date(start).toISOString().replace(/\.\d{3}Z$/, 'Z'),
@@ -119,15 +112,14 @@ export function usePlaybackController() {
 
   /**
    * Select a segment without opening a device download. The NVR serves one
-   * download at a time, so simply browsing the day must leave the device free
-   * for timeline previews; Play opens the session when the operator wants video.
+   * download at a time, so browsing the day leaves the device free; Play opens
+   * the session when the operator wants video.
    */
   const selectSegment = useCallback((recording: RecordingItem, atMs: number) => {
     const start = clamp(atMs, Date.parse(recording.start), Date.parse(recording.end) - FRAME_MS);
     setSelected(recording);
     setPositionMs(start);
     setPlaying(false);
-    void fetch(thumbnailIndexUrl(recording), { credentials: 'same-origin' }).catch(() => undefined);
   }, []);
 
   // A deep link from the events list wins over the device-clock default:

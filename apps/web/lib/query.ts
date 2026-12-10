@@ -3,8 +3,8 @@
 import { useQuery } from '@tanstack/react-query';
 import { apiFetch } from './api';
 import { EVENTS_POLL_MS, type EventsDocument } from './events';
+import type { ScheduledTasksDocument } from './scheduled-tasks';
 import type { LiveChannel, StreamsDocument } from './streams';
-import type { ThumbnailQueueDocument } from './recordings';
 import type { HealthDocument, SessionDocument } from './types';
 
 export interface QueryFreshness {
@@ -55,7 +55,7 @@ export const queryKeys = {
   channels: ['channels'] as const,
   streams: ['streams'] as const,
   events: ['events'] as const,
-  renderQueue: ['render-queue'] as const,
+  scheduledTasks: ['scheduled-tasks'] as const,
 };
 
 export function useHealth() {
@@ -111,13 +111,12 @@ export function useEvents(minutes: number) {
   });
 }
 
-/** Polls the preview render queue only while the developer tools are on. */
-export function useRenderQueue(enabled: boolean) {
+/** Polls the background preview task while the Scheduled tasks page is open. */
+export function useScheduledTasks() {
   return useQuery({
-    queryKey: queryKeys.renderQueue,
-    queryFn: () => apiFetch<ThumbnailQueueDocument>('/api/recordings/thumbnails/queue'),
-    refetchInterval: enabled ? 1_500 : false,
-    enabled,
+    queryKey: queryKeys.scheduledTasks,
+    queryFn: () => apiFetch<ScheduledTasksDocument>('/api/scheduled-tasks'),
+    refetchInterval: 5_000,
     staleTime: 0,
     retry: 1,
     placeholderData: (previous) => previous,

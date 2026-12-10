@@ -5,12 +5,10 @@ import { ExportPanel } from '@/components/playback/export-panel';
 import { PlaybackCalendar } from '@/components/playback/calendar';
 import { PlaybackPlayer } from '@/components/playback/player';
 import { PlaybackTimeline } from '@/components/playback/timeline';
-import { RenderQueue } from '@/components/playback/render-queue';
 import { TransportControls } from '@/components/playback/transport-controls';
 import { Freshness } from '@/components/shell/freshness';
 import { usePlaybackController } from '@/hooks/use-playback-controller';
 import { durationLabel } from '@/lib/dates';
-import { useDeveloperTools } from '@/lib/preferences';
 import { queryFreshness } from '@/lib/query';
 import { recordingDurationSeconds, recordingLabel } from '@/lib/recordings';
 
@@ -32,7 +30,6 @@ export default function PlaybackPage() {
 function PlaybackPageInner() {
   const playback = usePlaybackController();
   const { channels, streams, exportJob, notice } = playback;
-  const developerTools = useDeveloperTools();
   const freshness = queryFreshness(playback.days, { pollMs: 5 * 60_000 });
 
   return (
@@ -214,8 +211,6 @@ function PlaybackPageInner() {
           {exportJob.job ? <ExportPanel job={exportJob.job} onReset={exportJob.reset} /> : null}
         </div>
       </div>
-
-      {developerTools ? <RenderQueue /> : null}
 
       {notice ? (
         <div className={`toast toast-${notice.tone}`} role="status" aria-live="polite">

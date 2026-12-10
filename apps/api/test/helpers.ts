@@ -22,6 +22,8 @@ export const TEST_CONFIG: AppConfig = {
   EXPORT_DIR: './.data/exports',
   THUMBNAIL_DIR: './.data/test-thumbnails',
   THUMBNAIL_CACHE_BYTES: 0,
+  THUMBNAIL_POLL_SECONDS: 300,
+  THUMBNAIL_RETENTION_DAYS: 5,
   AUDIT_LOG_PATH: './.data/test-audit.jsonl',
   AUDIT_MAX_BYTES: 5 * 1024 * 1024,
   FFMPEG_PATH: 'ffmpeg',

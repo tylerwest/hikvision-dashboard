@@ -87,6 +87,33 @@ const STORAGE_DOC = {
 
 const USERS_DOC = [{ id: 1, userName: 'admin', userLevel: 'Administrator', inherent: true }];
 
+const TASKS_DOC = {
+  name: 'Timeline previews',
+  state: 'live',
+  active: null,
+  queue: [{ channel: 1, segmentStart: '2026-12-09T09:00:00Z', segmentEnd: '2026-12-09T09:30:00Z' }],
+  queueCount: 1,
+  lastPass: {
+    channel: 1,
+    segmentStart: '2026-12-09T08:00:00Z',
+    segmentEnd: '2026-12-09T08:30:00Z',
+    frames: 180,
+    complete: true,
+    outcome: 'complete',
+    reason: null,
+    endedAt: '2026-12-09T11:30:00Z',
+    durationMs: 60_000,
+    bytesRead: 1_048_576,
+  },
+  diagnosis: { stalled: false, reason: null, detail: null },
+  liveView: { active: true, channels: 1 },
+  playbackActive: false,
+  retentionDays: 5,
+  storageBytes: 2 * 1024 * 1024,
+  intervalSeconds: 10,
+  updatedAt: '2026-12-09T12:00:00Z',
+};
+
 const WARNINGS_DOC = [
   {
     id: 'ntp',
@@ -256,6 +283,13 @@ async function installSystemMocks(page: Page) {
       body: JSON.stringify(WARNINGS_DOC),
     }),
   );
+  await page.route('**/api/scheduled-tasks', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify(TASKS_DOC),
+    }),
+  );
 }
 
 test.describe('Read-only system pages (mocked device)', () => {
@@ -380,20 +414,22 @@ test.describe('Read-only system pages (mocked device)', () => {
     await expect(page.getByText('Offline channels have no snapshot.')).toHaveCount(0);
   });
 
-  test('keeps the developer tools flag across reloads', async ({ page }) => {
+  test('shows the background preview task under System', async ({ page }) => {
     await installSystemMocks(page);
     await page.goto('/system');
 
-    const toggle = page.getByRole('checkbox', { name: 'Show developer tools' });
-    await expect(toggle).not.toBeChecked();
-    await toggle.check();
-    await expect(toggle).toBeChecked();
-    expect(
-      await page.evaluate(() => window.localStorage.getItem('hikvision-dashboard:developer-tools')),
-    ).toBe('1');
-
-    await page.reload();
-    await expect(page.getByRole('checkbox', { name: 'Show developer tools' })).toBeChecked();
+    await page.getByRole('link', { name: 'Tasks', exact: true }).click();
+    await expect(page.getByRole('heading', { name: 'Scheduled tasks', level: 1 })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Timeline previews' })).toBeVisible();
+    await expect(page.getByText('Paused for live view')).toBeVisible();
+    await expect(page.getByText('Live view is open; previews resume when it stops.')).toBeVisible();
+    await expect(page.getByText('1 segment', { exact: true })).toBeVisible();
+    await expect(page.getByText('1 streaming')).toBeVisible();
+    await expect(page.getByText('Previews pause while someone is watching')).toBeVisible();
+    await expect(page.getByText('2 MB', { exact: true })).toBeVisible();
+    await expect(page.getByText('Kept for 5 days')).toBeVisible();
+    await expect(page.getByText('Complete')).toBeVisible();
+    await expect(page.locator('.plain-list li')).toHaveText(/CH 1 · 09:00:00–09:30:00/);
   });
 
   test('opens the focused channel in the live grid', async ({ page }) => {

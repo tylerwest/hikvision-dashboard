@@ -18,6 +18,7 @@ const SYSTEM_NAV = [
   { label: 'Storage', href: '/system/storage' },
   { label: 'Users', href: '/system/users' },
   { label: 'Audit', href: '/system/audit' },
+  { label: 'Tasks', href: '/system/tasks' },
 ];
 
 export function Sidebar() {

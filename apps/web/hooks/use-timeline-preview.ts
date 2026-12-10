@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import { recordingAt, thumbnailIndexUrl, thumbnailUrl, type RecordingItem } from '@/lib/recordings';
+import { recordingAt, thumbnailUrl, type RecordingItem } from '@/lib/recordings';
 
 export interface TimelinePreview {
   status: 'idle' | 'pending' | 'ready' | 'miss';
@@ -18,18 +18,12 @@ export interface PreviewState extends TimelinePreview {
 
 const EMPTY: TimelinePreview = { status: 'idle', url: null, at: null };
 const DEBOUNCE_MS = 120;
-/** Wait for the pointer to settle before re-prioritizing the server pass. */
-const ENSURE_DEBOUNCE_MS = 200;
-const RETRY_MS = 2_000;
 
 /**
- * Resolves the indexed frame for `previewMs`. The index pass runs server-side;
- * this hook only reads cached frames and retries while the pointer holds still,
- * because a frame for a mid-segment time arrives only after the pass has read
- * that far. The settled hovered time is also sent to the indexer so it
- * generates the nearest frame first, and each miss retry re-asserts that
- * priority so the pointer keeps the single device slot.
- * It never substitutes a frame from another time: a miss stays a miss.
+ * Resolves the cached frame for `previewMs`. The background scheduler builds
+ * previews after a segment is finalized; this hook only reads them, so a hover
+ * never starts device work. It never substitutes a frame from another time: a
+ * miss stays a miss.
  */
 export function useTimelinePreview(
   recordings: RecordingItem[],
@@ -51,16 +45,7 @@ export function useTimelinePreview(
     setResult((previous) => ({ ...previous, status: previous.url ? previous.status : 'pending' }));
 
     const controller = new AbortController();
-    const ensureController = new AbortController();
-    let retryTimer: ReturnType<typeof setTimeout> | undefined;
     let disposed = false;
-
-    const ensure = () => {
-      void fetch(thumbnailIndexUrl(recording, previewMs), {
-        credentials: 'same-origin',
-        signal: ensureController.signal,
-      }).catch(() => undefined);
-    };
 
     const load = () => {
       void fetch(thumbnailUrl(recording, previewMs), {
@@ -72,10 +57,6 @@ export function useTimelinePreview(
           if (disposed) return;
           if (response.status !== 200) {
             setResult({ status: 'miss', url: null, at: null });
-            // Keep the position ahead of any other queued pass and look again:
-            // a mid-segment frame only exists once the pass has read that far.
-            ensure();
-            retryTimer = setTimeout(load, RETRY_MS);
             return;
           }
           const blob = await response.blob();
@@ -91,15 +72,11 @@ export function useTimelinePreview(
         });
     };
 
-    const ensureTimer = setTimeout(ensure, ENSURE_DEBOUNCE_MS);
     const debounce = setTimeout(load, DEBOUNCE_MS);
     return () => {
       disposed = true;
       controller.abort();
-      ensureController.abort();
-      clearTimeout(ensureTimer);
       clearTimeout(debounce);
-      if (retryTimer) clearTimeout(retryTimer);
     };
   }, [recordings, previewMs]);
 
