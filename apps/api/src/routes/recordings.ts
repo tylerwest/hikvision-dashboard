@@ -3,6 +3,7 @@ import { z } from 'zod';
 import type { AppConfig } from '../config.js';
 import type { FrameExtractor } from '../jobs/ffmpeg.js';
 import type { PlaybackSnapshot } from '../jobs/playback-snapshot.js';
+import type { ThumbnailSegment, Thumbnails } from '../jobs/thumbnail-index.js';
 import { PlaybackError, playbackSourceFor, redactRtsp } from '../lib/playback.js';
 import type { RecordingsService } from '../isapi/recordings.js';
 
@@ -27,12 +28,20 @@ const snapshotQuerySchema = z.object({
   playbackUri: z.string().url().optional(),
 });
 
+const thumbnailQuerySchema = z.object({
+  channel: z.coerce.number().int().min(1).max(64),
+  segmentStart: z.string().min(1),
+  at: z.string().min(1),
+});
+
 export interface RecordingRouteDependencies {
   recordings: RecordingsService;
   config: AppConfig;
   frameExtractor: FrameExtractor;
   /** IMKH download fallback for firmware whose playback RTSP rejects Digest. */
   snapshot: PlaybackSnapshot;
+  /** Cached timeline previews built from recorded segments. */
+  thumbnails: Thumbnails;
 }
 
 export function registerRecordingRoutes(
@@ -158,5 +167,42 @@ export function registerRecordingRoutes(
       );
       return reply.code(502).send({ error: 'snapshot_unavailable' });
     }
+  });
+
+  /**
+   * The indexed frame at or before `at`, with its own source time. A miss
+   * returns 404 rather than a frame from a different moment.
+   */
+  app.get('/api/recordings/thumbnail', async (request, reply) => {
+    const query = thumbnailQuerySchema.safeParse(request.query);
+    if (!query.success) {
+      return reply.code(400).send({ error: 'invalid_request' });
+    }
+    const atMs = Date.parse(query.data.at);
+    const segmentStartMs = Date.parse(query.data.segmentStart);
+    if (
+      Number.isNaN(atMs) ||
+      Number.isNaN(segmentStartMs) ||
+      atMs < segmentStartMs - 86_400_000 ||
+      atMs > segmentStartMs + 7 * 86_400_000
+    ) {
+      return reply.code(400).send({ error: 'invalid_request' });
+    }
+
+    const segment: ThumbnailSegment = {
+      channel: query.data.channel,
+      segmentStart: new Date(segmentStartMs).toISOString().replace(/\.\d{3}Z$/, 'Z'),
+      segmentEnd: new Date(atMs).toISOString().replace(/\.\d{3}Z$/, 'Z'),
+    };
+    const hit = await dependencies.thumbnails.nearest(segment, atMs);
+    if (!hit) {
+      return reply.code(404).send({ error: 'thumbnail_unavailable' });
+    }
+    reply
+      .type('image/jpeg')
+      .header('Cache-Control', 'private, max-age=60')
+      .header('X-Content-Type-Options', 'nosniff')
+      .header('X-Thumbnail-Time', hit.at);
+    return reply.send(hit.jpeg);
   });
 }

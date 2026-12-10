@@ -5,6 +5,13 @@ import { ENDPOINTS } from '../isapi/endpoints.js';
 import { devicePlaybackUriFor, redactRtsp, type PlaybackSourceInput } from '../lib/playback.js';
 import { segmentDownloadBody, type SegmentDownloadClient } from './download.js';
 
+/**
+ * Playback counts as idle once it has not downloaded a byte for this long. A
+ * paused player keeps its HTTP response open, so wall-clock liveness alone
+ * cannot tell a watching user from an abandoned one.
+ */
+const PLAYBACK_IDLE_MS = 1_500;
+
 export interface PlaybackMediaOpenResult {
   /** Fragmented MP4 suitable for `MediaSource`. */
   stream: Readable;
@@ -22,6 +29,10 @@ export interface PlaybackMediaServiceOptions {
   client: SegmentDownloadClient;
   ffmpegPath: string;
   logger?: PlaybackMediaLogger;
+  /** Called before a new device download opens (stops a preview pass). */
+  beforeOpen?: () => void;
+  /** Called when a session stops or goes idle, so a paused preview can resume. */
+  onIdle?: () => void;
   /** Test seam; defaults to `child_process.spawn`. */
   spawnImpl?: typeof spawn;
 }
@@ -41,8 +52,15 @@ export class PlaybackMediaService {
   private readonly client: SegmentDownloadClient;
   private readonly ffmpegPath: string;
   private readonly logger: PlaybackMediaServiceOptions['logger'];
+  private readonly beforeOpen: (() => void) | undefined;
+  private readonly onIdle: (() => void) | undefined;
   private readonly spawnImpl: typeof spawn;
   private active: { stop: () => void } | undefined;
+  private opening = false;
+  /** Last time playback downloaded a byte; an idle session must not block previews. */
+  private lastActivityAt = 0;
+  /** Fires once a session stops sending bytes so a queued preview can start. */
+  private idleTimer: ReturnType<typeof setTimeout> | undefined;
   private shutdown = false;
 
   constructor(options: PlaybackMediaServiceOptions) {
@@ -50,7 +68,24 @@ export class PlaybackMediaService {
     this.client = options.client;
     this.ffmpegPath = options.ffmpegPath;
     this.logger = options.logger;
+    this.beforeOpen = options.beforeOpen;
+    this.onIdle = options.onIdle;
     this.spawnImpl = options.spawnImpl ?? spawn;
+  }
+
+  /** Whether a playback download is open or about to open right now. */
+  isActive(): boolean {
+    return this.active !== undefined || this.opening;
+  }
+
+  /**
+   * Whether playback is actively pulling bytes. A player left open but paused
+   * keeps its download registered, and the NVR can still hold it; only a
+   * session that is streaming right now should keep the preview indexer off the
+   * device.
+   */
+  isStreaming(): boolean {
+    return this.active !== undefined && Date.now() - this.lastActivityAt < PLAYBACK_IDLE_MS;
   }
 
   async open(request: PlaybackSourceInput): Promise<PlaybackMediaOpenResult> {
@@ -58,15 +93,32 @@ export class PlaybackMediaService {
       throw new Error('playback media is shutting down');
     }
 
+    // Free the device before opening the player's download: a preview index
+    // pass would otherwise serialize in front of the very seek the user wants.
+    try {
+      this.beforeOpen?.();
+    } catch (error) {
+      this.logger?.warn(`playback beforeOpen failed: ${redactRtsp(String(error))}`);
+    }
+
     // Stop the previous session before touching the device so the NVR never
     // sees two open download requests.
     this.active?.stop();
 
     const playbackUri = devicePlaybackUriFor(this.config, request);
-    const response = await this.client.postBinary(
-      ENDPOINTS.recordDownload,
-      segmentDownloadBody(playbackUri),
-    );
+    this.opening = true;
+    this.lastActivityAt = 0;
+    let response: Awaited<ReturnType<SegmentDownloadClient['postBinary']>>;
+    try {
+      response = await this.client.postBinary(
+        ENDPOINTS.recordDownload,
+        segmentDownloadBody(playbackUri),
+      );
+    } finally {
+      // The preview indexer must stay off the device from here until the
+      // session is registered below, so it cannot slip a pass into the gap.
+      this.opening = false;
+    }
 
     const child = this.spawnImpl(this.ffmpegPath, ffmpegArguments(seekOffsetSeconds(request)), {
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -79,19 +131,40 @@ export class PlaybackMediaService {
       throw new Error('ffmpeg did not expose stdout');
     }
 
+    const input: Readable = response.stream;
     let stopped = false;
     let stderr = '';
     const stop = () => {
       if (stopped) return;
       stopped = true;
+      this.clearIdleTimer();
       response.stream.destroy();
+      input.destroy();
       child.stdin?.destroy();
       child.kill();
       if (this.active === session) this.active = undefined;
+      this.notifyIdle();
     };
     const session: { stop: () => void } = { stop };
 
-    response.stream.pipe(child.stdin!);
+    // Track real activity so the indexer can use the device while the player is
+    // paused, and cancel a preview pass the moment playback resumes so a seek is
+    // never queued behind it. Attach after the pipes are wired: both the pipe
+    // and this listener receive every chunk, and no buffered byte is skipped.
+    input.on('data', () => {
+      const now = Date.now();
+      if (this.lastActivityAt !== 0 && now - this.lastActivityAt >= PLAYBACK_IDLE_MS) {
+        try {
+          this.beforeOpen?.();
+        } catch (error) {
+          this.logger?.warn(`playback resume hook failed: ${redactRtsp(String(error))}`);
+        }
+      }
+      this.lastActivityAt = now;
+      this.scheduleIdle();
+    });
+
+    input.pipe(child.stdin!);
     response.stream.on('error', (error) => {
       this.logger?.warn(`playback download failed: ${redactRtsp(error.message)}`);
       stop();
@@ -113,7 +186,9 @@ export class PlaybackMediaService {
     child.on('close', (code) => {
       if (!stopped) {
         stopped = true;
+        this.clearIdleTimer();
         if (this.active === session) this.active = undefined;
+        this.notifyIdle();
         if (code && code !== 0) {
           const tail = redactRtsp(stderr.trim().split(/\r?\n/).slice(-2).join(' '));
           this.logger?.warn(`playback ffmpeg exited ${code}: ${tail}`);
@@ -127,11 +202,49 @@ export class PlaybackMediaService {
     return { stream, stop };
   }
 
+  /** Check back once the session should have gone quiet. */
+  private scheduleIdle(): void {
+    if (this.idleTimer !== undefined) return;
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = undefined;
+      if (this.active === undefined || this.opening) return;
+      if (this.isStreaming()) {
+        this.scheduleIdle();
+        return;
+      }
+      this.notifyIdle(false);
+    }, PLAYBACK_IDLE_MS);
+    this.idleTimer.unref?.();
+  }
+
+  private clearIdleTimer(): void {
+    if (this.idleTimer === undefined) return;
+    clearTimeout(this.idleTimer);
+    this.idleTimer = undefined;
+  }
+
+  /**
+   * Let the preview indexer start a request it queued while playback owned the
+   * device. This fires when a session stops (`ended`) or when an open session
+   * goes idle; another session still opening or streaming keeps the device.
+   */
+  private notifyIdle(ended = true): void {
+    if (this.opening) return;
+    if (ended && this.active !== undefined) return;
+    if (this.isStreaming()) return;
+    try {
+      this.onIdle?.();
+    } catch (error) {
+      this.logger?.warn(`playback idle hook failed: ${redactRtsp(String(error))}`);
+    }
+  }
+
   /** Stop the active session on API shutdown. */
   cancelAll(): void {
     this.shutdown = true;
     this.active?.stop();
     this.active = undefined;
+    this.clearIdleTimer();
   }
 }
 
@@ -174,4 +287,7 @@ function seekOffsetSeconds(request: PlaybackSourceInput): number {
 export interface PlaybackMedia {
   open(request: PlaybackSourceInput): Promise<PlaybackMediaOpenResult>;
   cancelAll(): void;
+  isActive?(): boolean;
+  /** True only while the download is actually delivering bytes. */
+  isStreaming?(): boolean;
 }

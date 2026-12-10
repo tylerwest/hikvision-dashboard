@@ -64,12 +64,13 @@ the Fastify service so cookies and CSRF stay same-origin:
 | `/events`               | Polled recent recordings with the documented delay.              |
 | `/channels`             | All channels plus admin-only name/stream/plan/geometry editing.  |
 | `/system`               | Device identity, CPU/memory, uptime, warnings.                   |
-| `/system/configuration` | Stored NVR connection and read-only deployment facts.            |
+| `/system/configuration` | Stored NVR connection, preview retention, deployment facts.      |
 | `/system/time`          | Device local time, time-zone editor, and NTP server config.      |
 | `/system/network`       | IP/mask/gateway, DNS servers, MAC address, and an UPnP toggle.   |
 | `/system/storage`       | Disk health, capacity, free space, rolling work mode.            |
 | `/system/users`         | Admin-only device account list.                                  |
 | `/system/audit`         | Admin-only write audit log with a change summary.                |
+| `/system/tasks`         | Background timeline-preview task, queue, and storage summary.    |
 | `/offline`              | Cached PWA shell shown when the network is unavailable.          |
 | `/logout`               | Client-side logout action; also available from the user menu.    |
 
@@ -126,7 +127,9 @@ second timer.
   waits through the supervised API restart before returning to sign-in.
 - `components/system/configuration-panel.tsx` edits the stored connection. A
   blank password keeps the saved one; a save restarts the API and signs the
-  operator out. NTP is configured on the Time page.
+  operator out. It also sets preview retention (`1`–`30` days, default `1`):
+  saving asks for confirmation because the scheduler deletes older previews.
+  NTP is configured on the Time page.
 - `components/shell/setup-gate.tsx` redirects a signed-in dashboard to `/setup`
   only when the API explicitly reports that configuration is missing or invalid.
 - `components/system/warning-banner.tsx` is shared by every system page. It
@@ -145,7 +148,8 @@ second timer.
   and UPnP state, and states when the device reports no DNS server;
   `/system/users` shows the account list.
 - The sidebar enables Live / Playback / Channels / System and adds a System
-  sub-nav (Time, Network, Storage, Users, Audit) with active-route highlighting.
+  sub-nav (Time, Network, Storage, Users, Audit, Tasks) with active-route
+  highlighting.
 - Read views are available to the signed-in operator; writes are enabled for the
   same session and enforced server-side.
 
@@ -201,7 +205,8 @@ second timer.
   device-clock window so archive timestamps align. Rows are de-duplicated by
   playback URI.
 - `/playback` is one player and one recording at a time. The device's current day
-  is selected on first load and the newest segment autoplays. If that day has no
+  is selected on first load and its newest segment is selected, but the device
+  download waits for Play so timeline previews stay fast. If that day has no
   footage, the newest recorded day in the month is selected. Event links carry
   `channel`, `start`, `end`, and `autoplay=1` and open the exact segment. The
   Latest jump searches back up to 12 months and shows an explicit empty-archive
@@ -210,9 +215,17 @@ second timer.
   download the whole segment, which stops the player first because the recorder
   rejects a download while a playback stream is open. Clicking the timeline seeks
   to that time; dragging shows the playhead timestamp so the user can release at
-  the time they want. `-10 s`/`+10 s` can cross into the neighbouring segment. The
-  recorded MSE path bounds its buffer so a long segment does not restart the
-  player when the browser quota is reached.
+  the time they want. Hovering or dragging also shows a preview card from the
+  server's background index; the card's clock is the frame's own source time,
+  and a miss reads "Preview not ready" rather than showing a frame from another
+  time. A hover only reads the cache and never starts device work. `-10 s`/`+10 s`
+  can cross into the neighbouring segment. The recorded MSE path bounds its
+  buffer so a long segment does not restart the player when the browser quota is
+  reached.
+- `/system/tasks` shows the **Timeline previews** background task: the active
+  segment and progress, waiting queue, last result, live-view pause, playback
+  pause, and retention/storage summary. It polls while open and can pause or
+  resume the task.
 - `public/manifest.webmanifest` and `public/sw.js` provide the installable PWA.
   The worker precaches the shell and excludes every `/api/` and `/ws/` request,
   so device data and credentials are never cached. `pwa-register.tsx` registers
@@ -326,7 +339,7 @@ export H.264 2560×1440, 238 s. Frame step restarts the source by one second
 (~25 frames) because device timestamps are second-precision.
 
 The system suite (`test/system.spec.ts`) mocks the API and session and runs on
-Chromium. It covers live data on all six system pages, the offline-channel
+Chromium. It covers live data on the system pages, the offline-channel
 styling, stream parameters, the user list, serial/MAC/address rows, a degraded
 device with no warnings feed, and the per-channel edit buttons.
 `test/live-system.spec.ts` is the live counterpart and runs when

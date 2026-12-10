@@ -7,6 +7,7 @@ import { ApiError } from '@/lib/api';
 import {
   fetchConfiguration,
   saveConfiguration,
+  saveThumbnailRetention,
   testConfiguration,
   type ConfigurationDocument,
 } from '@/lib/config';
@@ -54,9 +55,17 @@ export function ConfigurationPanel() {
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [phase, setPhase] = useState<'idle' | 'testing' | 'saving' | 'restarting'>('idle');
+  const [retention, setRetention] = useState('1');
+  const [confirmRetention, setConfirmRetention] = useState(false);
+  const [retentionNotice, setRetentionNotice] = useState<string | null>(null);
+  const [retentionError, setRetentionError] = useState<string | null>(null);
+  const [retentionBusy, setRetentionBusy] = useState(false);
 
   useEffect(() => {
-    if (configuration.data) setForm(formFrom(configuration.data));
+    if (configuration.data) {
+      setForm(formFrom(configuration.data));
+      setRetention(String(configuration.data.config.thumbnails.retentionDays));
+    }
   }, [configuration.data]);
 
   const update = (field: keyof FormState, value: string) => {
@@ -134,6 +143,42 @@ export function ConfigurationPanel() {
   const onSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (valid && !busy) void apply('save');
+  };
+
+  const retentionDays = Number(retention);
+  const retentionValid =
+    Number.isInteger(retentionDays) && retentionDays >= 1 && retentionDays <= 30;
+
+  const stepRetention = (delta: number) => {
+    const next = Math.min(30, Math.max(1, (retentionValid ? retentionDays : 1) + delta));
+    setRetention(String(next));
+    setConfirmRetention(false);
+    setRetentionNotice(null);
+  };
+
+  const saveRetention = async () => {
+    if (!csrfToken) {
+      setRetentionError('Your session has expired. Sign in again.');
+      return;
+    }
+    setRetentionBusy(true);
+    setRetentionError(null);
+    setRetentionNotice(null);
+    try {
+      const saved = await saveThumbnailRetention(retentionDays, csrfToken);
+      setRetention(String(saved.retentionDays));
+      setConfirmRetention(false);
+      setRetentionNotice(
+        `Saved. Previews older than ${saved.retentionDays} day${
+          saved.retentionDays === 1 ? '' : 's'
+        } are deleted.`,
+      );
+      await configuration.refetch();
+    } catch (caught) {
+      setRetentionError(errorText(caught));
+    } finally {
+      setRetentionBusy(false);
+    }
   };
 
   const deployment = configuration.data.deployment;
@@ -246,6 +291,106 @@ export function ConfigurationPanel() {
           </button>
         </div>
       </form>
+
+      <section className="panel" aria-labelledby="previews-settings">
+        <div className="panel-heading">
+          <div>
+            <h2 id="previews-settings">Timeline previews</h2>
+            <p className="muted small">
+              How long preview images are kept. The scheduler deletes older ones.
+            </p>
+          </div>
+        </div>
+
+        <div className="field">
+          <span id="retention-label">Keep previews for</span>
+          <div className="stepper" role="group" aria-labelledby="retention-label">
+            <button
+              className="button subtle"
+              type="button"
+              aria-label="One day less"
+              onClick={() => stepRetention(-1)}
+              disabled={retentionBusy || (retentionValid && retentionDays <= 1)}
+            >
+              −
+            </button>
+            <input
+              type="number"
+              min={1}
+              max={30}
+              step={1}
+              inputMode="numeric"
+              aria-label="Retention days"
+              value={retention}
+              onChange={(event) => {
+                setRetention(event.target.value);
+                setConfirmRetention(false);
+                setRetentionNotice(null);
+              }}
+              disabled={retentionBusy}
+            />
+            <button
+              className="button subtle"
+              type="button"
+              aria-label="One day more"
+              onClick={() => stepRetention(1)}
+              disabled={retentionBusy || (retentionValid && retentionDays >= 30)}
+            >
+              +
+            </button>
+            <span className="muted small">days</span>
+          </div>
+        </div>
+
+        {retentionError ? (
+          <p className="form-error" role="alert">
+            {retentionError}
+          </p>
+        ) : retentionNotice ? (
+          <p className="form-status" role="status">
+            {retentionNotice}
+          </p>
+        ) : null}
+
+        {confirmRetention ? (
+          <div className="confirm-panel" role="alertdialog" aria-labelledby="retention-warning">
+            <p id="retention-warning" className="small">
+              Saving deletes previews older than {retentionDays} day
+              {retentionDays === 1 ? '' : 's'} from the disk. They are not recovered; only new
+              recordings get previews again.
+            </p>
+            <div className="setup-actions">
+              <button
+                className="button subtle"
+                type="button"
+                onClick={() => setConfirmRetention(false)}
+                disabled={retentionBusy}
+              >
+                Cancel
+              </button>
+              <button
+                className="button primary"
+                type="button"
+                onClick={() => void saveRetention()}
+                disabled={retentionBusy}
+              >
+                {retentionBusy ? 'Saving…' : 'Delete old previews and save'}
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="setup-actions">
+            <button
+              className="button primary"
+              type="button"
+              disabled={!retentionValid || retentionBusy || !csrfToken}
+              onClick={() => setConfirmRetention(true)}
+            >
+              Save retention
+            </button>
+          </div>
+        )}
+      </section>
 
       <section className="panel config-facts">
         <div className="panel-heading">

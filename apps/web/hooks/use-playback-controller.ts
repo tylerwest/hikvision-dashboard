@@ -110,6 +110,18 @@ export function usePlaybackController() {
     [playback],
   );
 
+  /**
+   * Select a segment without opening a device download. The NVR serves one
+   * download at a time, so browsing the day leaves the device free; Play opens
+   * the session when the operator wants video.
+   */
+  const selectSegment = useCallback((recording: RecordingItem, atMs: number) => {
+    const start = clamp(atMs, Date.parse(recording.start), Date.parse(recording.end) - FRAME_MS);
+    setSelected(recording);
+    setPositionMs(start);
+    setPlaying(false);
+  }, []);
+
   // A deep link from the events list wins over the device-clock default:
   // select its channel, month, and day, then let the segment effect clamp to
   // the recording that contains the requested time.
@@ -165,7 +177,10 @@ export function usePlaybackController() {
       const target = segmentForLink(items, pending, pendingEnd) ?? segmentAt(items, pending);
       if (target) {
         setArchiveEmpty(null);
-        void startAt(target, pending, autoplay);
+        // Only a link that asks to autoplay opens the device; otherwise leave
+        // it free so timeline previews work.
+        if (autoplay) void startAt(target, pending, true);
+        else selectSegment(target, pending);
         return;
       }
     }
@@ -173,8 +188,9 @@ export function usePlaybackController() {
     if (selected && items.some((item) => item.playbackUri === selected.playbackUri)) return;
     const first = items[0];
     if (!first) return;
-    void startAt(first, Date.parse(first.start), true);
-  }, [recordingList, selected, startAt]);
+    // Open on the newest segment, but wait for Play before taking the device.
+    selectSegment(first, Date.parse(first.start));
+  }, [recordingList, selected, startAt, selectSegment]);
 
   useEffect(() => {
     if (!notice) return;

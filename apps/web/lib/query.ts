@@ -1,8 +1,9 @@
 'use client';
 
-import { useQuery } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiFetch } from './api';
 import { EVENTS_POLL_MS, type EventsDocument } from './events';
+import { setScheduledTaskPaused, type ScheduledTasksDocument } from './scheduled-tasks';
 import type { LiveChannel, StreamsDocument } from './streams';
 import type { HealthDocument, SessionDocument } from './types';
 
@@ -54,6 +55,7 @@ export const queryKeys = {
   channels: ['channels'] as const,
   streams: ['streams'] as const,
   events: ['events'] as const,
+  scheduledTasks: ['scheduled-tasks'] as const,
 };
 
 export function useHealth() {
@@ -106,5 +108,31 @@ export function useEvents(minutes: number) {
     staleTime: 15_000,
     retry: 1,
     placeholderData: (previous) => previous,
+  });
+}
+
+/** Polls the background preview task while the Scheduled tasks page is open. */
+export function useScheduledTasks() {
+  return useQuery({
+    queryKey: queryKeys.scheduledTasks,
+    queryFn: () => apiFetch<ScheduledTasksDocument>('/api/scheduled-tasks'),
+    refetchInterval: 5_000,
+    staleTime: 0,
+    retry: 1,
+    placeholderData: (previous) => previous,
+  });
+}
+
+/** Pause or resume the preview task; the response seeds the polled state. */
+export function useScheduledTaskControl(csrfToken: string | undefined) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (paused: boolean) => {
+      if (!csrfToken) throw new Error('The session is still loading.');
+      return setScheduledTaskPaused(paused, csrfToken);
+    },
+    onSuccess: (document) => {
+      queryClient.setQueryData(queryKeys.scheduledTasks, document);
+    },
   });
 }

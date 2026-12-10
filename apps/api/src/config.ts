@@ -41,6 +41,17 @@ const baseEnvSchema = z.object({
   GO2RTC_PUBLIC_URL: z.string().url().optional(),
   EXPORT_DIR: z.string().min(1).default('./.data/exports'),
 
+  /** Timeline preview cache. One JPEG per 10 s per recorded segment. */
+  THUMBNAIL_DIR: z.string().min(1).default('./.data/thumbnails'),
+  /** Secondary bound; 5-day retention is the primary bound. */
+  THUMBNAIL_CACHE_BYTES: z.coerce
+    .number()
+    .int()
+    .min(0)
+    .default(512 * 1024 * 1024),
+  /** How often the background scheduler looks for finalized segments. */
+  THUMBNAIL_POLL_SECONDS: z.coerce.number().int().min(60).default(300),
+
   /** Append-only JSONL audit log for every device write attempt. */
   AUDIT_LOG_PATH: z.string().min(1).default('./.data/audit.jsonl'),
   /** Rotate the audit log to `audit.jsonl.1` before it grows past this size. */
@@ -88,6 +99,12 @@ export const deviceConfigSchema = z.object({
     httpPort: z.coerce.number().int().min(1).max(65_535).default(80),
     rtspPort: z.coerce.number().int().min(1).max(65_535).default(554),
   }),
+  /** Timeline preview cache policy. Older previews are deleted by the scheduler. */
+  thumbnails: z
+    .object({
+      retentionDays: z.coerce.number().int().min(1).max(30).default(1),
+    })
+    .default({ retentionDays: 1 }),
   updatedAt: z.string().optional(),
 });
 
@@ -101,6 +118,8 @@ export type AppConfig = BaseConfig & {
   NVR_RTSP_PORT: number;
   NTP_SERVER: string;
   NTP_PORT: number;
+  /** Derived from the stored operator settings, not the environment. */
+  THUMBNAIL_RETENTION_DAYS: number;
 };
 
 /**
@@ -140,6 +159,7 @@ export function toAppConfig(base: BaseConfig, device: DeviceConfig): AppConfig {
     NVR_PASS: device.nvr.password,
     NVR_HTTP_PORT: device.nvr.httpPort,
     NVR_RTSP_PORT: device.nvr.rtspPort,
+    THUMBNAIL_RETENTION_DAYS: device.thumbnails.retentionDays,
   };
 }
 
@@ -189,5 +209,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     NVR_PASS,
     NVR_HTTP_PORT,
     NVR_RTSP_PORT,
+    THUMBNAIL_RETENTION_DAYS: 1,
   };
 }

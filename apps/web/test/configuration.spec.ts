@@ -12,6 +12,7 @@ const CONFIG_DOC = {
       rtspPort: 554,
       hasPassword: true,
     },
+    thumbnails: { retentionDays: 1 },
     updatedAt: '2026-12-04T12:00:00.000Z',
   },
   deployment: {
@@ -115,5 +116,74 @@ test.describe('system configuration', () => {
       httpPort: 80,
       rtspPort: 554,
     });
+  });
+
+  test('warns before saving a shorter preview retention', async ({ page, context }) => {
+    let saved: Record<string, unknown> | null = null;
+    await context.addCookies([{ name: 'sid', value: 'test-session', url: WEB_URL }]);
+
+    await page.route('**/api/setup', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: '{"required":false}' }),
+    );
+    await page.route('**/api/session', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          user: { name: 'admin' },
+          csrfToken: 'test-csrf',
+          expiresAt: '2026-12-05T12:00:00.000Z',
+        }),
+      }),
+    );
+    await page.route('**/api/health', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          degraded: false,
+          checkedAt: '2026-12-04T12:00:00.000Z',
+          accountLock: null,
+          device: null,
+          clock: null,
+          storage: null,
+          channels: [],
+          media: { reachable: true, checkedAt: '2026-12-04T12:00:00.000Z' },
+          warnings: [],
+        }),
+      }),
+    );
+    await page.route('**/api/config/thumbnails', (route) => {
+      saved = route.request().postDataJSON() as Record<string, unknown>;
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ retentionDays: 3 }),
+      });
+    });
+    await page.route('**/api/config', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(CONFIG_DOC),
+      }),
+    );
+
+    await page.goto('/system/configuration');
+    await expect(page.getByLabel('Retention days')).toHaveValue('1');
+
+    await page.getByRole('button', { name: 'One day more' }).click();
+    await page.getByRole('button', { name: 'One day more' }).click();
+    await expect(page.getByLabel('Retention days')).toHaveValue('3');
+
+    await page.getByRole('button', { name: 'Save retention' }).click();
+    await expect(page.getByRole('alertdialog')).toContainText(
+      'Saving deletes previews older than 3 days from the disk.',
+    );
+    expect(saved).toBeNull();
+
+    await page.getByRole('button', { name: 'Delete old previews and save' }).click();
+    await expect(page.getByText('Saved. Previews older than 3 days are deleted.')).toBeVisible();
+    expect(saved).toEqual({ retentionDays: 3 });
   });
 });

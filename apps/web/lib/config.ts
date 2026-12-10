@@ -10,6 +10,7 @@ export interface PublicDeviceConfig {
     rtspPort: number;
     hasPassword: true;
   };
+  thumbnails: { retentionDays: number };
   updatedAt?: string;
 }
 
@@ -49,6 +50,18 @@ export function saveConfiguration(
   return apiFetch('/api/config', {
     method: 'PUT',
     body: JSON.stringify(input),
+    csrfToken,
+  });
+}
+
+/** Save the preview retention window; older previews are pruned right away. */
+export function saveThumbnailRetention(
+  retentionDays: number,
+  csrfToken: string,
+): Promise<{ retentionDays: number }> {
+  return apiFetch('/api/config/thumbnails', {
+    method: 'PUT',
+    body: JSON.stringify({ retentionDays }),
     csrfToken,
   });
 }

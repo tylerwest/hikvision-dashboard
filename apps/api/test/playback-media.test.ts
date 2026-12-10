@@ -88,6 +88,37 @@ describe('PlaybackMediaService', () => {
     expect(client.source.destroyed).toBe(true);
   });
 
+  it('stops a pending preview pass before opening its download', async () => {
+    const order: string[] = [];
+    const client = new StubDownloadClient();
+    const original = client.postBinary.bind(client);
+    client.postBinary = async (path: string, body: string) => {
+      order.push('download');
+      return original(path, body);
+    };
+    const child = fakeChild();
+    const spawnImpl = vi.fn(() => child) as unknown as typeof spawn;
+    const service = new PlaybackMediaService({
+      config: TEST_CONFIG,
+      client,
+      ffmpegPath: 'ffmpeg',
+      spawnImpl,
+      beforeOpen: () => order.push('beforeOpen'),
+    });
+
+    const opened = await service.open({
+      channel: 1,
+      start: '1970-06-03T01:53:39Z',
+      end: '1970-06-03T02:23:28Z',
+      segmentStart: '1970-06-03T01:53:29Z',
+      playbackUri: PLAYBACK_URI,
+    });
+
+    // The preview pass must release the single device slot first.
+    expect(order).toEqual(['beforeOpen', 'download']);
+    opened.stop();
+  });
+
   it('carries the segment start and rejects one outside the recording', async () => {
     const fakeGo2Rtc = {
       registerStream: vi.fn(async () => undefined),
@@ -142,6 +173,92 @@ describe('PlaybackMediaService', () => {
     service.cancelAll();
     expect(second.kill).toHaveBeenCalled();
     await expect(service.open(request)).rejects.toThrow(/shutting down/);
+  });
+
+  it('only reports streaming while bytes flow, so a paused player frees the device', async () => {
+    const clock = { now: 1_000_000 };
+    const now = vi.spyOn(Date, 'now').mockImplementation(() => clock.now);
+    const client = new StubDownloadClient();
+    const child = fakeChild();
+    const beforeOpen = vi.fn();
+    const service = new PlaybackMediaService({
+      config: TEST_CONFIG,
+      client,
+      ffmpegPath: 'ffmpeg',
+      beforeOpen,
+      spawnImpl: vi.fn(() => child) as unknown as typeof spawn,
+    });
+
+    const opened = await service.open({
+      channel: 1,
+      start: '1970-06-03T01:53:39Z',
+      end: '1970-06-03T02:23:28Z',
+      segmentStart: '1970-06-03T01:53:29Z',
+      playbackUri: PLAYBACK_URI,
+    });
+    expect(service.isActive()).toBe(true);
+    expect(service.isStreaming()).toBe(false);
+
+    client.source.write(Buffer.from('imkh-frame'));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(service.isStreaming()).toBe(true);
+
+    // A paused player keeps the response open but sends no bytes: the device is
+    // no longer busy as far as the preview indexer is concerned.
+    clock.now += 5_000;
+    expect(service.isStreaming()).toBe(false);
+
+    // When playback resumes after that gap, any preview pass still running must
+    // stop so the player's download is not queued behind it.
+    beforeOpen.mockClear();
+    client.source.write(Buffer.from('imkh-frame'));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(service.isStreaming()).toBe(true);
+    expect(beforeOpen).toHaveBeenCalledTimes(1);
+
+    opened.stop();
+    now.mockRestore();
+  });
+
+  it('frees the device when an open session stops sending bytes', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    try {
+      const client = new StubDownloadClient();
+      const child = fakeChild();
+      const onIdle = vi.fn();
+      const service = new PlaybackMediaService({
+        config: TEST_CONFIG,
+        client,
+        ffmpegPath: 'ffmpeg',
+        onIdle,
+        spawnImpl: vi.fn(() => child) as unknown as typeof spawn,
+      });
+
+      const opened = await service.open({
+        channel: 1,
+        start: '1970-06-03T01:53:39Z',
+        end: '1970-06-03T02:23:28Z',
+        segmentStart: '1970-06-03T01:53:29Z',
+        playbackUri: PLAYBACK_URI,
+      });
+      client.source.write(Buffer.from('imkh-frame'));
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(onIdle).not.toHaveBeenCalled();
+
+      // The session is still registered, but it has gone quiet: a preview that
+      // queued behind it must be able to start without waiting for a tab close.
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(service.isActive()).toBe(true);
+      expect(onIdle).toHaveBeenCalledTimes(1);
+
+      // Stopping the session is a second, final hand-off; no timer is left
+      // behind to fire again.
+      opened.stop();
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(onIdle).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('serves the session media route and rejects unknown sessions', async () => {

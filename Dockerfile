@@ -64,6 +64,7 @@ ENV NODE_ENV=production \
     API_ORIGIN=http://127.0.0.1:3000 \
     GO2RTC_URL=http://127.0.0.1:1984 \
     EXPORT_DIR=/data/exports \
+    THUMBNAIL_DIR=/data/thumbnails \
     AUDIT_LOG_PATH=/data/audit.jsonl \
     CONFIG_PATH=/data/config.json \
     GO2RTC_CONFIG=/data/go2rtc.yaml \
@@ -101,7 +102,7 @@ RUN chmod +x /etc/cont-init.d/* \
       /etc/services.d/*/run \
       /etc/services.d/*/finish \
       /etc/services.d/*/log/run \
-  && mkdir -p /data/exports \
+  && mkdir -p /data/exports /data/thumbnails \
   && chown -R node:node /data /app/web /app/apps/api
 
 EXPOSE 3001/tcp 1984/tcp 8555/tcp 8555/udp

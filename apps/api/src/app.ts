@@ -15,9 +15,11 @@ import { registerEditorWriteRoutes } from './routes/editor-write.js';
 import { registerEventRoutes } from './routes/events.js';
 import { registerExportRoutes } from './routes/exports.js';
 import { registerHealthRoutes } from './routes/health.js';
+import { registerLiveViewRoutes } from './routes/live-view.js';
 import { registerPlaybackRoutes } from './routes/playback.js';
 import { registerRecordingPlanRoutes } from './routes/recording-plan.js';
 import { registerRecordingRoutes } from './routes/recordings.js';
+import { registerScheduledTaskRoutes } from './routes/scheduled-tasks.js';
 import { registerSessionRoutes } from './routes/session.js';
 import { registerSetupStatusRoute } from './routes/setup.js';
 import { registerSnapshotRoutes } from './routes/snapshot.js';
@@ -52,6 +54,7 @@ export interface BuiltApp {
   recordings: ReturnType<typeof createServices>['recordings'];
   playback: ReturnType<typeof createServices>['playback'];
   playbackMedia: ReturnType<typeof createServices>['playbackMedia'];
+  thumbnailScheduler: ReturnType<typeof createServices>['thumbnailScheduler'];
   exportQueue: ReturnType<typeof createServices>['exportQueue'];
   sessions: ReturnType<typeof createServices>['sessions'];
   loginLimiter: ReturnType<typeof createServices>['loginLimiter'];
@@ -84,6 +87,10 @@ export function buildApp(config: AppConfig, options: BuildAppOptions = {}): Buil
     playback,
     playbackMedia,
     playbackSnapshot,
+    playbackThumbnails,
+    thumbnailScheduler,
+    thumbnailPolicy,
+    liveView,
     exportQueue,
     frameExtractor,
     writeClient,
@@ -116,14 +123,24 @@ export function buildApp(config: AppConfig, options: BuildAppOptions = {}): Buil
         configPath: config.CONFIG_PATH,
         logger: app.log,
       }),
+    thumbnailPolicy,
+    onThumbnailRetention: () => thumbnailScheduler.retentionChanged(),
   });
   registerHealthRoutes(app, health);
   registerChannelRoutes(app, channels);
   registerSystemRoutes(app, system, health, config);
   registerStreamRoutes(app, config);
   registerSnapshotRoutes(app, { channels, client });
-  registerRecordingRoutes(app, { recordings, config, frameExtractor, snapshot: playbackSnapshot });
+  registerRecordingRoutes(app, {
+    recordings,
+    config,
+    frameExtractor,
+    snapshot: playbackSnapshot,
+    thumbnails: playbackThumbnails,
+  });
   registerPlaybackRoutes(app, playback, playbackMedia);
+  registerScheduledTaskRoutes(app, thumbnailScheduler);
+  registerLiveViewRoutes(app, liveView);
   registerExportRoutes(app, exportQueue);
   registerAuditRoutes(app, audit);
   registerSystemWriteRoutes(app, {
@@ -143,6 +160,8 @@ export function buildApp(config: AppConfig, options: BuildAppOptions = {}): Buil
     live.stopPeriodic();
     exportQueue.cancelAll();
     playbackMedia.cancelAll();
+    thumbnailScheduler.stop();
+    playbackThumbnails.cancel();
     await playback.stopAll();
   });
 
@@ -210,6 +229,7 @@ export function buildApp(config: AppConfig, options: BuildAppOptions = {}): Buil
     recordings,
     playback,
     playbackMedia,
+    thumbnailScheduler,
     exportQueue,
     sessions,
     loginLimiter,

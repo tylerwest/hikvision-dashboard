@@ -28,6 +28,7 @@ const DEVICE: DeviceConfig = {
     httpPort: 80,
     rtspPort: 554,
   },
+  thumbnails: { retentionDays: 3 },
 };
 
 afterEach(async () => {

@@ -62,6 +62,18 @@ export function formatDate(value: string | number): string {
   return new Date(ms).toISOString().slice(0, 10);
 }
 
+/** Short weekday and date, e.g. `Wed, Dec 9`, in device (UTC) time. */
+export function formatDay(value: string | number): string {
+  const ms = typeof value === 'number' ? value : parseIso(value);
+  if (Number.isNaN(ms)) return 'unknown day';
+  return new Intl.DateTimeFormat('en-US', {
+    weekday: 'short',
+    month: 'short',
+    day: 'numeric',
+    timeZone: 'UTC',
+  }).format(new Date(ms));
+}
+
 export function durationLabel(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds <= 0) return '0 s';
   const whole = Math.round(seconds);

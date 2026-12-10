@@ -35,10 +35,10 @@ If you're curious about the development process and approach, check out the
 
 - **Live view** over WebRTC, with MSE and HLS fallback; sub-stream grid tiles and
   main-stream fullscreen.
-- **Playback and export** from the device archive, with a calendar, timeline,
-  transport controls, snapshots, and MP4 downloads.
+- **Playback and export** from the device archive, with a calendar, timeline
+  previews, transport controls, snapshots, and MP4 downloads.
 - **System pages** for identity, time and NTP, network, storage, channels, users,
-  and warnings.
+  warnings, and scheduled tasks.
 - **Safe settings changes** with read-back and an audit record for every device
   write.
 - **One place for alerts**, events, and the connection's health.

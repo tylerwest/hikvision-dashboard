@@ -62,6 +62,8 @@ export function deviceFromInput(
       httpPort: input.httpPort,
       rtspPort: input.rtspPort,
     },
+    // A connection change keeps the operator's preview policy.
+    thumbnails: existing?.thumbnails ?? { retentionDays: 1 },
   };
 }
 
@@ -115,6 +117,19 @@ export class ConfigurationService {
   async current(): Promise<DeviceConfig | null> {
     const stored = await readDeviceConfig(this.options.configPath);
     return stored.status === 'ok' ? stored.config : null;
+  }
+
+  /**
+   * Save the preview retention window. This is not an NVR connection change, so
+   * it applies in place: no device authentication, no restart.
+   */
+  async saveThumbnailRetention(retentionDays: number): Promise<DeviceConfig> {
+    const stored = await readDeviceConfig(this.options.configPath);
+    if (stored.status !== 'ok') throw new ConfigurationAuthError();
+    return writeDeviceConfig(this.options.configPath, {
+      ...stored.config,
+      thumbnails: { retentionDays },
+    });
   }
 
   private async persist(device: DeviceConfig): Promise<DeviceConfig> {
