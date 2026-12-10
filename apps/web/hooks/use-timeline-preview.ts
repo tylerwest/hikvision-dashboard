@@ -17,7 +17,7 @@ export interface PreviewState extends TimelinePreview {
 }
 
 const EMPTY: TimelinePreview = { status: 'idle', url: null, at: null };
-const DEBOUNCE_MS = 120;
+const DEBOUNCE_MS = 50;
 
 /**
  * Resolves the cached frame for `previewMs`. The background scheduler builds
