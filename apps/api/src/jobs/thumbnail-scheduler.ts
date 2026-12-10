@@ -209,7 +209,7 @@ export class ThumbnailScheduler {
   private async readDeviceNow(): Promise<number | null> {
     try {
       const value = await this.deviceTime();
-      const ms = value ? Date.parse(value) : Number.NaN;
+      const ms = value ? deviceWallClockMs(value) : Number.NaN;
       return Number.isFinite(ms) ? ms : null;
     } catch {
       return null;
@@ -270,7 +270,14 @@ export class ThumbnailScheduler {
         };
         try {
           const progress = await this.thumbnails.progress(segment);
-          if (progress.complete) continue;
+          // A manifest built while the device was still recording covers a
+          // clipped end; treat it as unfinished so it is extended to the real
+          // end instead of leaving the newest minutes without previews.
+          const coversEnd =
+            progress.complete &&
+            progress.manifestEnd !== null &&
+            Date.parse(progress.manifestEnd) === Date.parse(segment.segmentEnd);
+          if (coversEnd) continue;
         } catch {
           continue;
         }
@@ -369,4 +376,18 @@ export class ThumbnailScheduler {
     }
     this.pump();
   }
+}
+
+/**
+ * The archive labels segments in the device's wall-clock time, not in UTC. An
+ * NVR whose clock is set to a non-UTC zone reports `2026-12-09T22:12:26-06:00`
+ * while its newest segment ends at `2026-12-09T22:12`, so finalization and
+ * retention must compare against that wall clock. Parsing the ISO instant
+ * would put the device six hours ahead and mark the still-recording segment
+ * finalized at a truncated end.
+ */
+function deviceWallClockMs(value: string): number {
+  const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})/.exec(value);
+  const ms = Date.parse(match ? `${match[1]}Z` : value);
+  return Number.isFinite(ms) ? ms : Number.NaN;
 }

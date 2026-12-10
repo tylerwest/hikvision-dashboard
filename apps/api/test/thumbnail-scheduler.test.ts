@@ -30,7 +30,12 @@ function stubThumbnails(overrides: Partial<Thumbnails> = {}): Thumbnails {
       complete: true,
       reason: null,
     })),
-    progress: vi.fn(async () => ({ state: 'missing' as const, frames: [], complete: false })),
+    progress: vi.fn(async () => ({
+      state: 'missing' as const,
+      frames: [],
+      complete: false,
+      manifestEnd: null,
+    })),
     queue: vi.fn(async () => ({
       active: null,
       lastPass: null,
@@ -101,6 +106,30 @@ describe('ThumbnailScheduler', () => {
     const calls = vi.mocked(thumbnails.index).mock.calls.map(([item]) => item.segmentStart);
     expect(calls).toEqual(['2026-12-09T10:20:00Z', '2026-12-09T10:00:00Z']);
     await expect(task.snapshot()).resolves.toMatchObject({ queueCount: 0, state: 'idle' });
+  });
+
+  it('finalizes on the device wall clock, not the ISO offset', async () => {
+    const thumbnails = stubThumbnails();
+    const task = scheduler(thumbnails, {
+      // The NVR clock sits in a non-UTC zone; its newest segment ends at 22:12.
+      deviceTime: async () => '2026-12-09T22:12:26-06:00',
+      recordings: {
+        search: async () => ({
+          items: [
+            segment('2026-12-09T21:25:32Z', '2026-12-09T22:04:49Z'),
+            segment('2026-12-09T22:04:49Z', '2026-12-09T22:12:48Z'),
+          ],
+        }),
+      },
+    });
+    schedulers.push(task);
+
+    await task.tick();
+    await waitFor(() => vi.mocked(thumbnails.index).mock.calls.length === 1, 'the closed segment');
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    const calls = vi.mocked(thumbnails.index).mock.calls.map(([item]) => item.segmentStart);
+    expect(calls).toEqual(['2026-12-09T21:25:32Z']);
   });
 
   it('pauses for live view and resumes when the last viewer leaves', async () => {

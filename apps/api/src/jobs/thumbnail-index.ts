@@ -55,6 +55,8 @@ export interface ThumbnailProgress {
   state: ThumbnailState;
   frames: ThumbnailFrame[];
   complete: boolean;
+  /** End the stored manifest covers, when one exists. */
+  manifestEnd: string | null;
 }
 
 export interface ThumbnailHit {
@@ -222,7 +224,11 @@ export class ThumbnailIndexService {
     }
 
     const manifest = await this.readManifest(segment);
-    if (manifest?.complete) {
+    // A manifest is only reusable when it covers the same segment end. An NVR
+    // reports the still-recording segment clipped at its current end, so an
+    // earlier pass can mark a partial range complete; re-indexing extends it to
+    // the real end instead of leaving the newest minutes without previews.
+    if (manifest?.complete && Date.parse(manifest.segmentEnd) === Date.parse(segment.segmentEnd)) {
       return {
         outcome: 'complete',
         frames: manifest.frames.length,
@@ -882,6 +888,7 @@ function progressOf(manifest: ThumbnailManifest | null, state: ThumbnailState): 
     state,
     frames: manifest?.frames ?? [],
     complete: Boolean(manifest?.complete),
+    manifestEnd: manifest?.segmentEnd ?? null,
   };
 }
 

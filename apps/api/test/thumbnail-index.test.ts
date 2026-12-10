@@ -245,6 +245,54 @@ describe('ThumbnailIndexService', () => {
     expect(client.calls).toHaveLength(0);
   });
 
+  it('extends a complete manifest whose end was clipped while recording', async () => {
+    const dir = await tempDir();
+    dirs.push(dir);
+    const client = new StubDownloadClient();
+    const child = fakeChild();
+    const spawnImpl = vi.fn(() => child) as unknown as typeof spawn;
+    const service = new ThumbnailIndexService({
+      config: TEST_CONFIG,
+      client,
+      ffmpegPath: 'ffmpeg',
+      dir,
+      spawnImpl,
+    });
+    // The device reports a still-recording segment clipped at its current end.
+    const clippedEnd = '1970-06-03T01:53:39Z';
+    const path = join(dir, '1', String(Date.parse(SEGMENT.segmentStart)));
+    await mkdir(path, { recursive: true });
+    await writeFile(
+      join(path, 'manifest.json'),
+      JSON.stringify({
+        version: 1,
+        channel: 1,
+        segmentStart: SEGMENT.segmentStart,
+        segmentEnd: clippedEnd,
+        intervalSeconds: 10,
+        complete: true,
+        bytes: 10,
+        updatedAt: SEGMENT.segmentStart,
+        frames: [{ at: SEGMENT.segmentStart, bytes: 10 }],
+      }),
+    );
+
+    await expect(service.progress(SEGMENT)).resolves.toMatchObject({
+      state: 'complete',
+      manifestEnd: clippedEnd,
+    });
+
+    const running = service.index(SEGMENT);
+    await waitForSpawn(spawnImpl);
+    await writeFrame(child, 2, 250);
+    client.sources[0]?.end();
+
+    await expect(running).resolves.toMatchObject({ outcome: 'complete', frames: 2 });
+    const hit = await service.nearest(SEGMENT, Date.parse(SEGMENT.segmentEnd));
+    expect(hit?.at).toBe('1970-06-03T01:53:39Z');
+    await expect(service.progress(SEGMENT)).resolves.toMatchObject({ state: 'complete' });
+  });
+
   it('reports the active pass and its progress', async () => {
     const dir = await tempDir();
     dirs.push(dir);
@@ -479,7 +527,12 @@ describe('thumbnail routes', () => {
         complete: true,
         reason: null,
       })),
-      progress: vi.fn(async () => ({ state: 'missing' as const, frames: [], complete: false })),
+      progress: vi.fn(async () => ({
+        state: 'missing' as const,
+        frames: [],
+        complete: false,
+        manifestEnd: null,
+      })),
       queue: vi.fn(async () => ({
         active: null,
         lastPass: null,
