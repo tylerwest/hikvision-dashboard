@@ -314,6 +314,8 @@ test.describe('Read-only system pages (mocked device)', () => {
     await expect(page.getByText('02:00:00:00:00:00')).toBeVisible();
     await expect(page.getByText('3%')).toBeVisible();
     await expect(page.getByText('131d 0h').first()).toBeVisible();
+    await expect(page.getByText('Download from NVR')).toBeVisible();
+    await expect(page.getByText('100 Mbit/s')).toBeVisible();
     await expect(page.locator('.warning-item')).toHaveCount(3);
     await expect(page.getByText('UPnP is enabled.')).toBeVisible();
     await expect(page.getByText('2 channels offline.')).toBeVisible();

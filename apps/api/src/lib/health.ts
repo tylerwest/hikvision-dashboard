@@ -3,6 +3,7 @@ import type { RequestOptions } from '../isapi/client.js';
 import { IsapiDeviceError, IsapiError, IsapiHttpError, IsapiLockedError } from '../isapi/errors.js';
 import { asArray, asRecord, child, numberValue, textValue, type XmlRecord } from '../isapi/xml.js';
 import { parseDeviceChannels } from './channels.js';
+import { RxThroughputSampler, type RxBytesReader } from './throughput.js';
 
 export interface HealthClient {
   get<T>(path: string, options?: RequestOptions): Promise<T>;
@@ -85,6 +86,13 @@ export interface HealthDocument {
   uptimeSeconds: number | null;
   /** Free RAM in MB as the device reports it; null when unavailable. */
   memoryAvailableMb: number | null;
+  /**
+   * Smoothed inbound byte rate of this process's network namespace
+   * (bytes/second). In the shipped container that is dominated by streams
+   * downloaded from the NVR. Null until two samples exist or when the
+   * counters are unavailable.
+   */
+  networkRxBytesPerSecond: number | null;
   warnings: string[];
 }
 
@@ -117,6 +125,8 @@ export interface HealthServiceOptions {
    * instead of waiting for the next scheduled sync.
    */
   onRecovered?: (document: HealthDocument) => void;
+  /** Receive-counter source for the throughput sample. Test seam. */
+  readRxBytes?: RxBytesReader;
 }
 
 const FETCHES = [
@@ -148,6 +158,7 @@ export class HealthService {
   private wasDegraded: boolean | undefined;
   /** Device uptime at the previous build; a drop means the device rebooted. */
   private lastUptimeSeconds: number | null | undefined;
+  private readonly throughput: RxThroughputSampler;
 
   constructor(client: HealthClient, options: HealthServiceOptions = {}) {
     this.client = client;
@@ -156,6 +167,7 @@ export class HealthService {
     this.mediaCheck = options.mediaCheck;
     this.onRecovered = options.onRecovered;
     this.logger = options.logger;
+    this.throughput = new RxThroughputSampler(options.readRxBytes);
   }
 
   /** Bounded ring of state transitions (newest last), for diagnostics. */
@@ -432,6 +444,7 @@ export class HealthService {
               ...(mediaProbe.streams ? { streams: mediaProbe.streams } : {}),
             },
       ...toStatus(value('status')),
+      networkRxBytesPerSecond: this.throughput.update(this.now()),
       warnings,
     };
   }

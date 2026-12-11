@@ -50,6 +50,8 @@ export interface HealthDocument {
   uptimeSeconds?: number | null;
   /** Free device RAM in MB; null when unavailable. */
   memoryAvailableMb?: number | null;
+  /** Smoothed inbound bytes/second (NVR streams dominate); null when unavailable. */
+  networkRxBytesPerSecond?: number | null;
   warnings: string[];
 }
 

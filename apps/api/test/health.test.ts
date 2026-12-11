@@ -123,6 +123,27 @@ describe('HealthService', () => {
     expect(health.warnings).toEqual([]);
   });
 
+  it('reports the inbound byte rate between builds, null on the first', async () => {
+    const client = new StubClient(documents());
+    let now = 1_000_000;
+    const rx = [1_000_000_000, 1_125_000_000];
+    let index = 0;
+    const service = new HealthService(client, {
+      now: () => now,
+      ttlMs: 10_000,
+      readRxBytes: () => rx[Math.min(index++, rx.length - 1)] ?? null,
+    });
+
+    expect((await service.get()).networkRxBytesPerSecond).toBeNull();
+    expect(index).toBe(1);
+    // A cached get() within the TTL does not resample.
+    expect((await service.get()).networkRxBytesPerSecond).toBeNull();
+    expect(index).toBe(1);
+    now += 10_000;
+    expect((await service.get()).networkRxBytesPerSecond).toBe(12_500_000);
+    expect(index).toBe(2);
+  });
+
   it('caches the document for 10 seconds and coalesces concurrent calls', async () => {
     const client = new StubClient(documents());
     let now = 1_000_000;

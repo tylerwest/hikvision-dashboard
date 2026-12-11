@@ -151,6 +151,28 @@ export function formatFreeSpace(megabytes: number | null | undefined): string {
   return `${formatStorage(megabytes)} free`;
 }
 
+/** Byte rate as a network speed: `8.4 Mbit/s`, `100 KB/s`. */
+export function formatThroughput(bytesPerSecond: number | null | undefined): string {
+  if (bytesPerSecond === null || bytesPerSecond === undefined) return 'Unknown';
+  if (!Number.isFinite(bytesPerSecond) || bytesPerSecond < 0) return 'Unknown';
+  const bits = bytesPerSecond * 8;
+  if (bits >= 1_000_000) {
+    const megabits = bits / 1_000_000;
+    const shown =
+      megabits >= 100
+        ? `${Math.round(megabits)}`
+        : megabits >= 10
+          ? megabits.toFixed(1)
+          : megabits.toFixed(2);
+    return `${shown} Mbit/s`;
+  }
+  if (bytesPerSecond >= 1_000) {
+    const kilobytes = bytesPerSecond / 1_000;
+    return `${kilobytes >= 100 ? Math.round(kilobytes) : kilobytes.toFixed(1)} KB/s`;
+  }
+  return `${Math.round(bytesPerSecond)} B/s`;
+}
+
 export function formatUptime(seconds: number | null | undefined): string {
   if (seconds === null || seconds === undefined || !Number.isFinite(seconds)) return 'Unknown';
   const days = Math.floor(seconds / 86_400);
