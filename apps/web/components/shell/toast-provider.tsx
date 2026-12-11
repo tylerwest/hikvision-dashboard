@@ -30,7 +30,7 @@ export interface ToastContextValue {
   dismiss: (id: string) => void;
   /** Mark one more stream as closing; shows the shared closing toast. */
   beginStreamClose: () => void;
-  /** One closing stream is confirmed closed; hides the toast when none remain. */
+  /** One closing stream is confirmed closed; the toast hides when none remain. */
   endStreamClose: () => void;
 }
 
@@ -59,14 +59,17 @@ export function useToast(): ToastContextValue {
 
 /**
  * Global toasts live in the root provider, so they survive client-side page
- * transitions. Ordinary toasts dismiss after 5 s; the stream-closing toast
- * is persistent and is removed only when the close is confirmed.
+ * transitions. Ordinary toasts dismiss after 5 s. The stream-closing toast
+ * shows from close initiation, stays for at least 5 s so fast closes are
+ * still visible, and stays beyond that until the close is confirmed.
  */
 export function ToastProvider({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const timersRef = useRef(new Map<string, number>());
   const nextIdRef = useRef(0);
   const streamCloseCountRef = useRef(0);
+  const streamCloseStartedAtRef = useRef<number | null>(null);
+  const streamCloseTimerRef = useRef<number | undefined>(undefined);
 
   const clearTimer = useCallback((id: string) => {
     const timer = timersRef.current.get(id);
@@ -76,13 +79,24 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  const clearStreamCloseTimer = useCallback(() => {
+    if (streamCloseTimerRef.current !== undefined) {
+      window.clearTimeout(streamCloseTimerRef.current);
+      streamCloseTimerRef.current = undefined;
+    }
+  }, []);
+
   const dismiss = useCallback(
     (id: string) => {
       clearTimer(id);
-      if (id === STREAM_CLOSING_TOAST_ID) streamCloseCountRef.current = 0;
+      if (id === STREAM_CLOSING_TOAST_ID) {
+        clearStreamCloseTimer();
+        streamCloseCountRef.current = 0;
+        streamCloseStartedAtRef.current = null;
+      }
       setToasts((current) => current.filter((toast) => toast.id !== id));
     },
-    [clearTimer],
+    [clearStreamCloseTimer, clearTimer],
   );
 
   const notify = useCallback(
@@ -108,13 +122,36 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   );
 
   const beginStreamClose = useCallback(() => {
+    // A new close during the previous one's minimum-display tail cancels
+    // the pending dismissal and starts a fresh episode.
+    clearStreamCloseTimer();
+    if (streamCloseCountRef.current === 0) {
+      streamCloseStartedAtRef.current = Date.now();
+    }
     streamCloseCountRef.current += 1;
     notify(STREAM_CLOSING_MESSAGE, 'info', { id: STREAM_CLOSING_TOAST_ID, persistent: true });
-  }, [notify]);
+  }, [clearStreamCloseTimer, notify]);
 
   const endStreamClose = useCallback(() => {
     streamCloseCountRef.current = Math.max(0, streamCloseCountRef.current - 1);
-    if (streamCloseCountRef.current === 0) dismiss(STREAM_CLOSING_TOAST_ID);
+    if (streamCloseCountRef.current > 0) return;
+    const startedAt = streamCloseStartedAtRef.current;
+    if (startedAt === null) {
+      dismiss(STREAM_CLOSING_TOAST_ID);
+      return;
+    }
+    // Confirmed closed, but hold the toast until the minimum display has
+    // elapsed so an instant close is still seen; a slow close simply
+    // holds it until now.
+    const remainingMs = TOAST_TIMEOUT_MS - (Date.now() - startedAt);
+    if (remainingMs <= 0) {
+      dismiss(STREAM_CLOSING_TOAST_ID);
+      return;
+    }
+    streamCloseTimerRef.current = window.setTimeout(() => {
+      streamCloseTimerRef.current = undefined;
+      dismiss(STREAM_CLOSING_TOAST_ID);
+    }, remainingMs);
   }, [dismiss]);
 
   useEffect(() => {
@@ -122,6 +159,10 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     return () => {
       for (const timer of timers.values()) window.clearTimeout(timer);
       timers.clear();
+      if (streamCloseTimerRef.current !== undefined) {
+        window.clearTimeout(streamCloseTimerRef.current);
+        streamCloseTimerRef.current = undefined;
+      }
     };
   }, []);
 

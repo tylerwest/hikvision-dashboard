@@ -799,13 +799,13 @@ test.describe('Playback UI (mocked device)', () => {
   test('shows the stream-closing toast until the close is confirmed, across pages', async ({
     page,
   }) => {
-    // Hold each playback DELETE open so the toast's lifetime is observable:
-    // it must appear while the close waits, survive the 5 s ordinary-toast
-    // timeout and a page transition, and disappear only on confirmation.
+    // The DELETE gate starts open (a fast close) and is held for the
+    // cross-page leg below, so both lifetimes are observable: the toast
+    // stays visible for its minimum display even when the close confirms
+    // immediately, and while held it survives the 5 s mark and a page
+    // transition, disappearing only on confirmation.
     let releaseClose: () => void = () => undefined;
-    let closeGate = new Promise<void>((resolve) => {
-      releaseClose = resolve;
-    });
+    let closeGate = Promise.resolve();
     const { playbackRequests } = await installMockEnvironment(page, undefined, {
       playbackDeleteGate: () => closeGate,
     });
@@ -818,16 +818,17 @@ test.describe('Playback UI (mocked device)', () => {
 
     const closingToast = page.getByText('Waiting for stream to close…');
 
-    // Playback navigation (day change) stops the open stream first.
+    // Playback navigation (day change) stops the open stream first. The
+    // DELETE confirms almost immediately here, but the toast must still be
+    // on screen a second later, then clear once its minimum display ends.
     await page.getByRole('gridcell', { name: /11.*has recordings/ }).click();
+    await page.waitForTimeout(1_000);
     await expect(closingToast).toBeVisible();
-    await page.waitForTimeout(5_500);
-    await expect(closingToast).toBeVisible();
-    releaseClose();
     await expect(closingToast).toBeHidden();
 
-    // Reopen, then leave for Live: the toast started by the playback
-    // unmount cleanup shows on the destination page.
+    // Reopen, then leave for Live with the DELETE held open: the toast
+    // started by the playback unmount cleanup shows on the destination
+    // page and outlasts 5 s because the close is not yet confirmed.
     closeGate = new Promise<void>((resolve) => {
       releaseClose = resolve;
     });
@@ -837,6 +838,8 @@ test.describe('Playback UI (mocked device)', () => {
 
     await page.getByRole('link', { name: 'Live' }).click();
     await expect(page.getByRole('heading', { name: 'Live', exact: true })).toBeVisible();
+    await expect(closingToast).toBeVisible();
+    await page.waitForTimeout(5_500);
     await expect(closingToast).toBeVisible();
     releaseClose();
     await expect(closingToast).toBeHidden();

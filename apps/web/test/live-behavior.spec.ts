@@ -153,6 +153,17 @@ async function installMockBrowserEnvironment(page: Page) {
   );
 }
 
+/** Layout buttons render before hydration; retry until the press lands. */
+async function clickLayoutButton(page: Page, name: string) {
+  const button = page.getByRole('button', { name });
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    await button.click();
+    if ((await button.getAttribute('aria-pressed')) === 'true') break;
+    await page.waitForTimeout(100);
+  }
+  await expect(button).toHaveAttribute('aria-pressed', 'true');
+}
+
 test.describe('Live UI behaviors (mocked media)', () => {
   // Everything here is mocked, including the session. Start from an empty
   // cookie jar so the suite never depends on (or spends) a device login.
@@ -207,22 +218,26 @@ test.describe('Live UI behaviors (mocked media)', () => {
     await expect(strip.locator('.health-warning')).toHaveCount(1);
 
     // Grid layout switching: 1x1 renders only the focused tile; 2x2 restores all 4.
-    await page.getByRole('button', { name: '1×1' }).click();
+    await clickLayoutButton(page, '1×1');
     await expect(tile1).toBeVisible();
     await expect(tile2).toHaveCount(0);
-    await page.getByRole('button', { name: '3×3' }).click();
+    await clickLayoutButton(page, '3×3');
     await expect(page.locator('.grid-empty')).toHaveCount(5);
-    await page.getByRole('button', { name: '2×2' }).click();
+    await clickLayoutButton(page, '2×2');
     await expect(tile2).toBeVisible();
 
     // Snapshot failure shows an error toast without breaking the playing tile.
+    // (A stream-closing toast from the layout switches may also be up, so
+    // match the error text itself rather than any status region.)
     await tile1.getByRole('button', { name: 'Snapshot' }).click();
-    await expect(page.getByRole('status')).toContainText('Snapshot failed with HTTP 502');
+    await expect(page.getByText('Snapshot failed with HTTP 502')).toBeVisible();
     await expect(tile1).toHaveAttribute('data-state', 'playing');
 
-    // Stop releases the tile; Start re-attaches it.
+    // Stop releases the tile and shows the stream-closing toast; Start
+    // re-attaches it.
     await tile1.getByRole('button', { name: 'Stop' }).click();
     await expect(tile1).toHaveAttribute('data-state', 'stopped');
+    await expect(page.getByText('Waiting for stream to close…')).toBeVisible();
     await tile1.getByRole('button', { name: 'Start' }).first().click();
     await expect(tile1).toHaveAttribute('data-state', 'playing');
 
