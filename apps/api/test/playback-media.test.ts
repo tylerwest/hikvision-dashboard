@@ -231,6 +231,37 @@ describe('PlaybackMediaService', () => {
     }
   });
 
+  it('drains output until ffmpeg exits after stop instead of destroying the pipe at once', async () => {
+    const child = fakeChild();
+    const spawnImpl = vi.fn(() => child) as unknown as typeof spawn;
+    const service = new PlaybackMediaService({
+      config: TEST_CONFIG,
+      ffmpegPath: 'ffmpeg',
+      spawnImpl,
+      exitTimeoutMs: 10,
+    });
+    const opened = await service.open({
+      channel: 1,
+      start: '1970-06-03T01:53:39Z',
+      end: '1970-06-03T02:23:28Z',
+      playbackUri: PLAYBACK_URI,
+    });
+    child.stdout.write(Buffer.from('mp4-frame'));
+    await new Promise((resolve) => setImmediate(resolve));
+
+    opened.stop();
+    expect(child.kill).toHaveBeenCalled();
+    await new Promise((resolve) => setImmediate(resolve));
+    // The pipe stays alive so ffmpeg can exit via SIGTERM (RTSP TEARDOWN)
+    // rather than dying on EPIPE and leaving a zombie device session.
+    expect(opened.stream.destroyed).toBe(false);
+
+    const closed = new Promise<void>((resolve) => opened.stream.once('close', resolve));
+    child.emit('close', null);
+    await closed;
+    expect(opened.stream.destroyed).toBe(true);
+  });
+
   it('retries a 453 open inside the same response until the slot clears', async () => {
     const busy = fakeChild();
     const good = fakeChild();

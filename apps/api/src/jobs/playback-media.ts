@@ -187,6 +187,12 @@ export class PlaybackMediaService {
         retryTimer = undefined;
       };
 
+      let killTimer: ReturnType<typeof setTimeout> | undefined;
+      const clearKillTimer = () => {
+        if (killTimer !== undefined) clearTimeout(killTimer);
+        killTimer = undefined;
+      };
+
       const stop = () => {
         if (stopped) return;
         stopped = true;
@@ -199,9 +205,21 @@ export class PlaybackMediaService {
         this.opening = false;
         if (this.active === session) this.active = undefined;
         const child = currentChild;
-        child?.kill();
-        if (!child) finishDone();
-        output.destroy();
+        if (!child) {
+          finishDone();
+          output.destroy();
+        } else {
+          // Let ffmpeg exit through its SIGTERM handler (which sends RTSP
+          // TEARDOWN and frees the device slot) instead of dying on EPIPE
+          // when the output pipe is destroyed first — a killed session
+          // otherwise lingers zombie-held on the device for minutes.
+          // Drain and discard until the child actually closes, escalating
+          // to SIGKILL if it will not exit.
+          child.kill();
+          output.resume();
+          killTimer = setTimeout(() => child.kill('SIGKILL'), 5_000);
+          killTimer.unref?.();
+        }
         this.notifyIdle();
       };
 
@@ -327,8 +345,10 @@ export class PlaybackMediaService {
         child.on('error', (error) => onFailure(error));
         child.on('close', (code) => {
           if (currentChild === child) currentChild = undefined;
+          clearKillTimer();
           if (stopped) {
             finishDone();
+            output.destroy();
             return;
           }
           if (code && code !== 0 && !anyOutput && Date.now() < deadline) {
