@@ -18,10 +18,11 @@ import { useChannels, useHealth, useSession, useStreams } from '@/lib/query';
 const FRAME_MS = 40;
 /**
  * The device records at 25 fps but its playback timestamps (`starttime`) only
- * have one-second precision, and the source is restarted at that timestamp.
- * A 40 ms shift truncates back to the same second, so a frame step advances
- * the restart by one second (~25 frames). A true single-frame step needs
- * client-side seeking, which the MSE media bridge cannot do.
+ * have one-second precision, and a session restart truncates to that second,
+ * so a frame step advances the restart by one second (~25 frames). Steps and
+ * small seeks that land inside the already-buffered MSE range are done
+ * locally on the element instead (see `tryLocalSeek`), avoiding a session
+ * restart — and the device-side session teardown that comes with it.
  */
 const FRAME_STEP_MS = 1_000;
 const MAX_SNAPSHOT_WINDOW_MS = 5_000;
@@ -48,6 +49,7 @@ export function usePlaybackController() {
   const [snapshotBusy, setSnapshotBusy] = useState(false);
   const [notice, setNotice] = useState<PlaybackNotice | null>(null);
   const initialisedRange = useRef(false);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
 
   const playback = usePlayback(csrfToken);
   const exportJob = useExportJob(csrfToken);
@@ -232,11 +234,46 @@ export function usePlaybackController() {
     void startAt(recording, Date.parse(recording.start), true);
   };
 
+  /**
+   * Seek inside the already-buffered MSE range without restarting the device
+   * session. The bridge rebases timestamps to the session start, so recorded
+   * time maps to video time by subtracting it. Returns false when the target
+   * is not buffered (or no session is open) and the caller must restart.
+   */
+  const tryLocalSeek = (recording: RecordingItem, targetMs: number): boolean => {
+    const video = videoRef.current;
+    const sess = playback.session;
+    if (!video || !sess || !selected) return false;
+    if (recording.playbackUri !== selected.playbackUri) return false;
+    const sessionStartMs = Date.parse(sess.start);
+    if (!Number.isFinite(sessionStartMs)) return false;
+    const targetTime = (targetMs - sessionStartMs) / 1_000;
+    if (targetTime < 0) return false;
+    const buffered = video.buffered;
+    for (let i = 0; i < buffered.length; i += 1) {
+      const start = buffered.start(i);
+      const end = buffered.end(i);
+      // Keep a small tail after the target so playback/rendering has media
+      // to work with; targets at the very edge fall back to a restart.
+      if (targetTime >= start && targetTime <= end - 0.5) {
+        video.currentTime = targetTime;
+        setPositionMs(targetMs);
+        return true;
+      }
+    }
+    return false;
+  };
+
   const handleSeek = (atMs: number) => {
     // Drag across the day, not just inside the selected segment: start the
     // recording that covers the released time (or the nearest earlier one).
     const target = segmentAt(recordingList, atMs);
     if (!target) return;
+    if (
+      tryLocalSeek(target, clamp(atMs, Date.parse(target.start), Date.parse(target.end) - FRAME_MS))
+    ) {
+      return;
+    }
     void startAt(target, atMs, playing);
   };
 
@@ -251,8 +288,14 @@ export function usePlaybackController() {
 
   const handleStep = (direction: -1 | 1) => {
     if (!selected || positionMs === null) return;
+    const target = clamp(
+      positionMs + direction * FRAME_STEP_MS,
+      Date.parse(selected.start),
+      Date.parse(selected.end) - FRAME_MS,
+    );
     setPlaying(false);
-    void startAt(selected, positionMs + direction * FRAME_STEP_MS, false);
+    if (tryLocalSeek(selected, target)) return;
+    void startAt(selected, target, false);
   };
 
   const handleSkip = (seconds: number) => {
@@ -265,6 +308,7 @@ export function usePlaybackController() {
     const clamped = clamp(at, Date.parse(target.start), Date.parse(target.end) - FRAME_MS);
     // At a day edge the target is the current frame; do not reopen the source.
     if (target === selected && Math.abs(clamped - positionMs) < 500) return;
+    if (tryLocalSeek(target, clamped)) return;
     void startAt(target, at, playing);
   };
 
@@ -492,6 +536,7 @@ export function usePlaybackController() {
     recordings,
     selectedStartMs,
     selectedEndMs,
+    videoRef,
     recordingList,
     noRecordings,
     latestSearchMonths: LATEST_SEARCH_MONTHS,

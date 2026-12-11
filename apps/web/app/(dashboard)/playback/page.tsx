@@ -173,6 +173,7 @@ function PlaybackPageInner() {
           <section className="panel playback-panel" aria-label="Playback">
             <PlaybackPlayer
               media={streams.data ?? null}
+              videoRef={playback.videoRef}
               session={playback.playback.session}
               hasSelection={Boolean(playback.selected)}
               playing={playback.playing}

@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, type RefObject } from 'react';
 import { useLivePlayer } from '@/hooks/use-live-player';
 import type { PlaybackSession } from '@/lib/recordings';
 import type { StreamsDocument } from '@/lib/streams';
@@ -18,6 +18,8 @@ export interface PlaybackPlayerProps {
   onError: (message: string) => void;
   /** The browser refused autoplay; the controls must show Play, not Pause. */
   onAutoplayBlocked: () => void;
+  /** Optional shared element ref so the controller can seek locally in-buffer. */
+  videoRef?: RefObject<HTMLVideoElement | null>;
 }
 
 /**
@@ -36,6 +38,7 @@ export function PlaybackPlayer({
   onEnded,
   onError,
   onAutoplayBlocked,
+  videoRef: externalVideoRef,
 }: PlaybackPlayerProps) {
   const player = useLivePlayer({
     source: session?.stream ?? null,
@@ -98,7 +101,10 @@ export function PlaybackPlayer({
   return (
     <div className="playback-stage">
       <video
-        ref={videoRef}
+        ref={(element) => {
+          videoRef.current = element;
+          if (externalVideoRef) externalVideoRef.current = element;
+        }}
         className="playback-video"
         playsInline
         muted
