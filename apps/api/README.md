@@ -122,10 +122,10 @@ probe below; it is not the deployment artifact. In both images, ffmpeg belongs
 - `apps/api/Dockerfile` installs Debian's ffmpeg at build time and bakes
   `FFMPEG_PATH=/usr/bin/ffmpeg` into the runtime stage. A host binary mounted
   into the container is architecture-dependent and is not a substitute.
-- Pin the ffmpeg version and record `ffmpeg -version` in the deployment notes;
-  remux behaviour varies across releases. The shipped image uses Debian trixie's
-  ffmpeg 7.1.6. Older 5.1 builds were slower to surface a recorded-slot `453`
-  and could hang at `DESCRIBE` until the device's stale session expired.
+- ffmpeg is installed unpinned from Debian trixie apt (currently 7.1.6), so
+  the version can move with the base image; record `ffmpeg -version` in the
+  deployment notes. Recorded-slot-busy detection tolerates both 5.x and 7.x
+  ffmpeg stderr shapes.
 - Mount a writable volume for `EXPORT_DIR`. The RTSP-first export writes only
   the output; the download fallback additionally needs a temp `IMKH` segment.
   Size for the output plus headroom either way.
@@ -166,25 +166,28 @@ start/finish/failure with channel and range.
 s6 writes each service log to `$LOG_DIR/<service>/current` on the data volume
 (container default `/data/logs`, five 10 MB files per service) and mirrors it
 to `docker logs`, so logs survive container recreates. The supervisor logs
-every service exit with code, signal, uptime, and restart count.
+every service exit with code, signal, uptime, and restart count to
+`$LOG_DIR/supervisor.log`, size-capped: it is truncated before the next append
+once it passes 1 MB.
 
-- `HEALTH_POLL_SECONDS` (default `0`): server-side health poll interval.
-  Non-zero observes and logs transitions while no browser is open, at the
-  cost of one read-only ISAPI fan-out per interval.
+- `HEALTH_POLL_SECONDS` (default `0` = on demand only; otherwise `10` or
+  more): server-side health poll interval. Non-zero observes and logs
+  transitions while no browser is open, at the cost of one read-only ISAPI
+  fan-out per interval.
 - `GO2RTC_LOG_LEVEL` (container env, unset by default): sets go2rtc's
   `log.level` in `/data/go2rtc.yaml` at start (`trace|debug|info|warn|error`).
   Unset leaves a hand-edited level untouched.
 - `LOG_LEVEL=debug`: per-request ISAPI/go2rtc dispatch detail. Expect volume;
   the 50 MB per-service cap rolls oldest first.
 
-`GET /api/system/diagnostics` downloads one JSON bundle for troubleshooting:
+`POST /api/system/diagnostics` downloads one JSON bundle for troubleshooting:
 current health, the transition ring, endpoint failure counts, go2rtc
 producer/consumer counts (never source URLs), recorded-slot and thumbnail
 state, browser-reported events, runtime/ffmpeg facts, `/data` sizes, and
 credential-scrubbed log tails. `POST /api/client-events` (session + CSRF,
 rate-limited) receives browser player/page events that the server cannot
-observe itself. Diagnostics device logs are opt-in with `?deviceLogs=1`;
-log tails can be dropped with `?logs=0`.
+observe itself. Diagnostics device logs are opt-in with a POST body
+`{ deviceLogs: true }`; log tails can be dropped with `?logs=0`.
 
 ```bash
 docker logs --since 2h --timestamps <container> 2>&1 | grep -E '"level":(40|50)|device\\.|media\\.|channel\\.'
@@ -231,7 +234,7 @@ both. The web app rewrites `/api/*` to the API (`API_ORIGIN`, default
 | `GET /api/system/logs`                | session      | Paged device log filtered by major/minor type and time range.            |
 | `GET /api/system/logs/export`         | session      | The same filter as a CSV download, capped at 1,000 entries.              |
 | `GET /api/warnings`                   | session      | Derived NTP, clock, storage, UPnP, media, offline warnings.              |
-| `GET /api/system/diagnostics`         | session      | Troubleshooting bundle: health, transitions, log tails, runtime facts.   |
+| `POST /api/system/diagnostics`        | session      | Troubleshooting bundle: health, transitions, log tails, runtime facts.   |
 | `POST /api/client-events`             | session+CSRF | Browser player/page events, scrubbed and rate-limited.                   |
 | `GET /api/streams`                    | session      | Public go2rtc base URL and WHEP/MSE/HLS paths.                           |
 | `GET /api/channels/:id/snapshot`      | session      | Proxied ISAPI JPEG snapshot.                                             |
@@ -260,7 +263,7 @@ both. The web app rewrites `/api/*` to the API (`API_ORIGIN`, default
 | `POST /api/system/time/ntp/check`     | admin+CSRF   | UDP-probe the NTP server and report its offset/stratum.                  |
 | `GET /api/system/timezones`           | session      | IANA time zones with their firmware tokens for the editor.               |
 | `PUT /api/system/network/upnp`        | admin+CSRF   | Enable or disable UPnP while preserving port mappings.                   |
-| `POST /api/system/reboot`             | admin+CSRF   | Restart the device (audited; a dropped connection counts as restarting). |
+| `POST /api/system/reboot`             | admin+CSRF   | Restart device (audited; confirmed / dropped-unconfirmed / refused-502). |
 | `GET /api/audit`                      | admin        | Paged write-attempt log with a change summary; no bodies.                |
 | `GET /api/events`                     | session      | Polled recent recordings; `minutes` selects the window.                  |
 

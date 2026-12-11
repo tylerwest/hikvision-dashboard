@@ -28,6 +28,13 @@ first.
 - Keep `/data` on a persistent appdata path and treat it as a secret; it holds
   the NVR password and credential-bearing stream URLs.
 - Port `1984` is unauthenticated. Keep it on the trusted LAN.
+- Optional: `HEALTH_POLL_SECONDS` (default `0`, on demand only) — set it to
+  `10` or more to keep checking device health in the background while no
+  browser is open. Each poll spends requests on the NVR.
+- Optional: `GO2RTC_LOG_LEVEL` (unset) — e.g. `debug` for more go2rtc detail.
+  It rewrites `log.level` in `/data/go2rtc.yaml` and sticks until changed.
+- Leave `LOG_DIR` at its default (`/data/logs`); the service logs live there
+  under `/data` and survive container recreates.
 - The container healthcheck is liveness only (`/healthz`). Operator readiness is
   `GET /readyz` on the internal API: 200 when the NVR is reachable, 503
   (`device_unreachable`, `device_locked`, or `setup_required`) otherwise. A

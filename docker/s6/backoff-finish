@@ -7,6 +7,10 @@
 #
 # A clean exit (0) or a stop signal (TERM/INT) clears the counter. A run that
 # stayed up for a minute is healthy, so the backoff starts over.
+#
+# The plain supervisor log appended below is size-capped: emit() truncates it
+# before appending once it passes 1 MB, so a crash-loop cannot grow it forever
+# (unlike the service logs, which s6-log rotates at five 10 MB files each).
 set -eu
 
 NAME="${1:?service name required}"
@@ -21,6 +25,15 @@ emit() {
   printf 'supervise: %s\n' "$1" >&2
   LOG_DIR="${LOG_DIR:-/data/logs}"
   mkdir -p "$LOG_DIR" 2>/dev/null || true
+  # Bound supervisor.log before appending. Every step is guarded so a logging
+  # failure can never fail this finish script under `set -e`.
+  if [ -f "$LOG_DIR/supervisor.log" ]; then
+    SIZE=$(wc -c <"$LOG_DIR/supervisor.log" 2>/dev/null || echo 0)
+    case "$SIZE" in '' | *[!0-9]*) SIZE=0 ;; esac
+    if [ "$SIZE" -gt 1048576 ]; then
+      : >"$LOG_DIR/supervisor.log" 2>/dev/null || true
+    fi
+  fi
   printf '%s supervise: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" >>"$LOG_DIR/supervisor.log" 2>/dev/null || true
 }
 

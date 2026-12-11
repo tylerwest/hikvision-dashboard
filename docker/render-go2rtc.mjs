@@ -111,6 +111,9 @@ if (content !== (await readFile(target, 'utf8').catch(() => ''))) {
     mode: 0o600,
   });
   await chmod(target, 0o600);
+} else {
+  // Content is unchanged, but an existing file may have looser permissions.
+  await chmod(target, 0o600);
 }
 const candidates = (process.env.WEBRTC_CANDIDATES ?? '')
   .split(/[\s,]+/)
