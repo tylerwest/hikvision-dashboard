@@ -46,6 +46,17 @@ const TRANSPORT_TIMEOUTS: Record<Transport, number> = {
 };
 
 /**
+ * Recorded playback (`directMseUrl`) waits on the API bridge, which retries
+ * the device's single recorded slot for up to 180 s while a killed
+ * predecessor's session clears (and the rewrite proxy allows 200 s). The
+ * browser must outwait that window: abandoning at 20 s kills the bridge
+ * ffmpeg, which leaves a fresh zombie session on the device and makes the
+ * next attempt fail the same way — observed live 2026-12-10 (54 bridge
+ * attempts over 182 s, every browser attempt timed out at 20 s).
+ */
+const RECORDED_OPEN_TIMEOUT_MS = 190_000;
+
+/**
  * A live transport can stay "connected" after the NVR restarts while media
  * stops arriving: the player keeps its last frame, no error fires, and the tile
  * still says Live. Watch the playhead so a frozen stream reconnects on its own.
@@ -216,10 +227,13 @@ export function useLivePlayer({
             candidate === 'webrtc' ? startWhep : candidate === 'mse' ? startMse : startHls;
 
           const result = await new Promise<PlaybackHandle>((resolve, reject) => {
-            timeout = window.setTimeout(() => {
-              controller.abort();
-              reject(new PlayerError(candidate, `${candidate} timed out`));
-            }, TRANSPORT_TIMEOUTS[candidate]);
+            timeout = window.setTimeout(
+              () => {
+                controller.abort();
+                reject(new PlayerError(candidate, `${candidate} timed out`));
+              },
+              directMseUrl ? RECORDED_OPEN_TIMEOUT_MS : TRANSPORT_TIMEOUTS[candidate],
+            );
 
             start({
               video,
