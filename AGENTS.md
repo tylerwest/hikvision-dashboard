@@ -92,4 +92,9 @@ starting work.
     time is in 1970 or not today, correct it to today's date before any other
     task — recordings, playback, and verification dates are wrong until then.
 
+12. **Tag fresh verification builds `latest`.** When building a fresh
+    container for verification or handover, always tag the image
+    `hikvision-dashboard:latest` — it represents the latest state of the
+    branch, so there is exactly one obvious image to run.
+
 **Important Note:** Prioritize brevity and concise thinking to preserve token usage.
