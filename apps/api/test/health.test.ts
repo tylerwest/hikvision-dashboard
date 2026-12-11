@@ -181,6 +181,36 @@ describe('HealthService', () => {
     expect(recovered).toBe(1);
   });
 
+  it('signals recovery when uptime drops between healthy builds (reboot between polls)', async () => {
+    const docs = documents();
+    const client = new StubClient(docs);
+    let now = 0;
+    let recovered = 0;
+    const service = new HealthService(client, {
+      now: () => now,
+      onRecovered: () => {
+        recovered += 1;
+      },
+    });
+
+    await service.get();
+    expect(recovered).toBe(0);
+
+    // The device rebooted while nobody polled: uptime resets to near zero
+    // with no degraded build in between.
+    now += 11_000;
+    const status = docs[ENDPOINTS.status] as { DeviceStatus: { deviceUpTime: string } };
+    status.DeviceStatus.deviceUpTime = '60';
+    const after = await service.get();
+    expect(after.uptimeSeconds).toBe(60);
+    expect(recovered).toBe(1);
+
+    // Steady again from the new boot: no repeated signal.
+    now += 11_000;
+    await service.get();
+    expect(recovered).toBe(1);
+  });
+
   it('reports a locked device account separately from an offline device', async () => {
     const lockedClient: HealthClient = {
       async get<T>(): Promise<T> {

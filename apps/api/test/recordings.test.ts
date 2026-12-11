@@ -286,6 +286,19 @@ describe('playback session registration', () => {
     expect(downloadUri).toContain('size=1019216112');
   });
 
+  it('widens tiny RTSP windows below the device minimum, but leaves downloads exact', () => {
+    const input = {
+      channel: 1,
+      start: '1970-05-11T23:45:00Z',
+      end: '1970-05-11T23:45:05Z',
+      playbackUri: ITEM_A.uri,
+    };
+    // Verified live: the device never answers a 5 s RTSP range (hangs until
+    // the client times out), while a 185 s range answers in seconds.
+    expect(playbackSourceFor(TEST_CONFIG, input)).toContain('endtime=19700511T235000Z');
+    expect(devicePlaybackUriFor(TEST_CONFIG, input)).toContain('endtime=19700511T234505Z');
+  });
+
   it('rejects playback URIs with credentials or a foreign RTSP port', () => {
     const base = {
       channel: 1,

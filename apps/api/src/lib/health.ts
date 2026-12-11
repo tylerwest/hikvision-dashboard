@@ -98,6 +98,8 @@ export class HealthService {
   private inflight: Promise<HealthDocument> | undefined;
   /** Undefined until the first build, so boot is not treated as a recovery. */
   private wasDegraded: boolean | undefined;
+  /** Device uptime at the previous build; a drop means the device rebooted. */
+  private lastUptimeSeconds: number | null | undefined;
 
   constructor(client: HealthClient, options: HealthServiceOptions = {}) {
     this.client = client;
@@ -118,8 +120,21 @@ export class HealthService {
 
     this.inflight = this.build(now)
       .then((document) => {
-        if (this.wasDegraded === true && !document.degraded) {
+        // Recovery is either a degraded→healthy transition within our own
+        // polling, or device uptime dropping between builds. The uptime
+        // check also catches a reboot that happened entirely between polls
+        // (dashboard closed during the outage), where no degraded build
+        // was ever observed.
+        const rebooted =
+          document.uptimeSeconds !== null &&
+          this.lastUptimeSeconds !== null &&
+          this.lastUptimeSeconds !== undefined &&
+          document.uptimeSeconds < this.lastUptimeSeconds;
+        if ((this.wasDegraded === true || rebooted) && !document.degraded) {
           this.onRecovered?.(document);
+        }
+        if (document.uptimeSeconds !== null) {
+          this.lastUptimeSeconds = document.uptimeSeconds;
         }
         this.wasDegraded = document.degraded;
         this.cached = document;

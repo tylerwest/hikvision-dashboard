@@ -1,6 +1,9 @@
 import type { AppConfig } from '../config.js';
 import { deviceTime } from '../isapi/recordings.js';
 
+/** Minimum `endtime-starttime` window for recorded RTSP requests (see below). */
+const MIN_RTSP_WINDOW_MS = 300_000;
+
 export interface PlaybackLogger {
   debug: (fields: object | string, message?: string) => void;
 }
@@ -283,7 +286,13 @@ function buildPlaybackTarget(
     'starttime',
     deviceTime(Date.parse(forDownload ? (input.segmentStart ?? input.start) : input.start)),
   );
-  query.set('endtime', deviceTime(endMs));
+  // The device does not answer tiny RTSP ranges: a 5 s window hangs with no
+  // packets until the client times out (verified live 2026-12-10, while a
+  // 185 s window answered in 4 s). RTSP consumers only read their first
+  // frame / first `-t` seconds anyway, and the device stops at the segment
+  // end regardless, so enforce a minimum window for RTSP only.
+  const rtspEndMs = forDownload ? endMs : Math.max(endMs, startMs + MIN_RTSP_WINDOW_MS);
+  query.set('endtime', deviceTime(rtspEndMs));
   return { host, path, query };
 }
 
