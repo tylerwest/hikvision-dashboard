@@ -7,6 +7,7 @@ import { PlaybackPlayer } from '@/components/playback/player';
 import { PlaybackTimeline } from '@/components/playback/timeline';
 import { TransportControls } from '@/components/playback/transport-controls';
 import { Freshness } from '@/components/shell/freshness';
+import { useToast } from '@/components/shell/toast-provider';
 import { usePlaybackController } from '@/hooks/use-playback-controller';
 import { durationLabel } from '@/lib/dates';
 import { queryFreshness } from '@/lib/query';
@@ -29,7 +30,8 @@ export default function PlaybackPage() {
 
 function PlaybackPageInner() {
   const playback = usePlaybackController();
-  const { channels, streams, exportJob, notice } = playback;
+  const { channels, streams, exportJob } = playback;
+  const { notify } = useToast();
   const freshness = queryFreshness(playback.days, { pollMs: 5 * 60_000 });
 
   return (
@@ -180,7 +182,7 @@ function PlaybackPageInner() {
               rate={playback.rate}
               onTime={playback.handleTime}
               onEnded={() => playback.setPlaying(false)}
-              onError={(message) => playback.setNotice({ tone: 'error', message })}
+              onError={(message) => notify(message, 'error')}
               onAutoplayBlocked={() => playback.setPlaying(false)}
             />
 
@@ -212,20 +214,6 @@ function PlaybackPageInner() {
           {exportJob.job ? <ExportPanel job={exportJob.job} onReset={exportJob.reset} /> : null}
         </div>
       </div>
-
-      {notice ? (
-        <div className={`toast toast-${notice.tone}`} role="status" aria-live="polite">
-          <span>{notice.message}</span>
-          <button
-            type="button"
-            className="toast-dismiss"
-            onClick={() => playback.setNotice(null)}
-            aria-label="Dismiss notification"
-          >
-            Dismiss
-          </button>
-        </div>
-      ) : null}
     </>
   );
 }

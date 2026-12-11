@@ -1,18 +1,12 @@
 'use client';
 
 import { useSearchParams } from 'next/navigation';
-import { Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, useEffect, useRef, useState } from 'react';
 import { Freshness } from '@/components/shell/freshness';
 import { LiveGrid } from '@/components/live/live-grid';
 import { queryFreshness, useChannels, useHealth, useStreams } from '@/lib/query';
 import { formatStorage, formatStorageDetailed } from '@/lib/system';
 import type { HealthDocument } from '@/lib/types';
-
-interface Toast {
-  id: number;
-  message: string;
-  tone: 'error' | 'info';
-}
 
 export default function DashboardPage() {
   return (
@@ -29,17 +23,6 @@ function DashboardPageInner() {
   const searchParams = useSearchParams();
   const focusValue = Number(searchParams.get('channel'));
   const initialFocusId = Number.isInteger(focusValue) && focusValue > 0 ? focusValue : null;
-  const [toast, setToast] = useState<Toast | null>(null);
-
-  const showToast = useCallback((message: string, tone: 'error' | 'info') => {
-    setToast({ id: Date.now(), message, tone });
-  }, []);
-
-  useEffect(() => {
-    if (!toast) return;
-    const timer = window.setTimeout(() => setToast(null), 6_000);
-    return () => window.clearTimeout(timer);
-  }, [toast]);
 
   const data = health.data;
   const online = data?.channels.filter((channel) => channel.online).length ?? 0;
@@ -110,22 +93,7 @@ function DashboardPageInner() {
           media={streams.data}
           initialFocusId={initialFocusId}
           recoveryKey={recoveryKey}
-          onToast={showToast}
         />
-      ) : null}
-
-      {toast ? (
-        <div className={`toast toast-${toast.tone}`} role="status" aria-live="polite">
-          <span>{toast.message}</span>
-          <button
-            type="button"
-            className="toast-dismiss"
-            onClick={() => setToast(null)}
-            aria-label="Dismiss notification"
-          >
-            Dismiss
-          </button>
-        </div>
       ) : null}
     </>
   );

@@ -1229,21 +1229,27 @@ h2 {
   min-height: 220px;
 }
 
+.toast-stack {
+  bottom: 1.25rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  max-width: min(520px, calc(100vw - 2rem));
+  position: fixed;
+  right: 1.25rem;
+  z-index: 50;
+}
+
 .toast {
   align-items: center;
   background: var(--bg-panel);
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-sm);
-  bottom: 1.25rem;
   box-shadow: var(--shadow);
   display: flex;
   font-size: 0.85rem;
   gap: 1rem;
-  max-width: min(520px, calc(100vw - 2rem));
   padding: 0.7rem 0.9rem;
-  position: fixed;
-  right: 1.25rem;
-  z-index: 50;
 }
 
 .toast-error {

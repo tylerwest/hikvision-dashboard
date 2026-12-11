@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { useToast } from '@/components/shell/toast-provider';
 import { ApiError, apiFetch } from '../lib/api';
 import {
   exportFilename,
@@ -30,21 +31,30 @@ export function usePlayback(csrfToken: string | undefined): UsePlaybackResult {
   const activeRef = useRef<string | null>(null);
   const csrfRef = useRef(csrfToken);
   csrfRef.current = csrfToken;
+  const { notify, beginStreamClose, endStreamClose } = useToast();
+  const toastRef = useRef({ notify, beginStreamClose, endStreamClose });
+  toastRef.current = { notify, beginStreamClose, endStreamClose };
 
   const stopActive = useCallback(async () => {
     const stream = activeRef.current;
     activeRef.current = null;
     setSession(null);
     if (!stream) return;
+    // The closing toast stays until the API confirms the session is gone.
+    beginStreamClose();
+    let closed = false;
     try {
       await apiFetch<void>(`/api/playback/${encodeURIComponent(stream)}`, {
         method: 'DELETE',
         ...(csrfRef.current ? { csrfToken: csrfRef.current } : {}),
       });
+      closed = true;
     } catch {
       // The source may already be gone; a failed teardown must not block a seek.
     }
-  }, []);
+    endStreamClose();
+    if (!closed) notify('Playback stream did not close.', 'error');
+  }, [beginStreamClose, endStreamClose, notify]);
 
   const start = useCallback(
     async (recording: RecordingItem, startIso?: string): Promise<PlaybackSession | null> => {
@@ -103,10 +113,20 @@ export function usePlayback(csrfToken: string | undefined): UsePlaybackResult {
       activeRef.current = null;
       if (!stream) return;
       const token = csrfRef.current;
+      // Leaving the page still confirms the close on the destination page:
+      // the global toast outlives this hook.
+      const { notify: report, beginStreamClose: begin, endStreamClose: end } = toastRef.current;
+      begin();
       void apiFetch<void>(`/api/playback/${encodeURIComponent(stream)}`, {
         method: 'DELETE',
         ...(token ? { csrfToken: token } : {}),
-      }).catch(() => undefined);
+      }).then(
+        () => end(),
+        () => {
+          end();
+          report('Playback stream did not close.', 'error');
+        },
+      );
     };
   }, []);
 

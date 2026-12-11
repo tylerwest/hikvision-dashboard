@@ -3,6 +3,7 @@
 import { useQueryClient } from '@tanstack/react-query';
 import { useSearchParams } from 'next/navigation';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useToast } from '@/components/shell/toast-provider';
 import { useExportJob, usePlayback } from '@/hooks/use-playback';
 import { recordingQueryKeys, useRecordingDays, useRecordings } from '@/hooks/use-recordings';
 import { apiFetch } from '@/lib/api';
@@ -28,8 +29,6 @@ const FRAME_STEP_MS = 1_000;
 const MAX_SNAPSHOT_WINDOW_MS = 5_000;
 const LATEST_SEARCH_MONTHS = 12;
 
-export type PlaybackNotice = { tone: 'error' | 'info'; message: string };
-
 /** Selection, device-clock bootstrap, media session, and notices for playback. */
 export function usePlaybackController() {
   const session = useSession();
@@ -47,7 +46,7 @@ export function usePlaybackController() {
   const [playing, setPlaying] = useState(false);
   const [rate, setRate] = useState(1);
   const [snapshotBusy, setSnapshotBusy] = useState(false);
-  const [notice, setNotice] = useState<PlaybackNotice | null>(null);
+  const { notify } = useToast();
   const initialisedRange = useRef(false);
   const videoRef = useRef<HTMLVideoElement | null>(null);
 
@@ -195,32 +194,23 @@ export function usePlaybackController() {
   }, [recordingList, selected, startAt, selectSegment]);
 
   useEffect(() => {
-    if (!notice) return;
-    const timer = window.setTimeout(() => setNotice(null), 6_000);
-    return () => window.clearTimeout(timer);
-  }, [notice]);
+    if (playback.error) notify(playback.error, 'error');
+  }, [playback.error, notify]);
 
   useEffect(() => {
-    if (playback.error) setNotice({ tone: 'error', message: playback.error });
-  }, [playback.error]);
-
-  useEffect(() => {
-    if (exportJob.error) setNotice({ tone: 'error', message: exportJob.error });
-  }, [exportJob.error]);
+    if (exportJob.error) notify(exportJob.error, 'error');
+  }, [exportJob.error, notify]);
 
   useEffect(() => {
     if (!downloadUri || !exportJob.job) return;
     if (!isTerminalExport(exportJob.job.status)) return;
     setDownloadUri(null);
     if (exportJob.job.status === 'succeeded') {
-      setNotice({ tone: 'info', message: 'Download started.' });
+      notify('Download started.', 'info');
     } else {
-      setNotice({
-        tone: 'error',
-        message: exportJob.job.error ?? 'The download did not finish. Try again.',
-      });
+      notify(exportJob.job.error ?? 'The download did not finish. Try again.', 'error');
     }
-  }, [downloadUri, exportJob.job]);
+  }, [downloadUri, exportJob.job, notify]);
 
   const handleSelectDay = (day: number) => {
     setSelectedDay(day);
@@ -353,19 +343,15 @@ export function usePlaybackController() {
       link.click();
       link.remove();
       window.setTimeout(() => URL.revokeObjectURL(href), 1_000);
-      setNotice({ tone: 'info', message: `Saved ${name}` });
+      notify(`Saved ${name}`, 'info');
     } catch (error) {
-      setNotice({
-        tone: 'error',
-        message: error instanceof Error ? error.message : 'Snapshot failed.',
-      });
+      notify(error instanceof Error ? error.message : 'Snapshot failed.', 'error');
     } finally {
       setSnapshotBusy(false);
     }
   };
 
   const handleDownload = (recording: RecordingItem) => {
-    setNotice(null);
     setDownloadUri(recording.playbackUri);
     void (async () => {
       // This firmware refuses a segment download while a playback stream is
@@ -387,7 +373,6 @@ export function usePlaybackController() {
     if (latestBusy) return;
     setLatestBusy(true);
     setArchiveEmpty(null);
-    setNotice(null);
 
     const deviceMs = health.data?.clock?.deviceTime
       ? Date.parse(health.data.clock.deviceTime)
@@ -448,7 +433,7 @@ export function usePlaybackController() {
         cursor = new Date(Date.UTC(searchYear, searchMonth - 2, 1));
       }
     } catch {
-      setNotice({ tone: 'error', message: 'Could not search the archive. Try again.' });
+      notify('Could not search the archive. Try again.', 'error');
     } finally {
       setLatestBusy(false);
     }
@@ -527,7 +512,6 @@ export function usePlaybackController() {
     playing,
     rate,
     snapshotBusy,
-    notice,
     latestBusy,
     archiveEmpty,
     downloadUri,
@@ -542,7 +526,6 @@ export function usePlaybackController() {
     latestSearchMonths: LATEST_SEARCH_MONTHS,
     setRate,
     setPlaying,
-    setNotice,
     stopPlayback: playback.stop,
     handleSelectDay,
     handleSelectRecording,

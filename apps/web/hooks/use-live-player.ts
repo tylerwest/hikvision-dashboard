@@ -12,6 +12,7 @@ import {
   type TileState,
   type Transport,
 } from '../lib/streams';
+import { useToast } from '@/components/shell/toast-provider';
 import { reportClientEvent } from '../lib/client-events';
 import { PlayerError, type PlaybackHandle } from './player-types';
 import { useHls } from './use-hls';
@@ -80,6 +81,9 @@ export function useLivePlayer({
   const preferredRef = useRef<Transport | null>(readStoredTransport());
   const onErrorRef = useRef(onError);
   onErrorRef.current = onError;
+  const { beginStreamClose, endStreamClose } = useToast();
+  const streamCloseRef = useRef({ beginStreamClose, endStreamClose });
+  streamCloseRef.current = { beginStreamClose, endStreamClose };
 
   const [state, setState] = useState<TileState>('idle');
   const [transport, setTransport] = useState<Transport | null>(null);
@@ -129,8 +133,27 @@ export function useLivePlayer({
       stopWatchdog();
       currentController?.abort();
       currentController = undefined;
-      handle?.stop();
-      handle = undefined;
+      // Only an established stream has something to close. The shared toast
+      // stays until the transport stop below has run, then ends; reconnect
+      // retries inside this effect do not toast.
+      const hadHandle = handle !== undefined;
+      if (hadHandle) streamCloseRef.current.beginStreamClose();
+      let stopped: void | Promise<void> | undefined;
+      try {
+        stopped = handle?.stop();
+      } catch {
+        stopped = undefined;
+      } finally {
+        handle = undefined;
+      }
+      if (hadHandle) {
+        // End only once teardown settles (MSE cancel), not at initiation.
+        if (stopped instanceof Promise) {
+          void stopped.finally(() => streamCloseRef.current.endStreamClose());
+        } else {
+          streamCloseRef.current.endStreamClose();
+        }
+      }
     };
 
     const startWatchdog = () => {

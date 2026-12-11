@@ -15,20 +15,13 @@ export interface LiveGridProps {
   initialFocusId?: number | null;
   /** Increments when the device recovers; tiles reattach immediately. */
   recoveryKey?: number;
-  onToast: (message: string, tone: 'error' | 'info') => void;
 }
 
 /**
  * The browser-native replacement for the ActiveX grid. Defaults to 2×2, keeps
  * offline channels as placeholders, and only attaches online channels.
  */
-export function LiveGrid({
-  channels,
-  media,
-  initialFocusId,
-  recoveryKey = 0,
-  onToast,
-}: LiveGridProps) {
+export function LiveGrid({ channels, media, initialFocusId, recoveryKey = 0 }: LiveGridProps) {
   const [layout, setLayout] = useState<Layout>(4);
   const [focusedId, setFocusedId] = useState<number | null>(() =>
     initialFocusId && channels.some((channel) => channel.id === initialFocusId)
@@ -100,7 +93,6 @@ export function LiveGrid({
               slotVisible={layout > 1 || focusedChannel?.id === channel.id}
               recoveryKey={recoveryKey}
               onFocus={focus}
-              onToast={onToast}
             />
           ) : (
             <OfflineTile

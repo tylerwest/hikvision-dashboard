@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { useToast } from '@/components/shell/toast-provider';
 import { useIdleVisibility } from '@/hooks/use-visible';
 import { useLivePlayer } from '@/hooks/use-live-player';
 import { downloadSnapshot } from '@/lib/snapshot';
@@ -16,7 +17,6 @@ export interface VideoTileProps {
   /** Increments when the device recovers; the tile reattaches without a click. */
   recoveryKey?: number;
   onFocus: () => void;
-  onToast: (message: string, tone: 'error' | 'info') => void;
 }
 
 export function VideoTile({
@@ -26,8 +26,8 @@ export function VideoTile({
   slotVisible,
   recoveryKey = 0,
   onFocus,
-  onToast,
 }: VideoTileProps) {
+  const { notify } = useToast();
   const containerRef = useRef<HTMLElement | null>(null);
   const [fullscreen, setFullscreen] = useState(false);
   const [stopped, setStopped] = useState(false);
@@ -42,7 +42,7 @@ export function VideoTile({
     source,
     media,
     enabled: !stopped && active && slotVisible,
-    onError: (message) => onToast(`${channel.name}: ${message}`, 'error'),
+    onError: (message) => notify(`${channel.name}: ${message}`, 'error'),
   });
 
   // After the device comes back, attach again even if the tile had already
@@ -77,7 +77,7 @@ export function VideoTile({
       if (document.fullscreenElement) await document.exitFullscreen();
       await element.requestFullscreen();
     } catch (error) {
-      onToast(
+      notify(
         `Fullscreen is unavailable: ${error instanceof Error ? error.message : 'unknown error'}`,
         'error',
       );
@@ -87,9 +87,9 @@ export function VideoTile({
   const handleSnapshot = async () => {
     try {
       const filename = await downloadSnapshot(channel);
-      onToast(`Downloaded ${filename}`, 'info');
+      notify(`Downloaded ${filename}`, 'info');
     } catch (error) {
-      onToast(
+      notify(
         error instanceof Error ? error.message : 'Snapshot failed. The tile is still playing.',
         'error',
       );

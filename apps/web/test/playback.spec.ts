@@ -131,7 +131,7 @@ async function clickTimeline(page: Page, iso: string) {
 async function installMockEnvironment(
   page: Page,
   items: Array<Record<string, unknown>> = [SEGMENT, SECOND_SEGMENT, NEIGHBOUR_SEGMENT],
-  options: { thumbnailMiss?: boolean } = {},
+  options: { thumbnailMiss?: boolean; playbackDeleteGate?: () => Promise<void> } = {},
 ) {
   const playbackRequests: string[] = [];
   let exportPolls = 0;
@@ -259,7 +259,10 @@ async function installMockEnvironment(
     }
     return route.fulfill({ status: 204, body: '' });
   });
-  await page.route(/\/api\/playback\/pb_/, (route) => route.fulfill({ status: 204, body: '' }));
+  await page.route(/\/api\/playback\/pb_/, async (route) => {
+    await options.playbackDeleteGate?.();
+    return route.fulfill({ status: 204, body: '' });
+  });
   await page.route('**/media/webrtc*', (route) =>
     route.fulfill({
       status: 200,
@@ -791,5 +794,51 @@ test.describe('Playback UI (mocked device)', () => {
       timeout: 30_000,
     });
     await expect(page.getByRole('button', { name: 'Check again' })).toBeVisible();
+  });
+
+  test('shows the stream-closing toast until the close is confirmed, across pages', async ({
+    page,
+  }) => {
+    // Hold each playback DELETE open so the toast's lifetime is observable:
+    // it must appear while the close waits, survive the 5 s ordinary-toast
+    // timeout and a page transition, and disappear only on confirmation.
+    let releaseClose: () => void = () => undefined;
+    let closeGate = new Promise<void>((resolve) => {
+      releaseClose = resolve;
+    });
+    const { playbackRequests } = await installMockEnvironment(page, undefined, {
+      playbackDeleteGate: () => closeGate,
+    });
+
+    await page.goto('/playback');
+    await waitForDeviceDay(page);
+    await page.locator('.transport-play').click();
+    await expect.poll(() => playbackRequests.length).toBe(1);
+    await expect(page.locator('.transport-play')).toHaveAttribute('aria-label', 'Pause');
+
+    const closingToast = page.getByText('Waiting for stream to close…');
+
+    // Playback navigation (day change) stops the open stream first.
+    await page.getByRole('gridcell', { name: /11.*has recordings/ }).click();
+    await expect(closingToast).toBeVisible();
+    await page.waitForTimeout(5_500);
+    await expect(closingToast).toBeVisible();
+    releaseClose();
+    await expect(closingToast).toBeHidden();
+
+    // Reopen, then leave for Live: the toast started by the playback
+    // unmount cleanup shows on the destination page.
+    closeGate = new Promise<void>((resolve) => {
+      releaseClose = resolve;
+    });
+    await page.locator('.transport-play').click();
+    await expect.poll(() => playbackRequests.length).toBe(2);
+    await expect(page.locator('.transport-play')).toHaveAttribute('aria-label', 'Pause');
+
+    await page.getByRole('link', { name: 'Live' }).click();
+    await expect(page.getByRole('heading', { name: 'Live', exact: true })).toBeVisible();
+    await expect(closingToast).toBeVisible();
+    releaseClose();
+    await expect(closingToast).toBeHidden();
   });
 });
