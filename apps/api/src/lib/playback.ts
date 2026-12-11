@@ -327,9 +327,24 @@ export function isRecordedSlotBusy(message: string): boolean {
  * Auth-shaped recorded-open failures. Retrying these for the slot window
  * only delays an honest failure: the device rejected the credentials or
  * the stream itself, and that does not change while the slot clears.
+ *
+ * A bare `\b401\b` anywhere is not enough: ffmpeg stderr echoes the RTSP
+ * URL (query values such as a standalone `size=401` parameter carry digit
+ * sequences that are not HTTP statuses) and prints exception lists like
+ * `but not one of 401, 403, 404`. Strip RTSP URLs first, then require
+ * auth wording or a `401` in an HTTP-status context.
  */
 export function isRecordedAuthFailure(message: string): boolean {
-  return /\b401\b|unauthorized|authorization failed|not authorized/i.test(message);
+  const text = message.replace(/rtsp:\/\/[^\s'"]+/gi, 'rtsp://');
+  return (
+    /unauthorized|authorization failed|not authorized|authentication failed/i.test(text) ||
+    /server returned\s+401\b/i.test(text) ||
+    /\b401\s+unauthorized\b/i.test(text) ||
+    /\brtsp\s+401\b/i.test(text) ||
+    /\b(?:describe|options|setup|play|method|status(?:\s+code)?|http(?:\/1\.[01])?)\b[^\n]{0,40}\b401\b/i.test(
+      text,
+    )
+  );
 }
 
 /** RTSP connect/hang shapes a zombie-held slot produces before first frame. */
@@ -341,16 +356,19 @@ export function isRecordedOpenHang(message: string): boolean {
 
 /**
  * Whether a pre-output recorded-open failure should be retried inside the
- * slot window. Slot-busy and hang shapes retry; auth-shaped failures fail
- * fast (checked before the generic hang patterns, so a `401` that happens
- * to mention a timeout is never retried); anything else fails fast too.
- * Spawn `error` events (ENOENT and friends) never reach this helper: the
- * caller fails them immediately without a message-shape guess.
+ * slot window. Default is retry: a timeout-killed open often surfaces only
+ * as a downstream header error (`dimensions not set` / `Could not write
+ * header ... Invalid argument`, exit 234) with no timeout wording left in
+ * the retained stderr, and the device demonstrably answers a later attempt
+ * (verified live). Fail fast only on a positively classified auth failure.
+ * Callers must gate on pre-output state and the slot deadline, and spawn
+ * `error` events (ENOENT and friends) never reach this helper: the caller
+ * fails them immediately without a message-shape guess.
  */
 export function isRecordedOpenRetryable(message: string): boolean {
   if (isRecordedSlotBusy(message)) return true;
   if (isRecordedAuthFailure(message)) return false;
-  return isRecordedOpenHang(message);
+  return true;
 }
 
 export function isPlaybackStream(name: string): boolean {

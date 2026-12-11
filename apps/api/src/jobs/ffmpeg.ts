@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { stat, unlink } from 'node:fs/promises';
-import { isRecordedOpenRetryable, isRecordedSlotBusy, redactRtsp } from '../lib/playback.js';
+import { isRecordedAuthFailure, isRecordedOpenRetryable, redactRtsp } from '../lib/playback.js';
 
 /**
  * Longest to keep retrying a recorded `tracks` open while the slot clears.
@@ -16,6 +16,26 @@ const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
 
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Retry-relevant facts about a failed attempt that the truncated error
+ * message cannot carry: whether any output/progress was produced, whether
+ * stderr ever showed an auth verdict, and whether ffmpeg never started.
+ */
+interface RecordedFailureMeta {
+  recordedPreOutput?: boolean;
+  recordedAuthFailure?: boolean;
+  recordedSpawnFailure?: boolean;
+}
+
+function tagRecordedFailure(error: Error, meta: RecordedFailureMeta): Error {
+  Object.assign(error, meta);
+  return error;
+}
+
+function recordedMeta(error: unknown): RecordedFailureMeta {
+  return error instanceof Error ? (error as Error & RecordedFailureMeta) : {};
 }
 
 /** Grace between SIGTERM and SIGKILL when a child will not exit. */
@@ -218,14 +238,18 @@ export class FfmpegExportRunner implements ExportRunner {
         return;
       } catch (error) {
         // File inputs never touch the recorded slot; a `453`-looking string
-        // in a local-file error is not contention. Timeout-class open
-        // failures count too: against a zombie-held slot ffmpeg either gets
-        // a fast 453 or hangs at DESCRIBE until its RTSP timeout, and both
-        // mean "not acquired yet" here.
+        // in a local-file error is not contention. Pre-output failures
+        // retry by default (a DESCRIBE hang surfaces only as a downstream
+        // header error); spawn failures, auth verdicts, and failures after
+        // progress do not — those keep the copy-to-transcode fallback.
+        const meta = recordedMeta(error);
         const slotBusy =
           options.input !== 'file' &&
           !(error instanceof ExportCanceledError) &&
           !options.signal?.aborted &&
+          meta.recordedSpawnFailure !== true &&
+          meta.recordedAuthFailure !== true &&
+          meta.recordedPreOutput !== false &&
           isRecordedOpenRetryable(messageOf(error));
         if (!slotBusy) throw error;
         lastSlotError = messageOf(error);
@@ -283,6 +307,8 @@ export class FfmpegExportRunner implements ExportRunner {
       });
       this.active = child;
       let stderr = '';
+      let sawProgress = false;
+      let authFailureSeen = false;
       let settled = false;
       let terminating = false;
       let resolveClosed!: () => void;
@@ -321,6 +347,7 @@ export class FfmpegExportRunner implements ExportRunner {
         for (const line of chunk.split(/\r?\n/)) {
           const seconds = progressSeconds(line);
           if (seconds !== undefined) {
+            sawProgress = true;
             options.onProgress?.({
               percent: Math.min(99, Math.max(0, Math.floor((seconds / duration) * 100))),
               outTimeSeconds: seconds,
@@ -331,6 +358,7 @@ export class FfmpegExportRunner implements ExportRunner {
 
       child.stderr?.setEncoding('utf8');
       child.stderr?.on('data', (chunk: string) => {
+        if (!authFailureSeen && isRecordedAuthFailure(chunk)) authFailureSeen = true;
         stderr = `${stderr}${chunk}`.slice(-4_000);
       });
 
@@ -338,7 +366,10 @@ export class FfmpegExportRunner implements ExportRunner {
         resolveClosed();
         if (terminating) return;
         finish(
-          new Error(`ffmpeg could not start (${this.ffmpegPath}): ${redactRtsp(error.message)}`),
+          tagRecordedFailure(
+            new Error(`ffmpeg could not start (${this.ffmpegPath}): ${redactRtsp(error.message)}`),
+            { recordedSpawnFailure: true, recordedPreOutput: false },
+          ),
         );
       });
 
@@ -350,10 +381,13 @@ export class FfmpegExportRunner implements ExportRunner {
           return;
         }
         finish(
-          new Error(
-            `ffmpeg ${mode} exited with code ${code ?? 'unknown'}: ${redactRtsp(
-              stderr.trim().split(/\r?\n/).slice(-3).join(' '),
-            )}`,
+          tagRecordedFailure(
+            new Error(
+              `ffmpeg ${mode} exited with code ${code ?? 'unknown'}: ${redactRtsp(
+                stderr.trim().split(/\r?\n/).slice(-3).join(' '),
+              )}`,
+            ),
+            { recordedPreOutput: !sawProgress, recordedAuthFailure: authFailureSeen },
           ),
         );
       });
@@ -390,7 +424,17 @@ export class FfmpegFrameExtractor implements FrameExtractor {
         );
         return frame;
       } catch (error) {
-        if (!isRecordedSlotBusy(messageOf(error)) || Date.now() >= deadline) {
+        // Same classification as the other recorded consumers: pre-output
+        // failures retry by default until the snapshot deadline; spawn
+        // failures, auth verdicts, and oversize output fail fast.
+        const meta = recordedMeta(error);
+        if (
+          meta.recordedSpawnFailure === true ||
+          meta.recordedAuthFailure === true ||
+          meta.recordedPreOutput === false ||
+          !isRecordedOpenRetryable(messageOf(error)) ||
+          Date.now() >= deadline
+        ) {
           this.logger?.warn(
             { attempts, durationMs: Date.now() - startedAt, reason: redactRtsp(messageOf(error)) },
             'ffmpeg snapshot failed',
@@ -398,7 +442,7 @@ export class FfmpegFrameExtractor implements FrameExtractor {
           throw error;
         }
         if (attempts === 1) {
-          this.logger?.debug({ attempts }, 'ffmpeg snapshot slot busy; retrying');
+          this.logger?.debug({ attempts }, 'ffmpeg snapshot open failed; retrying');
         }
         await delay(this.slotRetryMs);
       }
@@ -436,6 +480,7 @@ export class FfmpegFrameExtractor implements FrameExtractor {
       const chunks: Buffer[] = [];
       let bytes = 0;
       let stderr = '';
+      let authFailureSeen = false;
       let settled = false;
       let terminating = false;
       let resolveClosed!: () => void;
@@ -458,7 +503,14 @@ export class FfmpegFrameExtractor implements FrameExtractor {
         terminating = true;
         void (async () => {
           await terminateChild(child, closed, this.killGraceMs);
-          finish(error);
+          finish(
+            tagRecordedFailure(error, {
+              // Byte count, not buffered chunks: the oversize chunk is
+              // rejected before buffering but is still produced output.
+              recordedPreOutput: bytes === 0,
+              recordedAuthFailure: authFailureSeen,
+            }),
+          );
         })();
       };
 
@@ -478,6 +530,7 @@ export class FfmpegFrameExtractor implements FrameExtractor {
 
       child.stderr?.setEncoding('utf8');
       child.stderr?.on('data', (chunk: string) => {
+        if (!authFailureSeen && isRecordedAuthFailure(chunk)) authFailureSeen = true;
         stderr = `${stderr}${chunk}`.slice(-4_000);
       });
 
@@ -485,7 +538,10 @@ export class FfmpegFrameExtractor implements FrameExtractor {
         resolveClosed();
         if (terminating) return;
         finish(
-          new Error(`ffmpeg could not start (${this.ffmpegPath}): ${redactRtsp(error.message)}`),
+          tagRecordedFailure(
+            new Error(`ffmpeg could not start (${this.ffmpegPath}): ${redactRtsp(error.message)}`),
+            { recordedSpawnFailure: true, recordedPreOutput: false },
+          ),
         );
       });
 
@@ -497,10 +553,13 @@ export class FfmpegFrameExtractor implements FrameExtractor {
           return;
         }
         finish(
-          new Error(
-            `ffmpeg snapshot failed: ${redactRtsp(
-              stderr.trim().split(/\r?\n/).slice(-3).join(' ') || `exit ${code ?? 'unknown'}`,
-            )}`,
+          tagRecordedFailure(
+            new Error(
+              `ffmpeg snapshot failed: ${redactRtsp(
+                stderr.trim().split(/\r?\n/).slice(-3).join(' ') || `exit ${code ?? 'unknown'}`,
+              )}`,
+            ),
+            { recordedPreOutput: bytes === 0, recordedAuthFailure: authFailureSeen },
           ),
         );
       });

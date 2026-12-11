@@ -424,6 +424,90 @@ describe('ThumbnailIndexService', () => {
   });
 
   it('reports an error instead of a dead end when the device refuses the pass', async () => {
+    // Unknown pre-output (no-frames) shapes now retry the open by default
+    // inside the pass window, so the pass reports no-frames only after the
+    // window expires instead of on the first refused attempt.
+    const dir = await tempDir();
+    dirs.push(dir);
+    const children: ReturnType<typeof fakeChild>[] = [];
+    const spawnImpl = vi.fn(() => {
+      const child = fakeChild();
+      children.push(child);
+      return child;
+    }) as unknown as typeof spawn;
+    const service = new ThumbnailIndexService({
+      config: TEST_CONFIG,
+      ffmpegPath: 'ffmpeg',
+      dir,
+      spawnImpl,
+      openRetryWindowMs: 100,
+    });
+
+    const running = service.index(SEGMENT);
+    let settled = false;
+    void running.then(
+      () => {
+        settled = true;
+      },
+      () => {
+        settled = true;
+      },
+    );
+    const closedChildren = new Set<unknown>();
+    const deadlineMs = Date.now() + 5_000;
+    while (!settled && Date.now() < deadlineMs) {
+      const child = children[children.length - 1];
+      if (child && !closedChildren.has(child)) {
+        closedChildren.add(child);
+        child.stderr.write('Error opening input: device refused\n');
+        await new Promise((resolve) => setImmediate(resolve));
+        child.emit('close', 1);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+
+    const result = await running;
+    expect(result.outcome).toBe('no-frames');
+    expect(result.reason).toContain('device refused');
+    expect(spawnImpl.mock.calls.length).toBeGreaterThan(1);
+  });
+
+  it('retries a timeout-killed no-frames open inside the pass, then indexes', async () => {
+    const dir = await tempDir();
+    dirs.push(dir);
+    const hung = fakeChild();
+    const good = fakeChild();
+    const children = [hung, good];
+    const spawnImpl = vi.fn(() => children.shift()!) as unknown as typeof spawn;
+    const service = new ThumbnailIndexService({
+      config: TEST_CONFIG,
+      ffmpegPath: 'ffmpeg',
+      dir,
+      spawnImpl,
+    });
+
+    const running = service.index(SEGMENT);
+    await waitForSpawn(spawnImpl);
+    // The silent-DESCRIBE shape: only the downstream pipe header error is
+    // retained, with 401-like digits in the echoed RTSP URL.
+    hung.stderr.write(
+      "Opening 'rtsp://admin:***@192.0.2.10:554/Streaming/tracks/101/?starttime=20261211T104401Z&endtime=20261211T154401Z' for reading\n" +
+        '[image2pipe @ 0x55f401abc2] dimensions not set\n' +
+        'Error opening output file pipe:1.\nInvalid argument\n',
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    hung.emit('close', 234);
+
+    await waitForSpawn(spawnImpl, 2);
+    await writeFrame(good, 1, 0);
+    await writeFrame(good, 2, 250);
+    good.emit('close', 0);
+
+    await expect(running).resolves.toMatchObject({ outcome: 'complete', frames: 2 });
+    expect(spawnImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not retry a no-frames pass the device rejected as unauthorized', async () => {
     const dir = await tempDir();
     dirs.push(dir);
     const child = fakeChild();
@@ -437,12 +521,15 @@ describe('ThumbnailIndexService', () => {
 
     const running = service.index(SEGMENT);
     await waitForSpawn(spawnImpl);
-    child.stderr.write('Error opening input: device refused\n');
+    child.stderr.write('Server returned 401 Unauthorized\n');
+    await new Promise((resolve) => setImmediate(resolve));
     child.emit('close', 1);
 
     const result = await running;
     expect(result.outcome).toBe('no-frames');
-    expect(result.reason).toContain('device refused');
+    expect(result.reason).toContain('401');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(spawnImpl).toHaveBeenCalledTimes(1);
   });
 
   it('prunes the oldest segments to the byte cap', async () => {

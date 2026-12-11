@@ -2,7 +2,12 @@ import { spawn } from 'node:child_process';
 import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { AppConfig } from '../config.js';
-import { playbackSourceFor, isRecordedSlotBusy, redactRtsp } from '../lib/playback.js';
+import {
+  isRecordedAuthFailure,
+  isRecordedOpenRetryable,
+  playbackSourceFor,
+  redactRtsp,
+} from '../lib/playback.js';
 
 /** Seconds between preview frames. One frame per 10 s keeps a segment small. */
 export const THUMBNAIL_INTERVAL_SECONDS = 10;
@@ -12,6 +17,13 @@ const THUMBNAIL_WIDTH = 192;
 const NEAREST_TOLERANCE = 1.5;
 /** A recorded stream request that takes this long to return has stalled. */
 const OPEN_STALL_MS = 20_000;
+/**
+ * Window for retrying a recorded open that produced no frames. Must exceed
+ * one ffmpeg `-timeout` (30 s): a silent first attempt consumes the whole
+ * window when it times out, leaving nothing to retry inside — the previous
+ * 30 s window could never respawn after exactly that failure.
+ */
+const OPEN_RETRY_WINDOW_MS = 90_000;
 /** No stream bytes for this long means the device stopped sending. */
 const DATA_STALL_MS = 25_000;
 /** Bytes are arriving but no frame is stored for this long. */
@@ -152,6 +164,8 @@ export interface ThumbnailIndexOptions {
   spawnImpl?: typeof spawn;
   /** How long `cancel()` waits for ffmpeg to exit at each kill stage. Test seam. */
   cancelExitTimeoutMs?: number;
+  /** Window for retrying a no-frames recorded open inside one pass. Test seam. */
+  openRetryWindowMs?: number;
   now?: () => number;
 }
 
@@ -172,6 +186,7 @@ export class ThumbnailIndexService {
   private readonly isDeviceBusy: () => boolean;
   private readonly spawnImpl: typeof spawn;
   private readonly cancelExitTimeoutMs: number;
+  private readonly openRetryWindowMs: number;
   private readonly now: () => number;
   private activeKey: string | null = null;
   private activeSegment: ThumbnailSegment | null = null;
@@ -211,6 +226,7 @@ export class ThumbnailIndexService {
     // for minutes (observed live 2026-12-10). Only escalate if it truly
     // will not exit.
     this.cancelExitTimeoutMs = options.cancelExitTimeoutMs ?? 5_000;
+    this.openRetryWindowMs = options.openRetryWindowMs ?? OPEN_RETRY_WINDOW_MS;
     this.now = options.now ?? Date.now;
   }
 
@@ -514,12 +530,16 @@ export class ThumbnailIndexService {
    * A preempting consumer (playback, export, snapshot) may still be closing its
    * recorded session when this pass starts. The device answers `453` until that
    * session is gone, so retry within a bounded window instead of failing and
-   * backing off for a minute.
+   * backing off for a minute. A no-frames open failure retries the same way:
+   * `consumeStream` only throws that shape when zero frames were produced
+   * (its pre-output equivalent), and a timeout-killed open surfaces only as
+   * a downstream header error with no timeout wording in the retained tail.
+   * Auth verdicts and spawn failures fail fast instead.
    */
   private async consumeWithSlotRetry(
     segment: ThumbnailSegment,
   ): Promise<{ frames: number; complete: boolean }> {
-    const deadline = Date.now() + 30_000;
+    const deadline = Date.now() + this.openRetryWindowMs;
     for (;;) {
       // Re-checked before every spawn, not only after a failure: a cancel
       // that lands during the retry sleep must not open a new stream.
@@ -529,10 +549,16 @@ export class ThumbnailIndexService {
       try {
         return await this.consumeStream(segment);
       } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const authFailureSeen =
+          error instanceof Error &&
+          (error as Error & { recordedAuthFailure?: boolean }).recordedAuthFailure === true;
         if (
           this.cancelled ||
           this.activeKey !== keyFor(segment) ||
-          !isRecordedSlotBusy(error instanceof Error ? error.message : String(error)) ||
+          !message.startsWith('thumbnail pass produced no frames') ||
+          authFailureSeen ||
+          !isRecordedOpenRetryable(message) ||
           Date.now() >= deadline
         ) {
           throw error;
@@ -600,6 +626,8 @@ export class ThumbnailIndexService {
     let jpegBuffer: Buffer = Buffer.alloc(0);
     let stderr = '';
     let stderrLine = '';
+    const spawnFailure: { error: Error | null } = { error: null };
+    let authFailureSeen = false;
     let writeQueue: Promise<void> = Promise.resolve();
     const frames: ThumbnailFrame[] = existing?.frames.slice() ?? [];
     const ptsQueue: number[] = [];
@@ -663,6 +691,7 @@ export class ThumbnailIndexService {
 
     child.stderr?.setEncoding('utf8');
     child.stderr?.on('data', (chunk: string) => {
+      if (!authFailureSeen && isRecordedAuthFailure(chunk)) authFailureSeen = true;
       stderr = `${stderr}${chunk}`.slice(-20_000);
       stderrLine += chunk;
       const lines = stderrLine.split(/\r?\n/);
@@ -674,6 +703,10 @@ export class ThumbnailIndexService {
         if (Number.isFinite(value)) ptsQueue.push(value);
       }
       drainFrames(false);
+    });
+
+    child.on('error', (error) => {
+      spawnFailure.error = error;
     });
 
     const finished = new Promise<void>((resolve) => {
@@ -689,9 +722,20 @@ export class ThumbnailIndexService {
     // Fall back to the segment clock for any frame whose showinfo line never
     // arrived, so a log-level change cannot leave the index empty.
     drainFrames(true);
+    if (spawnFailure.error) {
+      // Distinct from the no-frames shape so the retry gate never respawns
+      // a binary that could not start at all.
+      throw new Error(
+        `thumbnail pass could not start ffmpeg: ${redactRtsp(spawnFailure.error.message)}`,
+      );
+    }
     if (frames.length === 0) {
       const tail = redactRtsp(stderr.trim().split(/\r?\n/).slice(-2).join(' '));
-      throw new Error(`thumbnail pass produced no frames${tail ? `: ${tail}` : ''}`);
+      const failure = new Error(
+        `thumbnail pass produced no frames${tail ? `: ${tail}` : ''}`,
+      ) as Error & { recordedAuthFailure?: boolean };
+      if (authFailureSeen) failure.recordedAuthFailure = true;
+      throw failure;
     }
     await writeQueue;
     // A cancelled pass ends early; only a pass that reached the end of the

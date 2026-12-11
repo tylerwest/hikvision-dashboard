@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { PassThrough, type Readable } from 'node:stream';
 import type { AppConfig } from '../config.js';
 import {
+  isRecordedAuthFailure,
   isRecordedOpenRetryable,
   isRecordedSlotBusy,
   playbackSourceFor,
@@ -194,6 +195,9 @@ export class PlaybackMediaService {
       let stopped = false;
       let currentChild: ReturnType<typeof spawn> | undefined;
       let anyOutput = false;
+      // Stderr is retained as a capped tail, so an early auth line can be
+      // truncated away; remember it chunk-wise for the retry decision.
+      let authFailureSeen = false;
       let attempts = 0;
       let retryLogged = false;
       let retryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -282,9 +286,10 @@ export class PlaybackMediaService {
 
       const onFailure = (error: Error, spawnError = false) => {
         if (stopped) return;
-        // Only slot-busy and hang-shaped pre-output failures retry inside
-        // the slot window. Spawn `error` events (ENOENT and friends) and
-        // auth-shaped failures fail fast: respawning cannot fix either.
+        // Pre-output exit failures retry inside the slot window by default:
+        // a timeout-killed open surfaces only as a downstream header error
+        // with no timeout wording. Spawn `error` events (ENOENT and
+        // friends) and positively classified auth failures fail fast.
         // After output started, or past the deadline, fail honestly below.
         if (
           !spawnError &&
@@ -400,6 +405,7 @@ export class PlaybackMediaService {
 
         child.stderr?.setEncoding('utf8');
         child.stderr?.on('data', (chunk: string) => {
+          if (!authFailureSeen && isRecordedAuthFailure(chunk)) authFailureSeen = true;
           stderr = `${stderr}${chunk}`.slice(-2_000);
         });
         child.on('error', (error) => onFailure(error, true));
@@ -415,6 +421,7 @@ export class PlaybackMediaService {
             code &&
             code !== 0 &&
             !anyOutput &&
+            !authFailureSeen &&
             Date.now() < deadline &&
             isRecordedOpenRetryable(stderr)
           ) {

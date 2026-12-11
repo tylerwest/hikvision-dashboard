@@ -15,6 +15,8 @@ import {
   PlaybackError,
   PlaybackService,
   devicePlaybackUriFor,
+  isRecordedAuthFailure,
+  isRecordedOpenRetryable,
   isRecordedSlotBusy,
   playbackSourceFor,
   redactRtsp,
@@ -354,6 +356,44 @@ describe('playback session registration', () => {
     expect(isRecordedSlotBusy('Server returned 404 Not Found')).toBe(false);
     expect(isRecordedSlotBusy('Server returned 453 Service Unavailable')).toBe(false);
     expect(isRecordedSlotBusy('453 DESCRIBE rejected by device')).toBe(true);
+  });
+
+  it('retries a timeout-killed open that surfaces only as a header error', () => {
+    // Live shape (2026-12-11): the device accepted TCP and sent nothing for
+    // the 30 s `-timeout`; retained stderr holds only the downstream mp4
+    // header failure — no timeout wording. The old `\b401\b` auth pattern
+    // also had to not trip on 401-like digits inside the echoed RTSP URL.
+    const timeoutKill = [
+      "Opening 'rtsp://admin:***@192.0.2.10:554/Streaming/tracks/101/?starttime=20261211T104401Z&endtime=20261211T154401Z' for reading",
+      '[mp4 @ 0x55f401abc2] dimensions not set',
+      '[out#0/mp4 @ 0x55f402def0] Could not write header (incorrect codec parameters ?): Invalid argument',
+    ].join('\n');
+    expect(isRecordedAuthFailure(timeoutKill)).toBe(false);
+    expect(isRecordedOpenRetryable(timeoutKill)).toBe(true);
+    // A standalone 401-valued URL parameter is not an HTTP status either.
+    expect(
+      isRecordedAuthFailure(
+        "Opening 'rtsp://192.0.2.10/Streaming/tracks/101/?size=401&name=0001' for reading",
+      ),
+    ).toBe(false);
+    // Hang-shaped and unknown pre-output shapes keep retrying by default.
+    expect(isRecordedOpenRetryable('[rtsp @ 0x123] rtsp timeout')).toBe(true);
+    expect(isRecordedOpenRetryable('Error opening input: device refused')).toBe(true);
+    expect(isRecordedOpenRetryable('')).toBe(true);
+  });
+
+  it('fails fast only on positively classified auth failures', () => {
+    expect(isRecordedAuthFailure('Server returned 401 Unauthorized')).toBe(true);
+    expect(isRecordedAuthFailure('RTSP 401')).toBe(true);
+    expect(isRecordedAuthFailure('method DESCRIBE failed: 401')).toBe(true);
+    expect(isRecordedOpenRetryable('Server returned 401 Unauthorized (authorization failed)')).toBe(
+      false,
+    );
+    expect(isRecordedOpenRetryable('[rtsp @ 0x123] RTSP 401; timed out')).toBe(false);
+    // The ffmpeg 453 rendering lists 401 as an exception; it stays slot-busy.
+    const slotBusy453 = 'Server returned 4XX Client Error, but not one of 401, 403, 404';
+    expect(isRecordedAuthFailure(slotBusy453)).toBe(false);
+    expect(isRecordedOpenRetryable(slotBusy453)).toBe(true);
   });
 
   it('redacts RTSP credentials from messages', () => {

@@ -347,6 +347,63 @@ describe('PlaybackMediaService', () => {
     opened.stop();
   });
 
+  it('retries a timeout-killed open with no timeout wording until the device answers', async () => {
+    // Live shape: a silent DESCRIBE surfaces only as the mp4 header errors
+    // below (exit 234), with 401-like digits inside the echoed RTSP URL.
+    // Neither the old hang patterns nor a bare-401 auth guess may stop the
+    // retries; the third attempt answers inside the slot window.
+    const timeoutKill = [
+      "Opening 'rtsp://admin:***@192.0.2.10:554/Streaming/tracks/101/?starttime=20261211T104401Z&endtime=20261211T154401Z' for reading",
+      '[mp4 @ 0x55f401abc2] dimensions not set',
+      '[out#0/mp4 @ 0x55f402def0] Could not write header (incorrect codec parameters ?): Invalid argument',
+      '',
+    ].join('\n');
+    const failA = fakeChild();
+    const failB = fakeChild();
+    const good = fakeChild();
+    const children = [failA, failB, good];
+    const spawnImpl = vi.fn(() => children.shift()!) as unknown as typeof spawn;
+    const service = new PlaybackMediaService({
+      config: TEST_CONFIG,
+      ffmpegPath: 'ffmpeg',
+      spawnImpl,
+      slotWaitMs: 5_000,
+      slotRetryMs: 10,
+      exitTimeoutMs: 10,
+    });
+
+    const opened = await service.open({
+      channel: 1,
+      start: '1970-06-03T01:53:39Z',
+      end: '1970-06-03T02:23:28Z',
+      playbackUri: PLAYBACK_URI,
+    });
+    const chunks: Buffer[] = [];
+    opened.stream.on('data', (chunk: Buffer) => chunks.push(chunk));
+
+    const waitForSpawns = async (count: number) => {
+      for (let attempt = 0; attempt < 200 && spawnImpl.mock.calls.length < count; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    };
+    failA.stderr.write(timeoutKill);
+    await new Promise((resolve) => setImmediate(resolve));
+    failA.emit('close', 234);
+    await waitForSpawns(2);
+    failB.stderr.write(timeoutKill);
+    await new Promise((resolve) => setImmediate(resolve));
+    failB.emit('close', 234);
+    await waitForSpawns(3);
+    expect(spawnImpl).toHaveBeenCalledTimes(3);
+
+    good.stdout.write(Buffer.from('mp4-frame'));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(Buffer.concat(chunks)).toEqual(Buffer.from('mp4-frame'));
+    expect(service.isBusy()).toBe(true);
+
+    opened.stop();
+  });
+
   it('fails the stream honestly when the recorded slot never clears', async () => {
     const children: ReturnType<typeof fakeChild>[] = [];
     const spawnImpl = vi.fn(() => {
