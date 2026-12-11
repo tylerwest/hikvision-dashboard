@@ -9,6 +9,7 @@ import { hashDocument } from '../src/write/update-isapi.js';
 import { SystemService } from '../src/lib/system.js';
 import type { NtpProbeResult } from '../src/lib/ntp.js';
 import { parseXml } from '../src/isapi/xml.js';
+import { IsapiHttpError, IsapiNetworkError } from '../src/isapi/errors.js';
 import { buildTestApp, login, loginWithCsrf } from './helpers.js';
 
 /**
@@ -973,6 +974,76 @@ describe('safe write routes', () => {
     expect(device.puts).toHaveLength(1);
     const entries = await audit.list({ limit: 10, offset: 0 });
     expect(entries.items[0]).toMatchObject({ result: 'failure', action: 'channel.name.write' });
+  });
+
+  it('reboots the device and audits the action', async () => {
+    const device = new FakeDevice();
+    const built = await makeApp({ device, audit });
+    app = built.app;
+    const ticket = await loginWithCsrf(app);
+
+    const response = await app.inject({
+      method: 'POST',
+      url: '/api/system/reboot',
+      cookies: { sid: ticket.sid, _csrf: ticket.csrfCookie },
+      headers: { 'x-csrf-token': ticket.csrfToken },
+      payload: {},
+    });
+
+    expect(response.statusCode, response.body).toBe(200);
+    expect(response.json()).toEqual({ ok: true, rebooting: true });
+    expect(device.puts).toEqual([{ path: '/ISAPI/System/reboot', body: '' }]);
+    const entries = await audit.list({ limit: 10, offset: 0 });
+    expect(entries.items[0]).toMatchObject({
+      result: 'success',
+      action: 'system.reboot',
+      target: '/ISAPI/System/reboot',
+      changes: [{ field: 'power', before: 'on', after: 'restarting' }],
+    });
+  });
+
+  it('treats a dropped connection during reboot as rebooting', async () => {
+    const device = new FakeDevice();
+    device.failPut = (path) =>
+      path === '/ISAPI/System/reboot' ? new IsapiNetworkError(path) : undefined;
+    const built = await makeApp({ device, audit });
+    app = built.app;
+    const ticket = await loginWithCsrf(app);
+
+    const response = await app.inject({
+      method: 'POST',
+      url: '/api/system/reboot',
+      cookies: { sid: ticket.sid, _csrf: ticket.csrfCookie },
+      headers: { 'x-csrf-token': ticket.csrfToken },
+      payload: {},
+    });
+
+    expect(response.statusCode, response.body).toBe(200);
+    expect(response.json()).toEqual({ ok: true, rebooting: true, connectionDropped: true });
+    const entries = await audit.list({ limit: 10, offset: 0 });
+    expect(entries.items[0]).toMatchObject({ result: 'success', action: 'system.reboot' });
+  });
+
+  it('reports a refused reboot and audits the failure', async () => {
+    const device = new FakeDevice();
+    device.failPut = (path) =>
+      path === '/ISAPI/System/reboot' ? new IsapiHttpError(403, path) : undefined;
+    const built = await makeApp({ device, audit });
+    app = built.app;
+    const ticket = await loginWithCsrf(app);
+
+    const response = await app.inject({
+      method: 'POST',
+      url: '/api/system/reboot',
+      cookies: { sid: ticket.sid, _csrf: ticket.csrfCookie },
+      headers: { 'x-csrf-token': ticket.csrfToken },
+      payload: {},
+    });
+
+    expect(response.statusCode).toBe(502);
+    expect(response.json()).toMatchObject({ error: 'reboot_failed' });
+    const entries = await audit.list({ limit: 10, offset: 0 });
+    expect(entries.items[0]).toMatchObject({ result: 'failure', action: 'system.reboot' });
   });
 
   it('keeps the configuration write inventory on auditedWrite', async () => {

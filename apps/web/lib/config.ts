@@ -54,6 +54,17 @@ export function saveConfiguration(
   });
 }
 
+/** Ask the device to restart. The connection may drop as it goes down. */
+export function rebootDevice(
+  csrfToken: string,
+): Promise<{ ok: true; rebooting: true; connectionDropped?: boolean }> {
+  return apiFetch('/api/system/reboot', {
+    method: 'POST',
+    body: JSON.stringify({}),
+    csrfToken,
+  });
+}
+
 /** Save the preview retention window; older previews are pruned right away. */
 export function saveThumbnailRetention(
   retentionDays: number,

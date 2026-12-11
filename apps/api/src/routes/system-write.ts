@@ -1,6 +1,7 @@
 import type { FastifyInstance } from 'fastify';
-import type { AuditStore } from '../audit/store.js';
+import { type AuditStore, auditErrorFields } from '../audit/store.js';
 import { ENDPOINTS } from '../isapi/endpoints.js';
+import { IsapiNetworkError, IsapiTimeoutError } from '../isapi/errors.js';
 import { asRecord, booleanValue, child, textValue } from '../isapi/xml.js';
 import { probeNtp, validateNtpServerInput, type NtpProbeResult } from '../lib/ntp.js';
 import type { SystemService } from '../lib/system.js';
@@ -95,6 +96,49 @@ export function registerSystemWriteRoutes(app: FastifyInstance, deps: SystemWrit
       }
       throw error;
     }
+  });
+
+  app.post('/api/system/reboot', async (request, reply) => {
+    const session = requireAdmin(request, reply);
+    if (!session) return reply;
+
+    // One-shot action, not a document write: there is no read-back because
+    // the device goes away. A dropped connection after the PUT was sent is
+    // the expected shape of a successful restart (the device stops
+    // answering mid-response); an answered refusal is a failure.
+    let connectionDropped = false;
+    try {
+      await deps.client.put(ENDPOINTS.reboot, '');
+    } catch (error) {
+      if (error instanceof IsapiNetworkError || error instanceof IsapiTimeoutError) {
+        connectionDropped = true;
+      } else {
+        await deps.audit.record({
+          userName: session.userName,
+          action: 'system.reboot',
+          target: ENDPOINTS.reboot,
+          result: 'failure',
+          ...auditErrorFields(error),
+        });
+        return reply.code(502).send({
+          error: 'reboot_failed',
+          message: 'The device did not accept the restart.',
+        });
+      }
+    }
+
+    await deps.audit.record({
+      userName: session.userName,
+      action: 'system.reboot',
+      target: ENDPOINTS.reboot,
+      result: 'success',
+      changes: [{ field: 'power', before: 'on', after: 'restarting' }],
+    });
+    return reply.send({
+      ok: true,
+      rebooting: true,
+      ...(connectionDropped ? { connectionDropped: true } : {}),
+    });
   });
 
   app.put('/api/system/network/upnp', async (request, reply) => {

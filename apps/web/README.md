@@ -134,7 +134,9 @@ second timer.
   blank password keeps the saved one; a save restarts the API and signs the
   operator out. It also sets preview retention (`1`–`30` days, default `1`):
   saving asks for confirmation because the scheduler deletes older previews.
-  NTP is configured on the Time page.
+  A Device section restarts the NVR (confirmed, audited); live view and
+  playback recover on their own when it returns. NTP is configured on the
+  Time page.
 - `components/shell/setup-gate.tsx` redirects a signed-in dashboard to `/setup`
   only when the API explicitly reports that configuration is missing or invalid.
 - `components/system/warning-banner.tsx` is shared by every system page. It

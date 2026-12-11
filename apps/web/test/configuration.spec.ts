@@ -186,4 +186,67 @@ test.describe('system configuration', () => {
     await expect(page.getByText('Saved. Previews older than 3 days are deleted.')).toBeVisible();
     expect(saved).toEqual({ retentionDays: 3 });
   });
+
+  test('confirms before restarting the device', async ({ page, context }) => {
+    let rebootCalls = 0;
+    await context.addCookies([{ name: 'sid', value: 'test-session', url: WEB_URL }]);
+
+    await page.route('**/api/setup', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: '{"required":false}' }),
+    );
+    await page.route('**/api/session', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          user: { name: 'admin' },
+          csrfToken: 'test-csrf',
+          expiresAt: '2026-12-05T12:00:00.000Z',
+        }),
+      }),
+    );
+    await page.route('**/api/health', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          degraded: false,
+          checkedAt: '2026-12-04T12:00:00.000Z',
+          accountLock: null,
+          device: null,
+          clock: null,
+          storage: null,
+          channels: [],
+          media: { reachable: true, checkedAt: '2026-12-04T12:00:00.000Z' },
+          warnings: [],
+        }),
+      }),
+    );
+    await page.route('**/api/system/reboot', (route) => {
+      rebootCalls += 1;
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ ok: true, rebooting: true }),
+      });
+    });
+    await page.route('**/api/config', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(CONFIG_DOC),
+      }),
+    );
+
+    await page.goto('/system/configuration');
+    await expect(page.getByRole('heading', { name: 'Device' })).toBeVisible();
+
+    await page.getByRole('button', { name: 'Restart device', exact: true }).click();
+    await expect(page.getByRole('alertdialog')).toContainText('Restart the device now?');
+    expect(rebootCalls).toBe(0);
+
+    await page.getByRole('button', { name: 'Restart device now' }).click();
+    await expect(page.getByText('Device is restarting.')).toBeVisible();
+    expect(rebootCalls).toBe(1);
+  });
 });

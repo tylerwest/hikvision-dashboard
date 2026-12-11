@@ -6,6 +6,7 @@ import { useSession } from '@/lib/query';
 import { ApiError } from '@/lib/api';
 import {
   fetchConfiguration,
+  rebootDevice,
   saveConfiguration,
   saveThumbnailRetention,
   testConfiguration,
@@ -60,6 +61,10 @@ export function ConfigurationPanel() {
   const [retentionNotice, setRetentionNotice] = useState<string | null>(null);
   const [retentionError, setRetentionError] = useState<string | null>(null);
   const [retentionBusy, setRetentionBusy] = useState(false);
+  const [confirmReboot, setConfirmReboot] = useState(false);
+  const [rebootNotice, setRebootNotice] = useState<string | null>(null);
+  const [rebootError, setRebootError] = useState<string | null>(null);
+  const [rebootBusy, setRebootBusy] = useState(false);
 
   useEffect(() => {
     if (configuration.data) {
@@ -178,6 +183,25 @@ export function ConfigurationPanel() {
       setRetentionError(errorText(caught));
     } finally {
       setRetentionBusy(false);
+    }
+  };
+
+  const restartDevice = async () => {
+    if (!csrfToken) {
+      setRebootError('Your session has expired. Sign in again.');
+      return;
+    }
+    setRebootBusy(true);
+    setRebootError(null);
+    setRebootNotice(null);
+    try {
+      await rebootDevice(csrfToken);
+      setConfirmReboot(false);
+      setRebootNotice('Device is restarting. It usually takes a minute or two to come back.');
+    } catch (caught) {
+      setRebootError(errorText(caught));
+    } finally {
+      setRebootBusy(false);
     }
   };
 
@@ -387,6 +411,66 @@ export function ConfigurationPanel() {
               onClick={() => setConfirmRetention(true)}
             >
               Save retention
+            </button>
+          </div>
+        )}
+      </section>
+
+      <section className="panel" aria-labelledby="device-settings">
+        <div className="panel-heading">
+          <div>
+            <h2 id="device-settings">Device</h2>
+            <p className="muted small">
+              Restart the NVR. Live view, playback, and previews pause while it restarts and resume
+              on their own when it is back.
+            </p>
+          </div>
+        </div>
+
+        {rebootError ? (
+          <p className="form-error" role="alert">
+            {rebootError}
+          </p>
+        ) : rebootNotice ? (
+          <p className="form-status" role="status">
+            {rebootNotice}
+          </p>
+        ) : null}
+
+        {confirmReboot ? (
+          <div className="confirm-panel" role="alertdialog" aria-labelledby="reboot-warning">
+            <p id="reboot-warning" className="small">
+              Restart the device now? Recording, live view, and playback stop until it has
+              restarted.
+            </p>
+            <div className="setup-actions">
+              <button
+                className="button subtle"
+                type="button"
+                onClick={() => setConfirmReboot(false)}
+                disabled={rebootBusy}
+              >
+                Cancel
+              </button>
+              <button
+                className="button primary"
+                type="button"
+                onClick={() => void restartDevice()}
+                disabled={rebootBusy}
+              >
+                {rebootBusy ? 'Restarting…' : 'Restart device now'}
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="setup-actions">
+            <button
+              className="button subtle"
+              type="button"
+              disabled={rebootBusy || !csrfToken}
+              onClick={() => setConfirmReboot(true)}
+            >
+              Restart device
             </button>
           </div>
         )}
