@@ -12,6 +12,10 @@ export interface LiveStreamsServiceOptions {
   retryBaseMs?: number;
   /** Cap for the retry delay. */
   retryMaxMs?: number;
+  /** Rebuild attempts after a recovery signal before giving up. */
+  reconnectAttempts?: number;
+  /** Delay between rebuild attempts while no channel reports online yet. */
+  reconnectRetryDelayMs?: number;
 }
 
 /**
@@ -30,6 +34,8 @@ export class LiveStreamsService {
   private readonly intervalMs: number;
   private readonly retryBaseMs: number;
   private readonly retryMaxMs: number;
+  private readonly reconnectAttempts: number;
+  private readonly reconnectRetryDelayMs: number;
   private timer: NodeJS.Timeout | undefined;
   private syncing: Promise<Go2RtcSyncResult> | undefined;
   /** Serializes sync and reconnect so they never write go2rtc concurrently. */
@@ -47,6 +53,8 @@ export class LiveStreamsService {
     this.intervalMs = options.intervalMs ?? 5 * 60_000;
     this.retryBaseMs = options.retryBaseMs ?? 2_000;
     this.retryMaxMs = options.retryMaxMs ?? 60_000;
+    this.reconnectAttempts = options.reconnectAttempts ?? 6;
+    this.reconnectRetryDelayMs = options.reconnectRetryDelayMs ?? 10_000;
   }
 
   async sync(): Promise<Go2RtcSyncResult> {
@@ -80,16 +88,27 @@ export class LiveStreamsService {
 
   private async rebuild(reason: string): Promise<void> {
     try {
-      const channels = await this.channels.list();
-      const desired = desiredStreams(channels, this.config);
-      if (Object.keys(desired).length === 0) return;
-      this.desiredEmpty = false;
-      const result = await this.go2rtc.restartStreams(desired);
-      this.failures = 0;
-      this.logger?.info(
-        { reason, added: result.added.length, removed: result.removed.length },
-        'live streams rebuilt',
-      );
+      // The first healthy build can precede the cameras reporting online
+      // (PoE still booting): an empty desired set then is transient, not
+      // "nothing to do" — retry briefly instead of giving up silently.
+      for (let attempt = 0; attempt < this.reconnectAttempts; attempt += 1) {
+        const channels = await this.channels.list();
+        const desired = desiredStreams(channels, this.config);
+        if (Object.keys(desired).length > 0) {
+          this.desiredEmpty = false;
+          const result = await this.go2rtc.restartStreams(desired);
+          this.failures = 0;
+          this.logger?.info(
+            { reason, added: result.added.length, removed: result.removed.length },
+            'live streams rebuilt',
+          );
+          return;
+        }
+        if (attempt + 1 < this.reconnectAttempts) {
+          await new Promise((resolve) => setTimeout(resolve, this.reconnectRetryDelayMs));
+        }
+      }
+      this.logger?.warn({ reason }, 'live stream rebuild skipped: no online channels yet');
     } catch (error: unknown) {
       // The periodic loop keeps retrying; a failed rebuild must never throw
       // into the health request that triggered it.

@@ -39,8 +39,10 @@ function buildService(sync: () => Promise<unknown>, channelsList: ChannelInfo[] 
     intervalMs: 300_000,
     retryBaseMs: 2_000,
     retryMaxMs: 60_000,
+    reconnectAttempts: 3,
+    reconnectRetryDelayMs: 1,
   });
-  return { service, go2rtc, logger };
+  return { service, go2rtc, logger, channels };
 }
 
 describe('LiveStreamsService reconnect after a device reboot', () => {
@@ -59,12 +61,28 @@ describe('LiveStreamsService reconnect after a device reboot', () => {
     );
   });
 
-  it('does nothing when the device still reports no channels', async () => {
-    const { service, go2rtc } = buildService(() => Promise.resolve({}), []);
+  it('retries while no channel reports online, then rebuilds once they do', async () => {
+    const { service, go2rtc, channels } = buildService(() => Promise.resolve({}), []);
+    vi.mocked(channels.list)
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([])
+      .mockResolvedValue([CHANNEL]);
+
+    await service.reconnect('device recovered');
+
+    expect(go2rtc.restartStreams).toHaveBeenCalledTimes(1);
+  });
+
+  it('gives up loudly when no channel ever reports online', async () => {
+    const { service, go2rtc, logger } = buildService(() => Promise.resolve({}), []);
 
     await service.reconnect();
 
     expect(go2rtc.restartStreams).not.toHaveBeenCalled();
+    expect(logger.warn).toHaveBeenLastCalledWith(
+      { reason: 'device recovered' },
+      'live stream rebuild skipped: no online channels yet',
+    );
   });
 
   it('serializes a rebuild behind an in-flight periodic sync', async () => {
