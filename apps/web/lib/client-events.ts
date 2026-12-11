@@ -136,6 +136,9 @@ async function flushClientEvents(): Promise<void> {
         body: JSON.stringify({ events: pending.slice(offset, offset + FLUSH_BATCH_SIZE) }),
         ...(token ? { csrfToken: token } : {}),
         keepalive: true,
+        // Telemetry is best-effort: a 401 here must not dispatch the global
+        // unauthorized redirect and tear down the page mid-playback.
+        allowUnauthorized: true,
       });
     }
   } catch {
