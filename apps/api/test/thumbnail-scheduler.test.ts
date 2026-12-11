@@ -91,6 +91,21 @@ afterEach(() => {
 });
 
 describe('ThumbnailScheduler', () => {
+  it('starts paused when startPaused is set and resumes on demand', async () => {
+    const thumbnails = stubThumbnails();
+    const task = scheduler(thumbnails, { startPaused: true });
+    schedulers.push(task);
+
+    await task.tick();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(thumbnails.index).not.toHaveBeenCalled();
+    await expect(task.snapshot()).resolves.toMatchObject({ state: 'held', held: true });
+
+    task.resume();
+    await waitFor(() => vi.mocked(thumbnails.index).mock.calls.length >= 1, 'passes after resume');
+    await expect(task.snapshot()).resolves.toMatchObject({ held: false });
+  });
+
   it('queues finalized segments newest first and skips the newest live segment', async () => {
     const thumbnails = stubThumbnails();
     const task = scheduler(thumbnails);

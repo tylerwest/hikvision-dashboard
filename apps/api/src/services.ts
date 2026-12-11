@@ -255,6 +255,10 @@ export function createServices(
       channels: { list: () => channels.list() },
       recordings: { search: (channel, start, end) => recordings.search(channel, start, end) },
       recordedBusy,
+      // Start paused: a fresh container must not immediately add a
+      // continuous recorded stream on top of live view. The operator
+      // resumes previews from System → Tasks when they want them.
+      startPaused: true,
       retentionDays: () => thumbnailPolicy.retentionDays,
       deviceTime: async () => {
         const document = await health.get();

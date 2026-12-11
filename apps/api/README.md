@@ -522,7 +522,10 @@ Health carries no capability flags; snapshots are always available.
   `GET /api/scheduled-tasks` exposes the active pass, waiting queue, last
   result, recorded-slot state, retention, and stored bytes for the
   System → Tasks page. `POST /api/scheduled-tasks/pause` and `/resume` control
-  it from that page. Both only read or change in-memory scheduler state.
+  it from that page. Both only read or change in-memory scheduler state. The
+  scheduler starts **paused** on every container start (device-stability
+  experiment: a fresh container must not add recorded-stream load on top of
+  live view); resume it from the Tasks page when previews are wanted.
 
 ### Export jobs
 
