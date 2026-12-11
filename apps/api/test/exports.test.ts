@@ -413,6 +413,31 @@ describe('ExportQueue', () => {
     expect(queue.get(running.id).status).toBe('canceled');
     expect(queue.get(queued.id).status).toBe('canceled');
   });
+
+  it('cancelCurrent cancels only the running job and resolves after it settles', async () => {
+    const runner = new FakeRunner();
+    runner.mode = 'pending';
+    const queue = queueWith(runner);
+    const running = queue.create({
+      channel: 1,
+      start: '1970-05-11T00:00:00Z',
+      end: '1970-05-11T01:00:00Z',
+    });
+    const queued = queue.create({
+      channel: 2,
+      start: '1970-05-11T02:00:00Z',
+      end: '1970-05-11T03:00:00Z',
+    });
+    await waitFor(queue, running.id, 'running');
+
+    await queue.cancelCurrent();
+    // Settled, not just signalled: the job record already shows canceled
+    // and the runner is no longer active when the promise resolves.
+    expect(queue.get(running.id).status).toBe('canceled');
+    // The queued job was not cancelled; the pump may already have started it.
+    expect(['queued', 'running']).toContain(queue.get(queued.id).status);
+    queue.cancelAll();
+  });
 });
 
 describe('export routes', () => {

@@ -3,7 +3,7 @@ import { open, readFile, readdir, stat } from 'node:fs/promises';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { requireSession } from '../auth/guard.js';
 import type { AppConfig } from '../config.js';
 import { wallClockFromIso, type DeviceLogService } from '../isapi/logs.js';
@@ -26,6 +26,8 @@ export interface DiagnosticsDependencies {
   playbackMedia: PlaybackMedia;
   exportQueue: Pick<ExportQueue, 'isRunning' | 'list'>;
   thumbnailScheduler: Pick<ThumbnailScheduler, 'snapshot'>;
+  /** Snapshots in flight right now, for the recorded-slot view. */
+  snapshotsActive?: () => number;
   logs?: DeviceLogService;
   config: AppConfig;
 }
@@ -101,18 +103,25 @@ async function dirSummary(path: string): Promise<{ count: number; bytes: number 
  * per-endpoint failure counts, go2rtc stream counts (never source URLs),
  * recorded-slot owners, thumbnail task state, browser-reported events,
  * `/data` sizes, process/ffmpeg facts, and bounded tails of the s6 service
- * logs with credentials scrubbed. Device logs are opt-in (`?deviceLogs=1`)
- * because fetching them spends requests on the fragile NVR.
+ * logs with credentials scrubbed. Device logs are opt-in via
+ * `POST /api/system/diagnostics` with `{ deviceLogs: true }` (a mutation,
+ * so session + CSRF apply) because fetching them spends requests on the
+ * fragile NVR; the GET form never fetches them and ignores any
+ * `?deviceLogs=1` parameter. `{ logs: false }` omits the service tails.
  */
 export function registerDiagnosticsRoutes(
   app: FastifyInstance,
   deps: DiagnosticsDependencies,
 ): void {
-  app.get('/api/system/diagnostics', async (request, reply) => {
-    if (!requireSession(request.session)) return reply.code(401).send({ error: 'unauthenticated' });
-    const query = request.query as { logs?: string; deviceLogs?: string } | undefined;
-    const includeLogs = query?.logs !== '0';
-    const includeDeviceLogs = query?.deviceLogs === '1';
+  const handleDiagnostics = async (
+    request: FastifyRequest,
+    reply: FastifyReply,
+    includeLogs: boolean,
+    includeDeviceLogs: boolean,
+  ) => {
+    // The auth guard has already rejected unauthenticated requests, so
+    // requireSession (which throws) is the assertion here, not a 401 branch.
+    requireSession(request.session);
     const { config } = deps;
 
     const health = await deps.health.get().catch(() => null);
@@ -206,6 +215,7 @@ export function registerDiagnosticsRoutes(
         playbackBusy: deps.playbackMedia.isBusy?.() ?? false,
         playbackStreaming: deps.playbackMedia.isStreaming?.() ?? false,
         exportRunning: deps.exportQueue.isRunning(),
+        snapshotsActive: deps.snapshotsActive?.() ?? 0,
         exportsByStatus,
       },
       thumbnails,
@@ -218,5 +228,17 @@ export function registerDiagnosticsRoutes(
       deviceLogs,
       logTails: tails,
     });
+  };
+
+  app.get('/api/system/diagnostics', async (request, reply) => {
+    const query = request.query as { logs?: string } | undefined;
+    // Deliberately no device-logs fetch on GET: it spends requests on the
+    // NVR, so it is POST-only. Any `?deviceLogs=1` here is ignored.
+    return handleDiagnostics(request, reply, query?.logs !== '0', false);
+  });
+
+  app.post('/api/system/diagnostics', async (request, reply) => {
+    const body = (request.body ?? {}) as { deviceLogs?: unknown; logs?: unknown };
+    return handleDiagnostics(request, reply, body.logs !== false, body.deviceLogs === true);
   });
 }

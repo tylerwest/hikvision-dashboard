@@ -339,13 +339,21 @@ describe('playback session registration', () => {
     ).toBe(true);
     expect(isRecordedSlotBusy('method DESCRIBE failed: 453 Not Enough Bandwidth')).toBe(true);
     expect(isRecordedSlotBusy('Server returned 453 Not Enough Bandwidth')).toBe(true);
-    // Not slot-busy: auth failures, and bare counters that happen to
-    // contain the digits.
+    // Not slot-busy: auth failures, bare counters, and lookalikes. A bare
+    // generic 4XX rendering covers every 4xx verdict, so it must not match
+    // without the exact `453` shape after it.
     expect(isRecordedSlotBusy('Server returned 401 Unauthorized (authorization failed)')).toBe(
       false,
     );
     expect(isRecordedSlotBusy('frame= 1453 fps= 25 time=00:00:58.12')).toBe(false);
     expect(isRecordedSlotBusy('Connection refused')).toBe(false);
+    expect(isRecordedSlotBusy('Server returned 4XX Client Error')).toBe(false);
+    expect(
+      isRecordedSlotBusy('Server returned 4XX Client Error, but not one of 401, 403, 404'),
+    ).toBe(false);
+    expect(isRecordedSlotBusy('Server returned 404 Not Found')).toBe(false);
+    expect(isRecordedSlotBusy('Server returned 453 Service Unavailable')).toBe(false);
+    expect(isRecordedSlotBusy('453 DESCRIBE rejected by device')).toBe(true);
   });
 
   it('redacts RTSP credentials from messages', () => {

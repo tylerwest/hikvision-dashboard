@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { PassThrough, type Readable } from 'node:stream';
 import type { AppConfig } from '../config.js';
 import {
+  isRecordedOpenRetryable,
   isRecordedSlotBusy,
   playbackSourceFor,
   redactRtsp,
@@ -91,6 +92,14 @@ export class PlaybackMediaService {
   private readonly spawnImpl: typeof spawn;
   private active: ActiveSession | undefined;
   private opening = false;
+  /**
+   * Per-open token. `opening` belongs to the newest `open()` call only: a
+   * predecessor's late stop/close must never clear a successor's opening
+   * state or fire a spurious idle notification while the successor is
+   * still acquiring the slot.
+   */
+  private openSeq = 0;
+  private currentOpenId = 0;
   /** Last time the bridge delivered output; diagnostics only (see isBusy). */
   private lastActivityAt = 0;
   /** Fires once a session stops so a queued preview can start. */
@@ -139,8 +148,15 @@ export class PlaybackMediaService {
 
     // Mark opening before any await: the scheduler must see the slot as
     // taken for the whole cancel/replace/open sequence, not just after it.
+    // The slot deadline starts here, at entry, so time spent cancelling a
+    // predecessor counts against the same window as the retries.
+    const openId = ++this.openSeq;
+    this.currentOpenId = openId;
     this.opening = true;
     const openedAt = Date.now();
+    const deadline = openedAt + this.slotWaitMs;
+    const isCurrent = () => this.currentOpenId === openId;
+    let sessionRef: ActiveSession | undefined;
     try {
       // Free the recorded slot before opening playback: a preview pass would
       // otherwise sit in front of the very seek the user wants.
@@ -160,6 +176,12 @@ export class PlaybackMediaService {
       const previous = this.active;
       if (previous) await this.terminate(previous);
 
+      // A newer open (or an explicit stop) superseded this one while it was
+      // cancelling its predecessor: never spawn for a stale open.
+      if (!isCurrent()) {
+        throw new Error('playback open superseded');
+      }
+
       const source = playbackSourceFor(this.config, {
         channel: request.channel,
         start: request.start,
@@ -175,7 +197,6 @@ export class PlaybackMediaService {
       let attempts = 0;
       let retryLogged = false;
       let retryTimer: ReturnType<typeof setTimeout> | undefined;
-      const deadline = Date.now() + this.slotWaitMs;
 
       let finishDone!: () => void;
       const done = new Promise<void>((resolve) => {
@@ -200,9 +221,11 @@ export class PlaybackMediaService {
           { channel: request.channel, attempts, hadOutput: anyOutput },
           'playback media stopped',
         );
-        this.clearIdleTimer();
+        if (isCurrent()) {
+          this.clearIdleTimer();
+          this.opening = false;
+        }
         clearRetry();
-        this.opening = false;
         if (this.active === session) this.active = undefined;
         const child = currentChild;
         if (!child) {
@@ -220,7 +243,7 @@ export class PlaybackMediaService {
           killTimer = setTimeout(() => child.kill('SIGKILL'), 5_000);
           killTimer.unref?.();
         }
-        this.notifyIdle();
+        if (isCurrent()) this.notifyIdle();
       };
 
       const session: ActiveSession = {
@@ -228,11 +251,14 @@ export class PlaybackMediaService {
         forceKill: () => currentChild?.kill('SIGKILL'),
         done,
       };
+      sessionRef = session;
 
       const finalClose = (code: number | null, stderr: string) => {
-        this.opening = false;
+        if (isCurrent()) {
+          this.opening = false;
+          this.clearIdleTimer();
+        }
         if (this.active === session) this.active = undefined;
-        this.clearIdleTimer();
         finishDone();
         if (code && code !== 0) {
           const tail = redactRtsp(stderr.trim().split(/\r?\n/).slice(-2).join(' '));
@@ -251,18 +277,21 @@ export class PlaybackMediaService {
         } else {
           output.end();
         }
-        this.notifyIdle();
+        if (isCurrent()) this.notifyIdle();
       };
 
-      const onFailure = (error: Error) => {
+      const onFailure = (error: Error, spawnError = false) => {
         if (stopped) return;
-        // Any failure before the first frame is the slot not being acquired
-        // yet — a `453`, a DESCRIBE hang ended by the RTSP timeout, or a
-        // refused connection while the device clears a killed session all
-        // look different in stderr but mean the same thing here. Retry
-        // inside the slot window; after output started, or past the
-        // deadline, fail honestly below.
-        if (!anyOutput && Date.now() < deadline) {
+        // Only slot-busy and hang-shaped pre-output failures retry inside
+        // the slot window. Spawn `error` events (ENOENT and friends) and
+        // auth-shaped failures fail fast: respawning cannot fix either.
+        // After output started, or past the deadline, fail honestly below.
+        if (
+          !spawnError &&
+          !anyOutput &&
+          Date.now() < deadline &&
+          isRecordedOpenRetryable(error.message)
+        ) {
           scheduleRetry(error.message);
           return;
         }
@@ -275,12 +304,14 @@ export class PlaybackMediaService {
           },
           'playback ffmpeg failed',
         );
-        this.opening = false;
+        if (isCurrent()) {
+          this.opening = false;
+          this.clearIdleTimer();
+        }
         if (this.active === session) this.active = undefined;
-        this.clearIdleTimer();
         finishDone();
         output.destroy(error);
-        this.notifyIdle();
+        if (isCurrent()) this.notifyIdle();
       };
 
       const scheduleRetry = (reasonText = '') => {
@@ -308,6 +339,35 @@ export class PlaybackMediaService {
 
       const spawnAttempt = () => {
         if (stopped) return;
+        if (!isCurrent()) {
+          finishDone();
+          output.destroy();
+          return;
+        }
+        // Never start an attempt past the slot deadline: the window runs
+        // from `open()` entry, so predecessor teardown time counts too.
+        // Fail the stream cleanly, like a final close after the deadline.
+        if (Date.now() >= deadline) {
+          this.logger?.warn(
+            {
+              channel: request.channel,
+              attempts,
+              durationMs: Date.now() - openedAt,
+              reason: 'recorded slot stayed busy',
+            },
+            'playback ffmpeg failed',
+          );
+          if (isCurrent()) {
+            this.opening = false;
+            this.clearIdleTimer();
+          }
+          if (this.active === session) this.active = undefined;
+          clearRetry();
+          finishDone();
+          output.destroy();
+          if (isCurrent()) this.notifyIdle();
+          return;
+        }
         attempts += 1;
         const child = this.spawnImpl(this.ffmpegPath, ffmpegArguments(source), {
           stdio: ['ignore', 'pipe', 'pipe'],
@@ -334,7 +394,7 @@ export class PlaybackMediaService {
             );
           }
           anyOutput = true;
-          this.onActivity();
+          this.onActivity(openId);
         });
         child.stdout?.pipe(output, { end: false });
 
@@ -342,7 +402,7 @@ export class PlaybackMediaService {
         child.stderr?.on('data', (chunk: string) => {
           stderr = `${stderr}${chunk}`.slice(-2_000);
         });
-        child.on('error', (error) => onFailure(error));
+        child.on('error', (error) => onFailure(error, true));
         child.on('close', (code) => {
           if (currentChild === child) currentChild = undefined;
           clearKillTimer();
@@ -351,7 +411,13 @@ export class PlaybackMediaService {
             output.destroy();
             return;
           }
-          if (code && code !== 0 && !anyOutput && Date.now() < deadline) {
+          if (
+            code &&
+            code !== 0 &&
+            !anyOutput &&
+            Date.now() < deadline &&
+            isRecordedOpenRetryable(stderr)
+          ) {
             scheduleRetry(stderr);
             return;
           }
@@ -367,8 +433,10 @@ export class PlaybackMediaService {
       );
       return { stream: output, stop };
     } catch (error) {
-      this.active?.stop();
-      this.opening = false;
+      // Only this open's own session may be stopped here: a successor that
+      // already took over keeps its active session and opening state.
+      if (sessionRef && this.active === sessionRef) sessionRef.stop();
+      if (isCurrent()) this.opening = false;
       throw error;
     }
   }
@@ -394,7 +462,10 @@ export class PlaybackMediaService {
   }
 
   /** Bridge delivered a frame: track activity and cancel a preview pass on resume. */
-  private onActivity(): void {
+  private onActivity(openId: number): void {
+    // A replaced session's late frame must not clear the successor's
+    // opening state or pose as the successor's activity.
+    if (this.currentOpenId !== openId) return;
     this.opening = false;
     const now = Date.now();
     if (this.lastActivityAt !== 0 && now - this.lastActivityAt >= PLAYBACK_IDLE_MS) {
@@ -448,9 +519,30 @@ export class PlaybackMediaService {
     }
   }
 
+  /**
+   * Stop the active session (if any) and wait, bounded, for its ffmpeg to
+   * exit. Used by `DELETE /api/playback/:stream` and by API shutdown,
+   * where the process must not exit while a child still holds the slot.
+   */
+  async stopActive(): Promise<void> {
+    const session = this.active;
+    if (session) {
+      await this.terminate(session);
+      return;
+    }
+    // No session yet, but an open may be in flight: invalidate its token so
+    // its pending spawn attempt aborts instead of opening after the stop.
+    if (this.opening) {
+      this.currentOpenId = ++this.openSeq;
+      this.opening = false;
+    }
+  }
+
   /** Stop the active session on API shutdown. */
   cancelAll(): void {
     this.shutdown = true;
+    this.currentOpenId = ++this.openSeq;
+    this.opening = false;
     this.active?.stop();
     this.active = undefined;
     this.clearIdleTimer();
@@ -489,6 +581,8 @@ export function ffmpegArguments(source: string): string[] {
 export interface PlaybackMedia {
   open(request: PlaybackSourceInput): Promise<PlaybackMediaOpenResult>;
   cancelAll(): void;
+  /** Stop the active session and wait (bounded) for ffmpeg to exit. */
+  stopActive?(): void | Promise<void>;
   isActive?(): boolean;
   /** True while opening or open (paused included); blocks the preview scheduler. */
   isBusy?(): boolean;

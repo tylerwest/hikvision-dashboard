@@ -100,6 +100,7 @@ export function buildApp(config: AppConfig, options: BuildAppOptions = {}): Buil
     exportQueue,
     frameExtractor,
     recordedBusy,
+    snapshotsActive,
     writeClient,
     sessions,
     sessionSweep,
@@ -147,6 +148,7 @@ export function buildApp(config: AppConfig, options: BuildAppOptions = {}): Buil
     playbackMedia,
     exportQueue,
     thumbnailScheduler,
+    snapshotsActive,
     logs,
     config,
   });
@@ -179,10 +181,17 @@ export function buildApp(config: AppConfig, options: BuildAppOptions = {}): Buil
     clearInterval(sessionSweep);
     if (healthPoll) clearInterval(healthPoll);
     live.stopPeriodic();
-    exportQueue.cancelAll();
-    playbackMedia.cancelAll();
     thumbnailScheduler.stop();
-    playbackThumbnails.cancel();
+    exportQueue.cancelAll();
+    // Await the bounded shutdowns before returning: the process must not
+    // exit while a thumbnail or playback ffmpeg still holds the recorded
+    // slot. Both callees escalate SIGTERM -> SIGKILL with a grace window,
+    // so neither await can hang shutdown indefinitely.
+    await Promise.allSettled([
+      playbackThumbnails.cancel(),
+      playbackMedia.stopActive?.() ?? Promise.resolve(),
+    ]);
+    playbackMedia.cancelAll();
     await playback.stopAll();
   });
 

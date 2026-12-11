@@ -19,7 +19,15 @@ const baseEnvSchema = z.object({
    * diagnostics trail running while the dashboard is closed, at the cost of
    * one fan-out of read-only ISAPI requests per interval.
    */
-  HEALTH_POLL_SECONDS: z.coerce.number().int().min(0).max(3600).default(0),
+  HEALTH_POLL_SECONDS: z.coerce
+    .number()
+    .int()
+    .min(0)
+    .max(3600)
+    .default(0)
+    .refine((value) => value === 0 || value >= 10, {
+      message: 'HEALTH_POLL_SECONDS must be 0 (off) or at least 10',
+    }),
 
   SESSION_SECRET: z.string().min(16, 'SESSION_SECRET must be at least 16 characters'),
 

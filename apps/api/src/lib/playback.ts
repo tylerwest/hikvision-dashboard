@@ -309,17 +309,48 @@ export function redactRtsp(value: string): string {
  */
 export function isRecordedSlotBusy(message: string): boolean {
   // Narrow on purpose: ffmpeg stderr also carries byte counters and generic
-  // HTTP failures, so a bare `453` substring would misclassify real errors
-  // as slot-busy and retry them for the whole slot window. The patterns are
-  // the shapes a real slot rejection takes: ffmpeg 7 renders RTSP 453 as a
-  // generic `Server returned 4XX Client Error, but not one of 40{0,1,3,4}`
-  // (verified live in the container log 2026-12-10); other builds print the
-  // code or the reason phrase.
+  // HTTP failures, so a bare `453` substring — or a bare generic `4XX`
+  // rendering, which covers every 4xx verdict — would misclassify real
+  // errors as slot-busy and retry them for the whole slot window. Only the
+  // shapes a real slot rejection takes count: the reason phrase, the code
+  // next to bandwidth/DESCRIBE wording, or the exact generic rendering
+  // ffmpeg 7 gives a `453` (`Server returned 4XX Client Error, but not one
+  // of 40{0,1,3,4}`, verified live in the container log 2026-12-10).
   return (
     /not enough bandwidth/i.test(message) ||
-    /server returned 4xx client error/i.test(message) ||
-    /\b453\b[^\n]{0,40}(bandwidth|describe)/i.test(message)
+    /\b453\b[^\n]{0,40}(bandwidth|describe)/i.test(message) ||
+    /server returned 4xx client error, but not one of 40\{0,1,3,4\}/i.test(message)
   );
+}
+
+/**
+ * Auth-shaped recorded-open failures. Retrying these for the slot window
+ * only delays an honest failure: the device rejected the credentials or
+ * the stream itself, and that does not change while the slot clears.
+ */
+export function isRecordedAuthFailure(message: string): boolean {
+  return /\b401\b|unauthorized|authorization failed|not authorized/i.test(message);
+}
+
+/** RTSP connect/hang shapes a zombie-held slot produces before first frame. */
+export function isRecordedOpenHang(message: string): boolean {
+  return /rtsp timeout|\btimeout\b|timed out|connection refused|connection reset|ECONNREFUSED|ETIMEDOUT|ECONNRESET/i.test(
+    message,
+  );
+}
+
+/**
+ * Whether a pre-output recorded-open failure should be retried inside the
+ * slot window. Slot-busy and hang shapes retry; auth-shaped failures fail
+ * fast (checked before the generic hang patterns, so a `401` that happens
+ * to mention a timeout is never retried); anything else fails fast too.
+ * Spawn `error` events (ENOENT and friends) never reach this helper: the
+ * caller fails them immediately without a message-shape guess.
+ */
+export function isRecordedOpenRetryable(message: string): boolean {
+  if (isRecordedSlotBusy(message)) return true;
+  if (isRecordedAuthFailure(message)) return false;
+  return isRecordedOpenHang(message);
 }
 
 export function isPlaybackStream(name: string): boolean {

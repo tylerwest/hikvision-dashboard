@@ -20,6 +20,9 @@ const eventSchema = z.object({
   at: z.number().finite().optional(),
   data: z
     .record(z.string().max(40), z.union([z.string().max(100), z.number(), z.boolean()]))
+    .refine((value) => Object.keys(value).length <= 10, {
+      message: 'data must have at most 10 keys',
+    })
     .optional(),
 });
 
@@ -49,11 +52,12 @@ export function registerClientEventRoutes(
     if (stamps.length >= RATE_LIMIT) {
       return reply.code(429).send({ error: 'rate_limited' });
     }
+    // Count the attempt before parsing: invalid payloads spend the same
+    // rate budget as valid ones, so probing the schema is not free.
+    stamps.push(now);
 
     const parsed = bodySchema.safeParse(request.body);
     if (!parsed.success) return reply.code(400).send({ error: 'invalid_request' });
-
-    stamps.push(now);
     let accepted = 0;
     for (const event of parsed.data.events) {
       const scrubbed = {

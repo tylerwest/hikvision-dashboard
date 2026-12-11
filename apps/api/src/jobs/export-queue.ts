@@ -105,6 +105,8 @@ export class ExportQueue {
   private cleanupTimer: NodeJS.Timeout | undefined;
   private current: ExportJobRecord | undefined;
   private controller: AbortController | undefined;
+  /** Settle promise for the running job; `cancelCurrent` awaits it. */
+  private activeRun: Promise<void> | undefined;
   private shutdown = false;
 
   constructor(options: ExportQueueOptions) {
@@ -230,6 +232,21 @@ export class ExportQueue {
     return this.current !== undefined;
   }
 
+  /**
+   * Cancel the running job, if any, and resolve only after its runner has
+   * settled (ffmpeg exited, escalating to SIGKILL if needed). Playback
+   * preemption awaits this so it never opens a second recorded stream
+   * while a cancelled export is still shutting down. Queued jobs are
+   * untouched: their `beforeRun` waits for the slot holder.
+   */
+  async cancelCurrent(): Promise<void> {
+    const run = this.activeRun;
+    if (!run || this.current === undefined) return;
+    this.controller?.abort();
+    this.runner.cancel();
+    await run.catch(() => undefined);
+  }
+
   /** Absolute path for a completed download; throws when it is not ready. */
   fileFor(id: string): { path: string; filename: string; view: ExportJobView } {
     const job = this.jobs.get(id);
@@ -307,6 +324,28 @@ export class ExportQueue {
       'export started',
     );
 
+    const running = this.execute(job, controller);
+    this.activeRun = running;
+    try {
+      await running;
+    } finally {
+      if (this.activeRun === running) this.activeRun = undefined;
+      if (this.current === job) this.current = undefined;
+      if (this.controller === controller) this.controller = undefined;
+      try {
+        this.onIdle?.();
+      } catch (error) {
+        this.logger?.warn?.(
+          { id: job.id, reason: redactRtsp(messageOf(error)) },
+          'export idle hook failed',
+        );
+      }
+      // The next job starts only here, after the runner has settled.
+      void this.pump();
+    }
+  }
+
+  private async execute(job: ExportJobRecord, controller: AbortController): Promise<void> {
     try {
       try {
         await this.beforeRun?.(controller.signal);
@@ -376,18 +415,6 @@ export class ExportQueue {
           'export failed',
         );
       }
-    } finally {
-      if (this.current === job) this.current = undefined;
-      if (this.controller === controller) this.controller = undefined;
-      try {
-        this.onIdle?.();
-      } catch (error) {
-        this.logger?.warn?.(
-          { id: job.id, reason: redactRtsp(messageOf(error)) },
-          'export idle hook failed',
-        );
-      }
-      void this.pump();
     }
   }
 

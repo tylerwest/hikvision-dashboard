@@ -1,6 +1,8 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import type { DeviceLogService } from '../src/isapi/logs.js';
+import type { HealthService } from '../src/lib/health.js';
 import { buildTestApp, loginWithCsrf } from './helpers.js';
 
 async function setup() {
@@ -76,6 +78,66 @@ describe('diagnostics and client-event routes', () => {
     expect(body.logTails?.api.tail).not.toContain('test-password');
     expect(diagnostics.body).not.toContain('test-password');
     expect(body.transitions.map((entry) => entry.event)).toContain('device.degraded');
+    await app.close();
+  });
+
+  it('fetches device logs only via POST, never via GET ?deviceLogs=1', async () => {
+    const search = vi.fn(async () => [{ message: 'device log line' }]);
+    const healthService = {
+      get: async () => ({ clock: { deviceTime: '2026-12-11T00:00:00Z' } }),
+      transitions: () => [],
+      failureCountsSnapshot: () => ({}),
+    } as unknown as HealthService;
+    const { app } = buildTestApp({
+      healthService,
+      logsService: { search } as unknown as DeviceLogService,
+      authenticate: async () => true,
+    });
+    const { sid, csrfCookie, csrfToken } = await loginWithCsrf(app);
+
+    const get = await app.inject({
+      method: 'GET',
+      url: '/api/system/diagnostics?deviceLogs=1',
+      cookies: { sid },
+    });
+    expect(get.statusCode).toBe(200);
+    const getBody = get.json() as {
+      deviceLogs: unknown;
+      recordedSlot: { snapshotsActive: number };
+    };
+    expect(search).not.toHaveBeenCalled();
+    expect(getBody.deviceLogs).toBeNull();
+    expect(getBody.recordedSlot.snapshotsActive).toBe(0);
+
+    const post = await app.inject({
+      method: 'POST',
+      url: '/api/system/diagnostics',
+      cookies: { sid, _csrf: csrfCookie },
+      headers: { 'x-csrf-token': csrfToken },
+      payload: { deviceLogs: true },
+    });
+    expect(post.statusCode, post.body).toBe(200);
+    expect(search).toHaveBeenCalledTimes(1);
+    expect(post.json()).toMatchObject({ deviceLogs: [{ message: 'device log line' }] });
+
+    const noTails = await app.inject({
+      method: 'POST',
+      url: '/api/system/diagnostics',
+      cookies: { sid, _csrf: csrfCookie },
+      headers: { 'x-csrf-token': csrfToken },
+      payload: { logs: false },
+    });
+    expect(noTails.statusCode).toBe(200);
+    expect(noTails.json()).toMatchObject({ logTails: null });
+
+    const noCsrf = await app.inject({
+      method: 'POST',
+      url: '/api/system/diagnostics',
+      cookies: { sid },
+      payload: { deviceLogs: true },
+    });
+    expect(noCsrf.statusCode).toBe(403);
+
     await app.close();
   });
 });

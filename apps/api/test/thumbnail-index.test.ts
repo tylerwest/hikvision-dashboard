@@ -200,6 +200,27 @@ describe('ThumbnailIndexService', () => {
     expect(spawnImpl).toHaveBeenCalledTimes(1);
   });
 
+  it('cancel during the manifest read aborts before spawning', async () => {
+    const dir = await tempDir();
+    dirs.push(dir);
+    const spawnImpl = vi.fn(() => fakeChild()) as unknown as typeof spawn;
+    const service = new ThumbnailIndexService({
+      config: TEST_CONFIG,
+      ffmpegPath: 'ffmpeg',
+      dir,
+      spawnImpl,
+      cancelExitTimeoutMs: 20,
+    });
+
+    // index() captures its generation, then awaits the manifest read; a
+    // cancel landing in that window must win over the pass starting up.
+    const running = service.index(SEGMENT);
+    await service.cancel();
+
+    await expect(running).resolves.toMatchObject({ outcome: 'cancelled' });
+    expect(spawnImpl).not.toHaveBeenCalled();
+  });
+
   it('keeps a pass that stopped early partial instead of complete', async () => {
     const dir = await tempDir();
     dirs.push(dir);

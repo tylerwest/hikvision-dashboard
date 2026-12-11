@@ -75,6 +75,8 @@ export interface AppServices {
    * recorded slot. Thumbnail passes yield to all three; live view never does.
    */
   recordedBusy: () => boolean;
+  /** Snapshots in flight right now (diagnostics slot view). */
+  snapshotsActive: () => number;
   writeClient: WriteClient;
   clientEvents: ClientEventsStore;
   /** Server-side health poll timer; undefined while `HEALTH_POLL_SECONDS` is 0. */
@@ -210,9 +212,14 @@ export function createServices(
       config,
       ffmpegPath: config.FFMPEG_PATH,
       logger: app.log.child({ component: 'playback-media' }),
-      // A preview pass must not sit in front of the player's stream.
+      // A preview pass must not sit in front of the player's stream, and a
+      // running export (same single recorded slot) is cancelled first and
+      // awaited, so playback never opens a second recorded stream while
+      // the cancelled export is still shutting down. `exportQueue` is
+      // constructed below; this closure only runs after construction.
       beforeOpen: async () => {
         await playbackThumbnails.cancel();
+        await exportQueue.cancelCurrent();
       },
       onIdle: () => {
         thumbnailScheduler.kick();
@@ -336,6 +343,7 @@ export function createServices(
     exportQueue,
     frameExtractor,
     recordedBusy,
+    snapshotsActive: () => snapshotsActive,
     writeClient: client as unknown as WriteClient,
     clientEvents,
     healthPoll,

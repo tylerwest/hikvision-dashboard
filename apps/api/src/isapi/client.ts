@@ -392,8 +392,11 @@ export class IsapiClient {
           { method, path, code: 'timeout', durationMs, queueWaitMs, queueDepth, timeoutMs },
           'isapi request timed out',
         );
-        throw new IsapiTimeoutError(path, timeoutMs ?? 0);
+        // A timeout is unconfirmed: the request may have been dispatched
+        // and the device may be acting on it (e.g. rebooting) underneath.
+        throw new IsapiTimeoutError(path, timeoutMs ?? 0, { requestDispatched: true });
       }
+      const causeCode = networkCauseCode(error);
       this.logger?.warn?.(
         {
           method,
@@ -403,11 +406,14 @@ export class IsapiClient {
           queueWaitMs,
           queueDepth,
           timeoutMs,
-          causeCode: networkCauseCode(error),
+          causeCode,
         },
         'isapi request failed',
       );
-      throw new IsapiNetworkError(path, error);
+      throw new IsapiNetworkError(path, error, {
+        causeCode,
+        requestDispatched: dispatchHeuristic(causeCode, error),
+      });
     }
   }
 
@@ -467,6 +473,27 @@ function networkCauseCode(error: unknown): string | undefined {
   const code = (error as { code?: unknown }).code;
   return typeof code === 'string' && code.length > 0 ? code : undefined;
 }
+
+/**
+ * Dispatch heuristic for network failures. Pre-dispatch failures (DNS
+ * lookup, connect refused) mean nothing was sent; post-dispatch failures
+ * (reset, hangup, premature close) mean the request reached the device
+ * and its answer was lost. Anything else stays undefined — "unconfirmed",
+ * never a claimed success.
+ */
+function dispatchHeuristic(causeCode: string | undefined, error: unknown): boolean | undefined {
+  if (causeCode !== undefined) {
+    if (PRE_DISPATCH_CAUSE_CODES.has(causeCode)) return false;
+    if (POST_DISPATCH_CAUSE_CODES.has(causeCode)) return true;
+    return undefined;
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  if (/socket hang up|premature close|connection reset/i.test(message)) return true;
+  return undefined;
+}
+
+const PRE_DISPATCH_CAUSE_CODES = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN']);
+const POST_DISPATCH_CAUSE_CODES = new Set(['ECONNRESET', 'EPIPE']);
 
 function isAbortError(error: unknown): boolean {
   return (

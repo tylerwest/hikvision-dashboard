@@ -20,6 +20,29 @@ describe('loadConfig', () => {
     expect(config.LOGIN_IP_LIMIT).toBe(5);
   });
 
+  it('accepts a health poll of 0 or at least 10 seconds, rejecting in between', () => {
+    expect(
+      loadConfig({ ...VALID_ENV, HEALTH_POLL_SECONDS: '0' } as NodeJS.ProcessEnv)
+        .HEALTH_POLL_SECONDS,
+    ).toBe(0);
+    expect(
+      loadConfig({ ...VALID_ENV, HEALTH_POLL_SECONDS: '10' } as NodeJS.ProcessEnv)
+        .HEALTH_POLL_SECONDS,
+    ).toBe(10);
+    expect(
+      loadConfig({ ...VALID_ENV, HEALTH_POLL_SECONDS: '60' } as NodeJS.ProcessEnv)
+        .HEALTH_POLL_SECONDS,
+    ).toBe(60);
+
+    let message = '';
+    try {
+      loadConfig({ ...VALID_ENV, HEALTH_POLL_SECONDS: '5' } as NodeJS.ProcessEnv);
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error);
+    }
+    expect(message).toContain('HEALTH_POLL_SECONDS');
+  });
+
   it('accepts a bounded login IP limit override for test runs', () => {
     const config = loadConfig({ ...VALID_ENV, LOGIN_IP_LIMIT: '100' } as NodeJS.ProcessEnv);
     expect(config.LOGIN_IP_LIMIT).toBe(100);

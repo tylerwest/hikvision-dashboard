@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { stat, unlink } from 'node:fs/promises';
-import { isRecordedSlotBusy, redactRtsp } from '../lib/playback.js';
+import { isRecordedOpenRetryable, isRecordedSlotBusy, redactRtsp } from '../lib/playback.js';
 
 /**
  * Longest to keep retrying a recorded `tracks` open while the slot clears.
@@ -18,11 +18,44 @@ function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** Open failures caused by a hung/refused RTSP connect while the slot clears. */
-function isSlotOpenTimeout(message: string): boolean {
-  return /rtsp timeout|connection timed out|connection refused|connection reset|timed out/i.test(
-    message,
-  );
+/** Grace between SIGTERM and SIGKILL when a child will not exit. */
+const KILL_GRACE_MS = 5_000;
+
+/**
+ * Escalate a child kill: SIGTERM first (ffmpeg runs RTSP TEARDOWN and frees
+ * the device slot on a clean exit), then SIGKILL after the grace window.
+ * Resolves once the child has closed — or the second grace expires, which
+ * cannot happen for a real SIGKILLed process and only bounds fake/hung
+ * children — so callers never settle while ffmpeg may still hold the slot.
+ */
+async function terminateChild(
+  child: ChildProcess,
+  closed: Promise<void>,
+  graceMs: number,
+): Promise<void> {
+  try {
+    child.kill();
+  } catch {
+    return;
+  }
+  if (await raceClosed(closed, graceMs)) return;
+  try {
+    child.kill('SIGKILL');
+  } catch {
+    return;
+  }
+  await raceClosed(closed, graceMs);
+}
+
+function raceClosed(closed: Promise<void>, ms: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(false), ms);
+    timer.unref?.();
+    void closed.then(() => {
+      clearTimeout(timer);
+      resolve(true);
+    });
+  });
 }
 
 export interface ExportProgress {
@@ -83,6 +116,14 @@ export interface FfmpegLogger {
 export interface FfmpegExportRunnerOptions {
   ffmpegPath: string;
   logger?: FfmpegLogger;
+  /** Grace between SIGTERM and SIGKILL on cancel/timeout. Test seam. */
+  killGraceMs?: number;
+  /** How long to retry opening while the recorded slot clears. Test seam. */
+  slotWaitMs?: number;
+  /** Gap between slot-open retries. Test seam. */
+  slotRetryMs?: number;
+  /** Test seam; defaults to `child_process.spawn`. */
+  spawnImpl?: typeof spawn;
 }
 
 /**
@@ -92,22 +133,31 @@ export interface FfmpegExportRunnerOptions {
 export class FfmpegExportRunner implements ExportRunner {
   private readonly ffmpegPath: string;
   private readonly logger: FfmpegLogger | undefined;
+  private readonly killGraceMs: number;
+  private readonly slotWaitMs: number;
+  private readonly slotRetryMs: number;
+  private readonly spawnImpl: typeof spawn;
   private active: ChildProcess | null = null;
+  /** Escalating cancel for the in-flight attempt; settled runs clear it. */
+  private cancelActive: (() => void) | undefined;
 
   constructor(options: FfmpegExportRunnerOptions) {
     this.ffmpegPath = options.ffmpegPath;
     this.logger = options.logger;
+    this.killGraceMs = options.killGraceMs ?? KILL_GRACE_MS;
+    this.slotWaitMs = options.slotWaitMs ?? SLOT_WAIT_MS;
+    this.slotRetryMs = options.slotRetryMs ?? SLOT_RETRY_MS;
+    this.spawnImpl = options.spawnImpl ?? spawn;
   }
 
   cancel(): void {
-    this.active?.kill();
-    this.active = null;
+    this.cancelActive?.();
   }
 
   async run(options: ExportRunOptions): Promise<{ bytes: number }> {
     // One slot deadline shared by both attempts: a slot held by playback
     // must not burn a full window on copy and another on transcode.
-    const slotDeadline = Date.now() + SLOT_WAIT_MS;
+    const slotDeadline = Date.now() + this.slotWaitMs;
     const startedAt = Date.now();
     try {
       await this.runAttemptWithSlotRetry(options, 'copy', slotDeadline);
@@ -146,7 +196,16 @@ export class FfmpegExportRunner implements ExportRunner {
   ): Promise<void> {
     const startedAt = Date.now();
     let attempts = 0;
+    let lastSlotError = '';
     for (;;) {
+      // Never start a retry attempt past the shared slot deadline.
+      if (attempts > 0 && Date.now() >= deadline) {
+        this.logger?.warn(
+          { mode, attempts, waitedMs: Date.now() - startedAt },
+          'ffmpeg recorded slot stayed busy',
+        );
+        throw new ExportSlotBusyError(`recorded slot stayed busy: ${redactRtsp(lastSlotError)}`);
+      }
       attempts += 1;
       try {
         await this.runAttempt(options, mode);
@@ -167,8 +226,9 @@ export class FfmpegExportRunner implements ExportRunner {
           options.input !== 'file' &&
           !(error instanceof ExportCanceledError) &&
           !options.signal?.aborted &&
-          (isRecordedSlotBusy(messageOf(error)) || isSlotOpenTimeout(messageOf(error)));
+          isRecordedOpenRetryable(messageOf(error));
         if (!slotBusy) throw error;
+        lastSlotError = messageOf(error);
         if (Date.now() >= deadline) {
           this.logger?.warn(
             { mode, attempts, waitedMs: Date.now() - startedAt },
@@ -181,7 +241,7 @@ export class FfmpegExportRunner implements ExportRunner {
         if (attempts === 1) {
           this.logger?.debug({ mode, attempts }, 'ffmpeg recorded slot busy; retrying');
         }
-        await delay(Math.min(SLOT_RETRY_MS, Math.max(0, deadline - Date.now())));
+        await delay(Math.min(this.slotRetryMs, Math.max(0, deadline - Date.now())));
       }
     }
   }
@@ -217,31 +277,47 @@ export class FfmpegExportRunner implements ExportRunner {
         return;
       }
 
-      const child = spawn(this.ffmpegPath, args, {
+      const child = this.spawnImpl(this.ffmpegPath, args, {
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
       });
       this.active = child;
       let stderr = '';
       let settled = false;
+      let terminating = false;
+      let resolveClosed!: () => void;
+      const closed = new Promise<void>((resolveClosedPromise) => {
+        resolveClosed = resolveClosedPromise;
+      });
 
       const finish = (error?: Error) => {
         if (settled) return;
         settled = true;
         options.signal?.removeEventListener('abort', onAbort);
         if (this.active === child) this.active = null;
+        if (this.cancelActive === requestCancel) this.cancelActive = undefined;
         if (error) reject(error);
         else resolve();
       };
 
-      const onAbort = () => {
-        child.kill();
-        finish(new ExportCanceledError());
+      // Cancel escalates SIGTERM -> SIGKILL and settles only after the
+      // child has closed, so the queue never pumps the next job (or a
+      // playback preempts) while this ffmpeg still holds the device slot.
+      const requestCancel = () => {
+        if (settled || terminating) return;
+        terminating = true;
+        void (async () => {
+          await terminateChild(child, closed, this.killGraceMs);
+          finish(new ExportCanceledError());
+        })();
       };
+      this.cancelActive = requestCancel;
+
+      const onAbort = () => requestCancel();
       options.signal?.addEventListener('abort', onAbort, { once: true });
 
-      child.stdout.setEncoding('utf8');
-      child.stdout.on('data', (chunk: string) => {
+      child.stdout?.setEncoding('utf8');
+      child.stdout?.on('data', (chunk: string) => {
         for (const line of chunk.split(/\r?\n/)) {
           const seconds = progressSeconds(line);
           if (seconds !== undefined) {
@@ -253,18 +329,22 @@ export class FfmpegExportRunner implements ExportRunner {
         }
       });
 
-      child.stderr.setEncoding('utf8');
-      child.stderr.on('data', (chunk: string) => {
+      child.stderr?.setEncoding('utf8');
+      child.stderr?.on('data', (chunk: string) => {
         stderr = `${stderr}${chunk}`.slice(-4_000);
       });
 
       child.on('error', (error) => {
+        resolveClosed();
+        if (terminating) return;
         finish(
           new Error(`ffmpeg could not start (${this.ffmpegPath}): ${redactRtsp(error.message)}`),
         );
       });
 
       child.on('close', (code) => {
+        resolveClosed();
+        if (terminating || settled) return;
         if (code === 0) {
           finish();
           return;
@@ -284,10 +364,16 @@ export class FfmpegExportRunner implements ExportRunner {
 export class FfmpegFrameExtractor implements FrameExtractor {
   private readonly ffmpegPath: string;
   private readonly logger: FfmpegLogger | undefined;
+  private readonly killGraceMs: number;
+  private readonly slotRetryMs: number;
+  private readonly spawnImpl: typeof spawn;
 
   constructor(options: FfmpegExportRunnerOptions) {
     this.ffmpegPath = options.ffmpegPath;
     this.logger = options.logger;
+    this.killGraceMs = options.killGraceMs ?? KILL_GRACE_MS;
+    this.slotRetryMs = options.slotRetryMs ?? SLOT_RETRY_MS;
+    this.spawnImpl = options.spawnImpl ?? spawn;
   }
 
   async extract(options: FrameExtractOptions): Promise<Buffer> {
@@ -314,7 +400,7 @@ export class FfmpegFrameExtractor implements FrameExtractor {
         if (attempts === 1) {
           this.logger?.debug({ attempts }, 'ffmpeg snapshot slot busy; retrying');
         }
-        await delay(SLOT_RETRY_MS);
+        await delay(this.slotRetryMs);
       }
     }
   }
@@ -329,6 +415,8 @@ export class FfmpegFrameExtractor implements FrameExtractor {
       '10000000',
       '-rtsp_transport',
       'tcp',
+      '-timeout',
+      '30000000',
       '-i',
       options.source,
       '-frames:v',
@@ -341,7 +429,7 @@ export class FfmpegFrameExtractor implements FrameExtractor {
     ];
 
     return new Promise<Buffer>((resolve, reject) => {
-      const child = spawn(this.ffmpegPath, args, {
+      const child = this.spawnImpl(this.ffmpegPath, args, {
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
       });
@@ -349,6 +437,11 @@ export class FfmpegFrameExtractor implements FrameExtractor {
       let bytes = 0;
       let stderr = '';
       let settled = false;
+      let terminating = false;
+      let resolveClosed!: () => void;
+      const closed = new Promise<void>((resolveClosedPromise) => {
+        resolveClosed = resolveClosedPromise;
+      });
 
       const finish = (error?: Error) => {
         if (settled) return;
@@ -358,34 +451,47 @@ export class FfmpegFrameExtractor implements FrameExtractor {
         else resolve(Buffer.concat(chunks));
       };
 
+      // Timeout and oversize escalate SIGTERM -> SIGKILL and settle only
+      // after the child closes, so the slot is really free afterwards.
+      const terminateAndFinish = (error: Error) => {
+        if (settled || terminating) return;
+        terminating = true;
+        void (async () => {
+          await terminateChild(child, closed, this.killGraceMs);
+          finish(error);
+        })();
+      };
+
       const timer = setTimeout(() => {
-        child.kill();
-        finish(new Error('ffmpeg snapshot timed out'));
+        terminateAndFinish(new Error('ffmpeg snapshot timed out'));
       }, timeoutMs);
       timer.unref?.();
 
-      child.stdout.on('data', (chunk: Buffer) => {
+      child.stdout?.on('data', (chunk: Buffer) => {
         bytes += chunk.length;
         if (bytes > 20 * 1024 * 1024) {
-          child.kill();
-          finish(new Error('ffmpeg snapshot produced too much data'));
+          terminateAndFinish(new Error('ffmpeg snapshot produced too much data'));
           return;
         }
         chunks.push(chunk);
       });
 
-      child.stderr.setEncoding('utf8');
-      child.stderr.on('data', (chunk: string) => {
+      child.stderr?.setEncoding('utf8');
+      child.stderr?.on('data', (chunk: string) => {
         stderr = `${stderr}${chunk}`.slice(-4_000);
       });
 
       child.on('error', (error) => {
+        resolveClosed();
+        if (terminating) return;
         finish(
           new Error(`ffmpeg could not start (${this.ffmpegPath}): ${redactRtsp(error.message)}`),
         );
       });
 
       child.on('close', (code) => {
+        resolveClosed();
+        if (terminating || settled) return;
         if (code === 0 && chunks.length > 0) {
           finish();
           return;

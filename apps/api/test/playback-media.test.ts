@@ -4,7 +4,7 @@ import { PassThrough, Readable } from 'node:stream';
 import { describe, expect, it, vi } from 'vitest';
 import { PlaybackMediaService, ffmpegArguments } from '../src/jobs/playback-media.js';
 import { PlaybackService } from '../src/lib/playback.js';
-import { login } from './helpers.js';
+import { loginWithCsrf } from './helpers.js';
 import { TEST_CONFIG, buildTestApp } from './helpers.js';
 
 const PLAYBACK_URI =
@@ -436,17 +436,18 @@ describe('PlaybackMediaService', () => {
       now: () => 1_700_000_000_000,
     });
     const mediaStop = vi.fn();
+    const stopActive = vi.fn(async () => undefined);
     const media = {
       open: vi.fn(async () => ({ stream: Readable.from([Buffer.from('mp4')]), stop: mediaStop })),
       cancelAll: vi.fn(),
+      stopActive,
     };
     const built = buildTestApp({
       playbackService: playback,
       playbackMedia: media,
       authenticate: async () => true,
     });
-    const { sid } = await login(built.app);
-    if (!sid) throw new Error('login failed');
+    const { sid, csrfCookie, csrfToken } = await loginWithCsrf(built.app);
 
     const missing = await built.app.inject({
       method: 'GET',
@@ -473,6 +474,141 @@ describe('PlaybackMediaService', () => {
     expect(media.open).toHaveBeenCalledWith(
       expect.objectContaining({ channel: 1, start: '1970-05-11T23:44:22Z' }),
     );
+
+    // DELETE stops the media session, not just the session record.
+    const deleted = await built.app.inject({
+      method: 'DELETE',
+      url: `/api/playback/${session.stream}`,
+      cookies: { sid, _csrf: csrfCookie },
+      headers: { 'x-csrf-token': csrfToken },
+    });
+    expect(deleted.statusCode).toBe(204);
+    expect(stopActive).toHaveBeenCalledTimes(1);
     await built.app.close();
+  });
+
+  it('keeps a successor opening when the predecessor stops late', async () => {
+    const first = fakeChild();
+    const second = fakeChild();
+    const children = [first, second];
+    const spawnImpl = vi.fn(() => children.shift()!) as unknown as typeof spawn;
+    let releaseBeforeOpen!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseBeforeOpen = resolve;
+    });
+    let beforeOpenCalls = 0;
+    const onIdle = vi.fn();
+    const service = new PlaybackMediaService({
+      config: TEST_CONFIG,
+      ffmpegPath: 'ffmpeg',
+      spawnImpl,
+      onIdle,
+      exitTimeoutMs: 20,
+      beforeOpen: async () => {
+        beforeOpenCalls += 1;
+        if (beforeOpenCalls === 2) await gate;
+      },
+    });
+    const request = {
+      channel: 1,
+      start: '1970-06-03T01:53:39Z',
+      end: '1970-06-03T02:23:28Z',
+      playbackUri: PLAYBACK_URI,
+    };
+
+    const predecessor = await service.open(request);
+    const successorPromise = service.open(request);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(service.isBusy()).toBe(true);
+
+    // The predecessor's late stop must not clear the successor's opening
+    // state or report idle while the successor is still acquiring the slot.
+    predecessor.stop();
+    expect(service.isBusy()).toBe(true);
+    expect(onIdle).not.toHaveBeenCalled();
+
+    releaseBeforeOpen();
+    const successor = await successorPromise;
+    expect(spawnImpl).toHaveBeenCalledTimes(2);
+    expect(service.isBusy()).toBe(true);
+
+    successor.stop();
+    second.emit('close', null);
+    await new Promise((resolve) => setImmediate(resolve));
+  });
+
+  it('fails fast on a 401 open instead of retrying for the slot window', async () => {
+    const children: ReturnType<typeof fakeChild>[] = [];
+    const spawnImpl = vi.fn(() => {
+      const child = fakeChild();
+      children.push(child);
+      return child;
+    }) as unknown as typeof spawn;
+    const service = new PlaybackMediaService({
+      config: TEST_CONFIG,
+      ffmpegPath: 'ffmpeg',
+      spawnImpl,
+      slotWaitMs: 5_000,
+      slotRetryMs: 10,
+      exitTimeoutMs: 10,
+    });
+
+    const opened = await service.open({
+      channel: 1,
+      start: '1970-06-03T01:53:39Z',
+      end: '1970-06-03T02:23:28Z',
+      playbackUri: PLAYBACK_URI,
+    });
+    let streamError: Error | undefined;
+    opened.stream.on('error', (error: Error) => {
+      streamError = error;
+    });
+    const closed = new Promise<void>((resolve) => opened.stream.once('close', resolve));
+
+    const child = children[0]!;
+    // Even with timeout wording present, the auth verdict fails fast.
+    child.stderr.write('Server returned 401 Unauthorized (authorization failed); timed out\n');
+    await new Promise((resolve) => setImmediate(resolve));
+    child.emit('close', 1);
+    await closed;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    expect(spawnImpl).toHaveBeenCalledTimes(1);
+    expect(streamError).toBeUndefined();
+    expect(service.isBusy()).toBe(false);
+  });
+
+  it('fails a spawn error in a single attempt', async () => {
+    const child = fakeChild();
+    const spawnImpl = vi.fn(() => child) as unknown as typeof spawn;
+    const service = new PlaybackMediaService({
+      config: TEST_CONFIG,
+      ffmpegPath: 'ffmpeg',
+      spawnImpl,
+      slotWaitMs: 5_000,
+      slotRetryMs: 10,
+      exitTimeoutMs: 10,
+    });
+
+    const opened = await service.open({
+      channel: 1,
+      start: '1970-06-03T01:53:39Z',
+      end: '1970-06-03T02:23:28Z',
+      playbackUri: PLAYBACK_URI,
+    });
+    let streamError: Error | undefined;
+    opened.stream.on('error', (error: Error) => {
+      streamError = error;
+    });
+    const closed = new Promise<void>((resolve) => opened.stream.once('close', resolve));
+
+    const enoent = Object.assign(new Error('spawn ffmpeg ENOENT'), { code: 'ENOENT' });
+    child.emit('error', enoent);
+    await closed;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    expect(spawnImpl).toHaveBeenCalledTimes(1);
+    expect(streamError).toBe(enoent);
+    expect(service.isBusy()).toBe(false);
   });
 });

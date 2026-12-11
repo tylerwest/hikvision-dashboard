@@ -61,12 +61,22 @@ export class IsapiHttpError extends IsapiError {
 }
 
 export class IsapiTimeoutError extends IsapiError {
-  constructor(path: string, timeoutMs: number) {
+  /**
+   * Whether the request had been dispatched (sent) before the failure.
+   * Heuristic: a timeout is unconfirmed — the PUT may have been dispatched
+   * and the device may be rebooting under it — so the client marks it
+   * `true`. Callers that must not claim success on an unconfirmed dispatch
+   * (reboot) read this instead of guessing from the error type.
+   */
+  readonly requestDispatched?: boolean;
+
+  constructor(path: string, timeoutMs: number, options?: { requestDispatched?: boolean }) {
     super(
       'timeout',
       `Device request timed out after ${timeoutMs} ms for ${path}`,
       'The device did not respond in time.',
     );
+    this.requestDispatched = options?.requestDispatched;
   }
 }
 
@@ -82,10 +92,28 @@ export class IsapiParseError extends IsapiError {
 }
 
 export class IsapiNetworkError extends IsapiError {
-  constructor(path: string, cause?: unknown) {
+  /** OS-level cause code (ECONNREFUSED, ECONNRESET, …) when known. */
+  readonly causeCode?: string;
+  /**
+   * Whether the request had been dispatched (sent) before the failure.
+   * Heuristic: pre-dispatch failures (DNS, connect refused) carry cause
+   * codes ECONNREFUSED/ENOTFOUND/EAI_AGAIN and nothing was sent;
+   * post-dispatch failures (ECONNRESET, socket hang up, premature close)
+   * happen after the request reached the device. Undefined when the cause
+   * code says neither — callers treat that as unconfirmed, never success.
+   */
+  readonly requestDispatched?: boolean;
+
+  constructor(
+    path: string,
+    cause?: unknown,
+    options?: { causeCode?: string; requestDispatched?: boolean },
+  ) {
     super('network_error', `Could not reach the device for ${path}`, 'The device is unreachable.', {
       cause,
     });
+    this.causeCode = options?.causeCode;
+    this.requestDispatched = options?.requestDispatched;
   }
 }
 

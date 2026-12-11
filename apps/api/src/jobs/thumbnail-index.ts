@@ -227,7 +227,18 @@ export class ThumbnailIndexService {
       return { outcome: 'busy', frames: 0, complete: false, reason: null };
     }
 
+    // Capture the generation before the manifest read: a `cancel()` that
+    // lands during the read must abort this pass before it ever spawns,
+    // not be overwritten by the pass starting up underneath it.
+    const generation = this.generation;
+    const cancelledAtEntry = this.cancelled;
     const manifest = await this.readManifest(segment);
+    if (this.generation !== generation || (!cancelledAtEntry && this.cancelled)) {
+      return { outcome: 'cancelled', frames: 0, complete: false, reason: null };
+    }
+    if (this.activeKey !== null) {
+      return { outcome: 'busy', frames: 0, complete: false, reason: null };
+    }
     // A manifest is only reusable when it covers the same segment end. An NVR
     // reports the still-recording segment clipped at its current end, so an
     // earlier pass can mark a partial range complete; re-indexing extends it to
@@ -241,7 +252,6 @@ export class ThumbnailIndexService {
       };
     }
 
-    const generation = this.generation;
     this.activeKey = keyFor(segment);
     this.activeSegment = segment;
     this.cancelled = false;

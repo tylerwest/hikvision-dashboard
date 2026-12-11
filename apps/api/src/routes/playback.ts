@@ -45,6 +45,9 @@ export function registerPlaybackRoutes(
     if (!params.success) {
       return reply.code(400).send({ error: 'invalid_request' });
     }
+    // Stopping the session alone leaves its ffmpeg holding the recorded
+    // slot; stop the media session too and wait (bounded) for it to exit.
+    await media.stopActive?.();
     await playback.stop(params.data.stream);
     return reply.code(204).send();
   });
