@@ -484,7 +484,10 @@ Health carries no capability flags; snapshots are always available.
   of the recording containing `start`; the API rejects a value after `start`,
   outside the recording, or more than a day earlier.
 - Old playback sessions for the same channel are dropped before a seek.
-  `DELETE` removes the session; shutdown calls `stopAll()`.
+  `DELETE` removes the session; shutdown calls `stopAll()`. (Upgrading from
+  a build that registered `pb_*` go2rtc sources leaves those names in
+  `/data/go2rtc.yaml` forever; they are lazy and have no consumers, so they
+  are harmless — delete them by hand if they bother you.)
 - **Recorded RTSP works — without `name`/`size`.** The search URI's
   `name`+`size` pair makes the device answer `401` at `OPTIONS`; dropping
   both (keeping path and times) streams normally. The API therefore builds

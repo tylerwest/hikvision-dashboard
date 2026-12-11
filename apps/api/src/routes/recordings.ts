@@ -39,6 +39,12 @@ export interface RecordingRouteDependencies {
   frameExtractor: FrameExtractor;
   /** Cached timeline previews built from recorded segments. */
   thumbnails: Thumbnails;
+  /**
+   * True while playback, an export, or another snapshot holds the recorded
+   * slot. When busy the snapshot fails honestly without cancelling a
+   * thumbnail pass that is not the slot holder.
+   */
+  isRecordedSlotBusy?: () => boolean;
 }
 
 export function registerRecordingRoutes(
@@ -132,7 +138,9 @@ export function registerRecordingRoutes(
     const end = new Date(endMs).toISOString();
 
     try {
-      await dependencies.thumbnails.cancel();
+      if (!dependencies.isRecordedSlotBusy?.()) {
+        await dependencies.thumbnails.cancel();
+      }
       const frame = await dependencies.frameExtractor.extract({
         source: playbackSourceFor(dependencies.config, {
           channel: query.data.channel,

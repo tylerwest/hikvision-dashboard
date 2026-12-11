@@ -260,6 +260,12 @@ function buildPlaybackTarget(
     if (parsed.protocol !== 'rtsp:' || normalizeHost(parsed.hostname) !== host) {
       throw new PlaybackError('forbidden_source', 'playbackUri must target the configured NVR');
     }
+    if (parsed.username || parsed.password) {
+      throw new PlaybackError('invalid_request', 'playbackUri must not contain credentials');
+    }
+    if (parsed.port && parsed.port !== String(config.NVR_RTSP_PORT)) {
+      throw new PlaybackError('forbidden_source', 'playbackUri must use the configured RTSP port');
+    }
     path = parsed.pathname;
     for (const [key, value] of parsed.searchParams) {
       // `name`/`size` identify the segment file for downloads. On RTSP they
@@ -271,8 +277,12 @@ function buildPlaybackTarget(
 
   // Downloads ignore `starttime` while `name`/`size` are present, so a
   // download must be requested from the segment start (`segmentStart`).
-  // RTSP honours the requested start directly.
-  query.set('starttime', deviceTime(Date.parse(input.segmentStart ?? input.start)));
+  // RTSP honours the requested start directly and must never substitute
+  // the segment start — a seek would silently restart at the segment head.
+  query.set(
+    'starttime',
+    deviceTime(Date.parse(forDownload ? (input.segmentStart ?? input.start) : input.start)),
+  );
   query.set('endtime', deviceTime(endMs));
   return { host, path, query };
 }
@@ -289,7 +299,18 @@ export function redactRtsp(value: string): string {
  * recorded consumer must retry through this window instead of failing.
  */
 export function isRecordedSlotBusy(message: string): boolean {
-  return /453|not enough bandwidth|4xx client error/i.test(message);
+  // Narrow on purpose: ffmpeg stderr also carries byte counters and generic
+  // HTTP failures, so a bare `453` substring would misclassify real errors
+  // as slot-busy and retry them for the whole slot window. The patterns are
+  // the shapes a real slot rejection takes: ffmpeg 7 renders RTSP 453 as a
+  // generic `Server returned 4XX Client Error, but not one of 40{0,1,3,4}`
+  // (verified live in the container log 2026-12-10); other builds print the
+  // code or the reason phrase.
+  return (
+    /not enough bandwidth/i.test(message) ||
+    /server returned 4xx client error/i.test(message) ||
+    /\b453\b[^\n]{0,40}(bandwidth|describe)/i.test(message)
+  );
 }
 
 export function isPlaybackStream(name: string): boolean {

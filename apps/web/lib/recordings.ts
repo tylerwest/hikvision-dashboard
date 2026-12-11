@@ -29,7 +29,7 @@ export interface PlaybackSession {
   start: string;
   end: string;
   createdAt: string;
-  /** Same-origin fragmented MP4 used when recorded RTSP is unavailable. */
+  /** Same-origin fragmented MP4 remuxed from recorded RTSP by the API. */
   mediaPath?: string;
 }
 

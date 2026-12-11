@@ -150,6 +150,8 @@ export interface ThumbnailIndexOptions {
   isDeviceBusy?: () => boolean;
   /** Test seam; defaults to `child_process.spawn`. */
   spawnImpl?: typeof spawn;
+  /** How long `cancel()` waits for ffmpeg to exit at each kill stage. Test seam. */
+  cancelExitTimeoutMs?: number;
   now?: () => number;
 }
 
@@ -169,6 +171,7 @@ export class ThumbnailIndexService {
   private readonly logger: ThumbnailIndexOptions['logger'];
   private readonly isDeviceBusy: () => boolean;
   private readonly spawnImpl: typeof spawn;
+  private readonly cancelExitTimeoutMs: number;
   private readonly now: () => number;
   private activeKey: string | null = null;
   private activeSegment: ThumbnailSegment | null = null;
@@ -203,6 +206,11 @@ export class ThumbnailIndexService {
     this.logger = options.logger;
     this.isDeviceBusy = options.isDeviceBusy ?? (() => false);
     this.spawnImpl = options.spawnImpl ?? spawn;
+    // SIGTERM first with a generous grace: ffmpeg releases the device's
+    // recorded session on a clean exit, while SIGKILL leaves it zombie-held
+    // for minutes (observed live 2026-12-10). Only escalate if it truly
+    // will not exit.
+    this.cancelExitTimeoutMs = options.cancelExitTimeoutMs ?? 5_000;
     this.now = options.now ?? Date.now;
   }
 
@@ -380,11 +388,14 @@ export class ThumbnailIndexService {
     this.generation += 1;
     this.cancelled = true;
     this.clearActive();
-    if (!child) return;
+    if (!child || !closed) return;
     child.kill();
-    if (closed) {
-      await Promise.race([closed, new Promise((resolve) => setTimeout(resolve, 2_000))]);
-    }
+    // Wait for the process to actually exit, escalating to SIGKILL: opening
+    // the preemptor's recorded stream while this ffmpeg is still registered
+    // on the device is what produced the `453` cascade (and zombies).
+    if (await waitFor(closed, this.cancelExitTimeoutMs)) return;
+    child.kill('SIGKILL');
+    await waitFor(closed, this.cancelExitTimeoutMs);
   }
 
   /** Remember how a pass ended so the Scheduled tasks page can explain it. */
@@ -500,6 +511,11 @@ export class ThumbnailIndexService {
   ): Promise<{ frames: number; complete: boolean }> {
     const deadline = Date.now() + 30_000;
     for (;;) {
+      // Re-checked before every spawn, not only after a failure: a cancel
+      // that lands during the retry sleep must not open a new stream.
+      if (this.cancelled || this.activeKey !== keyFor(segment)) {
+        throw new Error('thumbnail pass cancelled');
+      }
       try {
         return await this.consumeStream(segment);
       } catch (error) {
@@ -842,6 +858,18 @@ function seconds(ms: number): string {
  * Decide whether the slot looks stuck. The page shows this verdict instead of
  * making the operator compare timestamps, so "stuck" has a named cause.
  */
+/** Race a promise against a timeout; resolves true only if it settled first. */
+async function waitFor(promise: Promise<unknown>, ms: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<false>((resolve) => {
+    timer = setTimeout(() => resolve(false), ms);
+    timer.unref?.();
+  });
+  const result = await Promise.race([promise.then(() => true as const), timeout]);
+  if (timer !== undefined) clearTimeout(timer);
+  return result;
+}
+
 function diagnose(input: {
   active: ThumbnailActivePass | null;
   catchingUp?: boolean;

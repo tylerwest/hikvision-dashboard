@@ -93,6 +93,7 @@ export function buildApp(config: AppConfig, options: BuildAppOptions = {}): Buil
     thumbnailPolicy,
     exportQueue,
     frameExtractor,
+    recordedBusy,
     writeClient,
     sessions,
     sessionSweep,
@@ -137,6 +138,7 @@ export function buildApp(config: AppConfig, options: BuildAppOptions = {}): Buil
     config,
     frameExtractor,
     thumbnails: playbackThumbnails,
+    isRecordedSlotBusy: recordedBusy,
   });
   registerPlaybackRoutes(app, playback, playbackMedia);
   registerScheduledTaskRoutes(app, thumbnailScheduler);

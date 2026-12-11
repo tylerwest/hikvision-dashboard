@@ -173,6 +173,17 @@ function HealthStrip({
         </span>
       </div>
       <div className="health-item">
+        <span className="stat-label">Memory</span>
+        <span className="health-value">
+          {data?.memoryAvailableMb != null
+            ? `${Math.round(data.memoryAvailableMb)} MB free`
+            : 'Unavailable'}
+        </span>
+        <span className="health-detail">
+          {data?.memoryAvailableMb != null ? 'Available on device' : 'No memory report'}
+        </span>
+      </div>
+      <div className="health-item">
         <span className="stat-label">Channels</span>
         <span className="health-value">
           {online} / {total || '—'} online

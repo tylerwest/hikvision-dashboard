@@ -146,6 +146,60 @@ describe('ThumbnailIndexService', () => {
     expect(spawnImpl).toHaveBeenCalledTimes(2);
   });
 
+  it('cancel escalates to SIGKILL and resolves only after ffmpeg exits', async () => {
+    const dir = await tempDir();
+    dirs.push(dir);
+    const child = fakeChild();
+    child.kill = vi.fn((signal?: string) => {
+      if (signal === 'SIGKILL') queueMicrotask(() => child.emit('close', null));
+    });
+    const spawnImpl = vi.fn(() => child) as unknown as typeof spawn;
+    const service = new ThumbnailIndexService({
+      config: TEST_CONFIG,
+      ffmpegPath: 'ffmpeg',
+      dir,
+      spawnImpl,
+      cancelExitTimeoutMs: 20,
+    });
+
+    const running = service.index(SEGMENT);
+    await waitForSpawn(spawnImpl);
+
+    await service.cancel();
+    expect(child.kill).toHaveBeenCalledWith('SIGKILL');
+
+    await expect(running).resolves.toMatchObject({ outcome: 'cancelled' });
+  });
+
+  it('cancel during the slot-retry sleep does not spawn another attempt', async () => {
+    const dir = await tempDir();
+    dirs.push(dir);
+    const busy = fakeChild();
+    const spawnImpl = vi.fn(() => busy) as unknown as typeof spawn;
+    const service = new ThumbnailIndexService({
+      config: TEST_CONFIG,
+      ffmpegPath: 'ffmpeg',
+      dir,
+      spawnImpl,
+      cancelExitTimeoutMs: 20,
+    });
+
+    const running = service.index(SEGMENT);
+    await waitForSpawn(spawnImpl);
+    busy.stderr.write('method DESCRIBE failed: 453 Not Enough Bandwidth\n');
+    await new Promise((resolve) => setImmediate(resolve));
+    busy.emit('close', 1);
+
+    // The retry sleeps 1 s before respawning; cancel inside that window.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await service.cancel();
+
+    await expect(running).resolves.toMatchObject({ outcome: 'cancelled' });
+    // Give the retry timer its chance to (wrongly) respawn.
+    await new Promise((resolve) => setTimeout(resolve, 1_200));
+    expect(spawnImpl).toHaveBeenCalledTimes(1);
+  });
+
   it('keeps a pass that stopped early partial instead of complete', async () => {
     const dir = await tempDir();
     dirs.push(dir);

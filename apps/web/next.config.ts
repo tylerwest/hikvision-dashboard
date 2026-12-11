@@ -15,6 +15,14 @@ const { version } = JSON.parse(readFileSync(path.join(packageRoot, 'package.json
 const nextConfig: NextConfig = {
   reactStrictMode: true,
   poweredByHeader: false,
+  experimental: {
+    // The /api rewrite proxy aborts a response after 30 s of upstream
+    // inactivity by default. Recorded playback legitimately waits longer
+    // than that for its first frame while the device's single recorded
+    // slot clears after a preempted pass (see the API's slot-acquisition
+    // window), so the proxy must outlast it.
+    proxyTimeout: 200_000,
+  },
   allowedDevOrigins: ['127.0.0.1', 'localhost'],
   agentRules: false,
   // Inlined at build time so the footer always matches package.json unless the

@@ -421,7 +421,7 @@ test.describe('Read-only system pages (mocked device)', () => {
     await page.getByRole('link', { name: 'Tasks', exact: true }).click();
     await expect(page.getByRole('heading', { name: 'Scheduled tasks', level: 1 })).toBeVisible();
     await expect(page.getByRole('heading', { name: 'Timeline previews' })).toBeVisible();
-    await expect(page.getByText('Paused for playback')).toBeVisible();
+    await expect(page.getByText('Paused for recording')).toBeVisible();
     await expect(
       page.getByText('Another recording task is running; previews resume after it.'),
     ).toBeVisible();
@@ -455,7 +455,7 @@ test.describe('Read-only system pages (mocked device)', () => {
     });
 
     await page.goto('/system/tasks');
-    await expect(page.getByText('Paused for playback')).toBeVisible();
+    await expect(page.getByText('Paused for recording')).toBeVisible();
 
     await page.getByRole('button', { name: 'Pause' }).click();
     await expect(page.getByText('Paused', { exact: true })).toBeVisible();
@@ -465,7 +465,7 @@ test.describe('Read-only system pages (mocked device)', () => {
     expect(paused).toBe(true);
 
     await page.getByRole('button', { name: 'Resume' }).click();
-    await expect(page.getByText('Paused for playback')).toBeVisible();
+    await expect(page.getByText('Paused for recording')).toBeVisible();
     expect(paused).toBe(false);
   });
 

@@ -52,7 +52,9 @@ export function VideoTile({
   useEffect(() => {
     if (recoveryKey === seenRecoveryKey.current) return;
     seenRecoveryKey.current = recoveryKey;
-    if (!stopped) retry();
+    // A hidden tab or a manually stopped tile must not wake a stream just
+    // because the device recovered; idle teardown reattaches it when shown.
+    if (!stopped && document.visibilityState === 'visible') retry();
   }, [recoveryKey, stopped, retry]);
 
   useEffect(() => {

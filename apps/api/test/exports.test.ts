@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { SegmentDownloadOptions, SegmentDownloader } from '../src/jobs/download.js';
 import {
   ExportCanceledError,
+  ExportSlotBusyError,
   type ExportRunOptions,
   type ExportRunner,
 } from '../src/jobs/ffmpeg.js';
@@ -21,6 +22,7 @@ class FakeRunner implements ExportRunner {
   maxActive = 0;
   mode: RunnerMode = 'success';
   failRtsp = false;
+  failSlotBusy = false;
   bytes = MP4.length;
   delayMs = 0;
 
@@ -30,6 +32,9 @@ class FakeRunner implements ExportRunner {
     this.maxActive = Math.max(this.maxActive, this.active);
     try {
       options.onProgress?.({ percent: 50, outTimeSeconds: 1 });
+      if (this.failSlotBusy && options.input !== 'file') {
+        throw new ExportSlotBusyError('recorded slot stayed busy: 453 Not Enough Bandwidth');
+      }
       if (this.failRtsp && options.input !== 'file') {
         throw new Error('ffmpeg 401 for rtsp://admin:test-password@nvr/Streaming/tracks/101/');
       }
@@ -207,6 +212,69 @@ describe('ExportQueue', () => {
     expect(runner.calls[1]?.input).toBe('file');
     await expect(stat(join(dir, `${created.id}.mp4.imkh`))).rejects.toThrow();
     queue.cancelAll();
+  });
+
+  it('does not fall back to the download when the recorded slot stays busy', async () => {
+    const runner = new FakeRunner();
+    runner.failSlotBusy = true;
+    const downloader = new FakeDownloader();
+    const queue = queueWith(runner, { downloader });
+
+    const created = queue.create({
+      channel: 1,
+      start: '1970-06-03T01:53:29Z',
+      end: '1970-06-03T02:23:28Z',
+      playbackUri:
+        'rtsp://192.0.2.10/Streaming/tracks/101/?starttime=19700603T015329Z&endtime=19700603T022328Z&name=00000000020000000&size=816918136',
+    });
+
+    const failed = await waitFor(queue, created.id, 'failed');
+    expect(failed.error).toContain('slot stayed busy');
+    // The download consumes the same archive slot: slot-busy is not a
+    // download-fallback trigger, and no live-blocking download was opened.
+    expect(downloader.calls).toHaveLength(0);
+    expect(runner.calls).toHaveLength(1);
+    expect(runner.calls[0]?.input).toBe('rtsp');
+    queue.cancelAll();
+  });
+
+  it('waits in beforeRun for the slot, and honors cancellation from it', async () => {
+    const runner = new FakeRunner();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const queue = queueWith(runner, {
+      beforeRun: async () => {
+        await gate;
+      },
+    });
+
+    const created = queue.create({
+      channel: 1,
+      start: '1970-06-03T01:53:29Z',
+      end: '1970-06-03T02:23:28Z',
+    });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(runner.calls).toHaveLength(0);
+    release();
+    await waitFor(queue, created.id, 'succeeded');
+    queue.cancelAll();
+
+    const cancelRunner = new FakeRunner();
+    const cancelQueue = queueWith(cancelRunner, {
+      beforeRun: () => {
+        throw new ExportCanceledError();
+      },
+    });
+    const canceled = cancelQueue.create({
+      channel: 1,
+      start: '1970-06-03T01:53:29Z',
+      end: '1970-06-03T02:23:28Z',
+    });
+    await waitFor(cancelQueue, canceled.id, 'canceled');
+    expect(cancelRunner.calls).toHaveLength(0);
+    cancelQueue.cancelAll();
   });
 
   it('does not fall back to the download when the RTSP output exceeds the size cap', async () => {

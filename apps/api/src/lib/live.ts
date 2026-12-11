@@ -32,6 +32,8 @@ export class LiveStreamsService {
   private readonly retryMaxMs: number;
   private timer: NodeJS.Timeout | undefined;
   private syncing: Promise<Go2RtcSyncResult> | undefined;
+  /** Serializes sync and reconnect so they never write go2rtc concurrently. */
+  private tail: Promise<unknown> = Promise.resolve();
   private active = false;
   private failures = 0;
   /** True when the last sync had no online channels, so it may be transient. */
@@ -48,10 +50,20 @@ export class LiveStreamsService {
   }
 
   async sync(): Promise<Go2RtcSyncResult> {
-    this.syncing ??= this.runSync().finally(() => {
+    this.syncing ??= this.enqueue(() => this.runSync()).finally(() => {
       this.syncing = undefined;
     });
     return this.syncing;
+  }
+
+  /** Run `fn` after every previously queued sync/reconnect has settled. */
+  private enqueue<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.tail.then(fn, fn);
+    this.tail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
   }
 
   /**
@@ -60,6 +72,13 @@ export class LiveStreamsService {
    * adds missing names) would leave every tile frozen forever.
    */
   async reconnect(reason = 'device recovered'): Promise<void> {
+    // Serialized with the periodic sync: a rebuild deleting/re-registering
+    // sources while a sync lists and prunes the same names could leave a
+    // stream missing until the next tick.
+    await this.enqueue(() => this.rebuild(reason));
+  }
+
+  private async rebuild(reason: string): Promise<void> {
     try {
       const channels = await this.channels.list();
       const desired = desiredStreams(channels, this.config);

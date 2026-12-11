@@ -2,8 +2,13 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { stat, unlink } from 'node:fs/promises';
 import { isRecordedSlotBusy, redactRtsp } from '../lib/playback.js';
 
-/** Longest to keep retrying a recorded `tracks` open while the slot clears. */
-const SLOT_WAIT_MS = 30_000;
+/**
+ * Longest to keep retrying a recorded `tracks` open while the slot clears.
+ * Exports are asynchronous, so they can wait out the device's zombie
+ * sessions (minutes, observed live 2026-12-10) instead of falling back to
+ * the ISAPI download, which consumes the same slot.
+ */
+const SLOT_WAIT_MS = 180_000;
 /** Gap between slot-retry attempts. */
 const SLOT_RETRY_MS = 1_000;
 
@@ -11,6 +16,13 @@ const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
 
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** Open failures caused by a hung/refused RTSP connect while the slot clears. */
+function isSlotOpenTimeout(message: string): boolean {
+  return /rtsp timeout|connection timed out|connection refused|connection reset|timed out/i.test(
+    message,
+  );
 }
 
 export interface ExportProgress {
@@ -50,6 +62,18 @@ export class ExportCanceledError extends Error {
   }
 }
 
+/**
+ * The single recorded slot stayed busy for the whole retry window. Distinct
+ * from a media/codec failure: callers must not fall back to the ISAPI
+ * download for it, because the download consumes the same slot.
+ */
+export class ExportSlotBusyError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ExportSlotBusyError';
+  }
+}
+
 export interface FfmpegExportRunnerOptions {
   ffmpegPath: string;
 }
@@ -72,12 +96,15 @@ export class FfmpegExportRunner implements ExportRunner {
   }
 
   async run(options: ExportRunOptions): Promise<{ bytes: number }> {
+    // One slot deadline shared by both attempts: a slot held by playback
+    // must not burn a full window on copy and another on transcode.
+    const slotDeadline = Date.now() + SLOT_WAIT_MS;
     try {
-      await this.runAttemptWithSlotRetry(options, 'copy');
+      await this.runAttemptWithSlotRetry(options, 'copy', slotDeadline);
     } catch (error) {
-      if (error instanceof ExportCanceledError) throw error;
+      if (error instanceof ExportCanceledError || error instanceof ExportSlotBusyError) throw error;
       await safeUnlink(options.outputPath);
-      await this.runAttemptWithSlotRetry(options, 'transcode');
+      await this.runAttemptWithSlotRetry(options, 'transcode', slotDeadline);
     }
 
     const info = await stat(options.outputPath);
@@ -97,22 +124,30 @@ export class FfmpegExportRunner implements ExportRunner {
   private async runAttemptWithSlotRetry(
     options: ExportRunOptions,
     mode: 'copy' | 'transcode',
+    deadline: number,
   ): Promise<void> {
-    const deadline = Date.now() + SLOT_WAIT_MS;
     for (;;) {
       try {
         await this.runAttempt(options, mode);
         return;
       } catch (error) {
-        if (
-          error instanceof ExportCanceledError ||
-          options.signal?.aborted ||
-          !isRecordedSlotBusy(messageOf(error)) ||
-          Date.now() >= deadline
-        ) {
-          throw error;
+        // File inputs never touch the recorded slot; a `453`-looking string
+        // in a local-file error is not contention. Timeout-class open
+        // failures count too: against a zombie-held slot ffmpeg either gets
+        // a fast 453 or hangs at DESCRIBE until its RTSP timeout, and both
+        // mean "not acquired yet" here.
+        const slotBusy =
+          options.input !== 'file' &&
+          !(error instanceof ExportCanceledError) &&
+          !options.signal?.aborted &&
+          (isRecordedSlotBusy(messageOf(error)) || isSlotOpenTimeout(messageOf(error)));
+        if (!slotBusy) throw error;
+        if (Date.now() >= deadline) {
+          throw new ExportSlotBusyError(
+            `recorded slot stayed busy: ${redactRtsp(messageOf(error))}`,
+          );
         }
-        await delay(SLOT_RETRY_MS);
+        await delay(Math.min(SLOT_RETRY_MS, Math.max(0, deadline - Date.now())));
       }
     }
   }

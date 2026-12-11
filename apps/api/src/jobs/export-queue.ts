@@ -2,9 +2,14 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, stat, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { AppConfig } from '../config.js';
-import { playbackSourceFor, redactRtsp, validatePlaybackUri } from '../lib/playback.js';
+import {
+  devicePlaybackUriFor,
+  playbackSourceFor,
+  redactRtsp,
+  validatePlaybackUri,
+} from '../lib/playback.js';
 import type { SegmentDownloader } from './download.js';
-import { ExportCanceledError, type ExportRunner } from './ffmpeg.js';
+import { ExportCanceledError, ExportSlotBusyError, type ExportRunner } from './ffmpeg.js';
 import { reconcileExportDir } from './export-files.js';
 
 export type ExportStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'canceled';
@@ -61,8 +66,12 @@ export interface ExportQueueOptions {
   runner: ExportRunner;
   /** Fallback when the RTSP export fails. */
   downloader?: SegmentDownloader;
-  /** Called before a job runs to yield the recorded slot; awaited before spawn. */
-  beforeRun?: () => void | Promise<void>;
+  /**
+   * Called before a job runs to yield the recorded slot; awaited before spawn.
+   * Throwing `ExportCanceledError` (or aborting via the signal) cancels the
+   * job instead of running it; any other error is logged and the job runs.
+   */
+  beforeRun?: (signal: AbortSignal) => void | Promise<void>;
   /** Called when the queue goes idle, so a paused preview pass can resume. */
   onIdle?: () => void;
   logger?: ExportQueueLogger;
@@ -84,7 +93,7 @@ export class ExportQueue {
   private readonly config: AppConfig;
   private readonly runner: ExportRunner;
   private readonly downloader: SegmentDownloader | undefined;
-  private readonly beforeRun: (() => void) | undefined;
+  private readonly beforeRun: ((signal: AbortSignal) => void | Promise<void>) | undefined;
   private readonly onIdle: (() => void) | undefined;
   private readonly logger: ExportQueueLogger | undefined;
   private readonly now: () => number;
@@ -294,8 +303,10 @@ export class ExportQueue {
 
     try {
       try {
-        await this.beforeRun?.();
+        await this.beforeRun?.(controller.signal);
       } catch (error) {
+        // Cancellation is a decision, not a hook failure: honor it.
+        if (error instanceof ExportCanceledError || controller.signal.aborted) throw error;
         this.logger?.warn?.(
           { id: job.id, reason: redactRtsp(messageOf(error)) },
           'export beforeRun hook failed',
@@ -313,6 +324,10 @@ export class ExportQueue {
           result = await this.runRtsp(job, controller.signal);
         } catch (error) {
           if (error instanceof ExportCanceledError || controller.signal.aborted) throw error;
+          // Slot-busy is contention, not a codec failure: the ISAPI download
+          // consumes the same archive slot (and blocks live SETUP), so it must
+          // not be tried as a fallback for it.
+          if (error instanceof ExportSlotBusyError) throw error;
           if (error instanceof ExportRequestError) throw error;
           this.logger?.warn?.(
             { id: job.id, reason: redactRtsp(messageOf(error)) },
@@ -392,8 +407,17 @@ export class ExportQueue {
     const downloadedPath = `${job.filePath}.imkh`;
     try {
       const expectedBytes = sizeFromPlaybackUri(playbackUri);
-      const downloaded = await downloader.download({
+      // Route through the shared builder so the download form (name/size
+      // kept, segment-start substitution) is the code path in production,
+      // not only in tests.
+      const downloadUri = devicePlaybackUriFor(this.config, {
+        channel: job.channel,
+        start: job.start,
+        end: job.end,
         playbackUri,
+      });
+      const downloaded = await downloader.download({
+        playbackUri: downloadUri,
         outputPath: downloadedPath,
         ...(expectedBytes ? { expectedBytes } : {}),
         signal,

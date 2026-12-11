@@ -15,6 +15,7 @@ import {
   PlaybackError,
   PlaybackService,
   devicePlaybackUriFor,
+  isRecordedSlotBusy,
   playbackSourceFor,
   redactRtsp,
 } from '../src/lib/playback.js';
@@ -263,6 +264,48 @@ describe('playback session registration', () => {
     expect(downloadUri).not.toContain('@');
   });
 
+  it('uses the requested start for RTSP but segmentStart for the download form', () => {
+    const input = {
+      channel: 1,
+      start: '1970-05-11T23:50:00Z',
+      end: '1970-05-12T00:22:21Z',
+      segmentStart: '1970-05-11T23:45:00Z',
+      playbackUri: ITEM_A.uri,
+    };
+
+    const source = playbackSourceFor(TEST_CONFIG, input);
+    // RTSP seeks to the requested start; substituting the segment start here
+    // would restart every seek at the segment head.
+    expect(source).toContain('starttime=19700511T235000Z');
+    expect(source).not.toContain('name=');
+    expect(source).not.toContain('size=');
+
+    const downloadUri = devicePlaybackUriFor(TEST_CONFIG, input);
+    expect(downloadUri).toContain('starttime=19700511T234500Z');
+    expect(downloadUri).toContain('name=00000000020000000');
+    expect(downloadUri).toContain('size=1019216112');
+  });
+
+  it('rejects playback URIs with credentials or a foreign RTSP port', () => {
+    const base = {
+      channel: 1,
+      start: '1970-05-11T23:45:00Z',
+      end: '1970-05-12T00:22:21Z',
+    };
+    expect(() =>
+      playbackSourceFor(TEST_CONFIG, {
+        ...base,
+        playbackUri: 'rtsp://admin:test-password@192.0.2.10/Streaming/tracks/101/',
+      }),
+    ).toThrow(/credentials/);
+    expect(() =>
+      playbackSourceFor(TEST_CONFIG, {
+        ...base,
+        playbackUri: 'rtsp://192.0.2.10:8554/Streaming/tracks/101/',
+      }),
+    ).toThrow(/port/);
+  });
+
   it('rejects playback URIs for another host', () => {
     expect(() =>
       playbackSourceFor(TEST_CONFIG, {
@@ -272,6 +315,24 @@ describe('playback session registration', () => {
         playbackUri: 'rtsp://evil.example/Streaming/tracks/101/',
       }),
     ).toThrow(PlaybackError);
+  });
+
+  it('recognizes the slot-busy shapes real ffmpeg versions print, and only those', () => {
+    // ffmpeg 7.1.6 on the reference device (verified in the container log):
+    expect(
+      isRecordedSlotBusy(
+        'Error opening input files: Server returned 4XX Client Error, but not one of 40{0,1,3,4}',
+      ),
+    ).toBe(true);
+    expect(isRecordedSlotBusy('method DESCRIBE failed: 453 Not Enough Bandwidth')).toBe(true);
+    expect(isRecordedSlotBusy('Server returned 453 Not Enough Bandwidth')).toBe(true);
+    // Not slot-busy: auth failures, and bare counters that happen to
+    // contain the digits.
+    expect(isRecordedSlotBusy('Server returned 401 Unauthorized (authorization failed)')).toBe(
+      false,
+    );
+    expect(isRecordedSlotBusy('frame= 1453 fps= 25 time=00:00:58.12')).toBe(false);
+    expect(isRecordedSlotBusy('Connection refused')).toBe(false);
   });
 
   it('redacts RTSP credentials from messages', () => {
@@ -380,6 +441,45 @@ describe('playback session registration', () => {
     expect(frameExtractor.extract).toHaveBeenCalledOnce();
     expect(snapshot.body).not.toContain(TEST_CONFIG.NVR_PASS);
     await built.app.close();
+  });
+
+  it('fails a snapshot honestly while playback holds the recorded slot, without cancelling previews', async () => {
+    const { ThumbnailIndexService } = await import('../src/jobs/thumbnail-index.js');
+    const cancelSpy = vi.spyOn(ThumbnailIndexService.prototype, 'cancel');
+    try {
+      const frameExtractor = { extract: vi.fn(async () => JPEG) };
+      const busyPlaybackMedia = {
+        open: vi.fn(async () => {
+          throw new Error('not used');
+        }),
+        cancelAll: vi.fn(),
+        isActive: () => true,
+        isBusy: () => true,
+        isStreaming: () => true,
+      };
+      const built = buildTestApp({
+        frameExtractor,
+        playbackMedia: busyPlaybackMedia,
+        authenticate: async () => true,
+      });
+      const { sid } = await login(built.app);
+      if (!sid) throw new Error('login failed');
+
+      const snapshot = await built.app.inject({
+        method: 'GET',
+        url: '/api/recordings/snapshot?channel=1&at=1970-05-11T23:44:22Z',
+        cookies: { sid },
+      });
+      expect(snapshot.statusCode).toBe(502);
+      expect(snapshot.json()).toEqual({ error: 'snapshot_unavailable' });
+      // Tier 2 never opens against tier 1, and the thumbnail pass (not the
+      // slot holder) is not cancelled for a snapshot that cannot run.
+      expect(frameExtractor.extract).not.toHaveBeenCalled();
+      expect(cancelSpy).not.toHaveBeenCalled();
+      await built.app.close();
+    } finally {
+      cancelSpy.mockRestore();
+    }
   });
 
   it('opens and stops a playback session through the API without leaking credentials', async () => {

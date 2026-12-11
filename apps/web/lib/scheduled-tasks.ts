@@ -72,7 +72,7 @@ export function scheduledTaskStateLabel(state: ScheduledTaskState): string {
     case 'working':
       return 'Working';
     case 'paused':
-      return 'Paused for playback';
+      return 'Paused for recording';
     case 'held':
       return 'Paused';
     case 'retrying':

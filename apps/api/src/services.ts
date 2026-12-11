@@ -13,7 +13,7 @@ import { RecordingsService } from './isapi/recordings.js';
 import type { SegmentDownloadClient, SegmentDownloader } from './jobs/download.js';
 import { IsapiSegmentDownloader } from './jobs/download.js';
 import type { FrameExtractor, ExportRunner } from './jobs/ffmpeg.js';
-import { FfmpegExportRunner, FfmpegFrameExtractor } from './jobs/ffmpeg.js';
+import { ExportCanceledError, FfmpegExportRunner, FfmpegFrameExtractor } from './jobs/ffmpeg.js';
 import { ExportQueue } from './jobs/export-queue.js';
 import { PlaybackMediaService, type PlaybackMedia } from './jobs/playback-media.js';
 import { ThumbnailIndexService, type Thumbnails } from './jobs/thumbnail-index.js';
@@ -68,6 +68,11 @@ export interface AppServices {
   thumbnailPolicy: { retentionDays: number };
   exportQueue: ExportQueue;
   frameExtractor: FrameExtractor;
+  /**
+   * True while playback, an export, or a snapshot holds the device's single
+   * recorded slot. Thumbnail passes yield to all three; live view never does.
+   */
+  recordedBusy: () => boolean;
   writeClient: WriteClient;
   sessions: SessionStore;
   sessionSweep: NodeJS.Timeout;
@@ -158,8 +163,16 @@ export function createServices(
   const thumbnailPolicy = { retentionDays: config.THUMBNAIL_RETENTION_DAYS };
   // Snapshots in flight right now; thumbnail passes yield the recorded slot to them.
   let snapshotsActive = 0;
+  // Playback counts from the moment it opens until it stops — a paused
+  // player still holds the device session, so frame activity alone must
+  // not free the slot for a preview pass.
   const recordedBusy = () =>
     (playbackMedia.isBusy?.() ?? false) || exportQueue.isRunning() || snapshotsActive > 0;
+  const waitForSlot = async (signal?: AbortSignal): Promise<void> => {
+    while (!signal?.aborted && ((playbackMedia.isBusy?.() ?? false) || snapshotsActive > 0)) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+  };
   const playbackThumbnails =
     options.playbackThumbnails ??
     new ThumbnailIndexService({
@@ -198,8 +211,14 @@ export function createServices(
       config,
       runner: exportRunner,
       downloader: segmentDownloader,
-      beforeRun: async () => {
+      beforeRun: async (signal) => {
         await playbackThumbnails.cancel();
+        // Playback (tier 1) and an in-flight snapshot (tier 2) outrank the
+        // export. Wait for them rather than spending the slot-retry window
+        // against a held slot and then falling back to the ISAPI download,
+        // which would consume the slot and block new live streams.
+        await waitForSlot(signal);
+        if (signal.aborted) throw new ExportCanceledError();
       },
       onIdle: () => {
         thumbnailScheduler.kick();
@@ -213,6 +232,12 @@ export function createServices(
     options.frameExtractor ?? new FfmpegFrameExtractor({ ffmpegPath: config.FFMPEG_PATH });
   const frameExtractor: FrameExtractor = {
     extract: async (extractionOptions) => {
+      // Tier 2 serializes: a snapshot never opens a recorded stream while
+      // playback, an export, or another snapshot holds the slot. Failing
+      // fast keeps the route's honest `502` instead of a long hang.
+      if ((playbackMedia.isBusy?.() ?? false) || exportQueue.isRunning() || snapshotsActive > 0) {
+        throw new Error('recorded slot busy');
+      }
       snapshotsActive += 1;
       try {
         return await baseFrameExtractor.extract(extractionOptions);
@@ -283,6 +308,7 @@ export function createServices(
     thumbnailPolicy,
     exportQueue,
     frameExtractor,
+    recordedBusy,
     writeClient: client as unknown as WriteClient,
     sessions,
     sessionSweep,

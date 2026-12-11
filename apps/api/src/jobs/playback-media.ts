@@ -1,14 +1,27 @@
 import { spawn } from 'node:child_process';
-import type { Readable } from 'node:stream';
+import { PassThrough, type Readable } from 'node:stream';
 import type { AppConfig } from '../config.js';
 import { playbackSourceFor, redactRtsp, type PlaybackSourceInput } from '../lib/playback.js';
 
 /**
  * Playback counts as idle once the bridge has not delivered a frame for this
  * long. A paused player keeps its HTTP response open, so wall-clock liveness
- * alone cannot tell a watching user from an abandoned one.
+ * alone cannot tell a watching user from an abandoned one. Idle is a
+ * diagnostic only: an open session still holds the recorded slot.
  */
 const PLAYBACK_IDLE_MS = 1_500;
+/**
+ * Longest to keep retrying a recorded `tracks` open while the slot clears.
+ * Longer than the other consumers' window: a killed predecessor can leave
+ * the device session zombie-held for minutes (observed live 2026-12-10:
+ * repeated fast `453` rejections past a 90 s window after a bridge ffmpeg
+ * was killed), and the route sends response headers as soon as the session
+ * opens, so the browser waits on an already-accepted stream rather than a
+ * dead request.
+ */
+const SLOT_WAIT_MS = 180_000;
+/** Gap between slot-retry attempts. */
+const SLOT_RETRY_MS = 1_000;
 
 export interface PlaybackMediaOpenResult {
   /** Fragmented MP4 suitable for `MediaSource`. */
@@ -28,10 +41,23 @@ export interface PlaybackMediaServiceOptions {
   logger?: PlaybackMediaLogger;
   /** Called before a new recorded stream opens; awaited so its ffmpeg exits first. */
   beforeOpen?: () => void | Promise<void>;
-  /** Called when a session stops or goes idle, so a paused preview can resume. */
+  /** Called when a session stops, so a paused preview can resume. */
   onIdle?: () => void;
+  /** How long to wait for a replaced session's ffmpeg to exit before escalating. Test seam. */
+  exitTimeoutMs?: number;
+  /** How long to retry opening while the recorded slot clears. Test seam. */
+  slotWaitMs?: number;
+  /** Gap between slot-open retries. Test seam. */
+  slotRetryMs?: number;
   /** Test seam; defaults to `child_process.spawn`. */
   spawnImpl?: typeof spawn;
+}
+
+interface ActiveSession {
+  stop: () => void;
+  forceKill: () => void;
+  /** Resolves when the session's ffmpeg has actually exited (or none is running). */
+  done: Promise<void>;
 }
 
 /**
@@ -41,20 +67,27 @@ export interface PlaybackMediaServiceOptions {
  *
  * One session is allowed at a time: the device permits a single recorded
  * stream, and the browser only plays one recording per tab, so a second
- * request cancels the first instead of stacking device load.
+ * request cancels the first instead of stacking device load. Opening
+ * acquires the slot through a bounded retry: a previous session's ffmpeg
+ * exit is awaited first, and a `453` respawns inside the same response
+ * until the slot window expires, when the stream fails honestly instead of
+ * delivering a truncated MP4.
  */
 export class PlaybackMediaService {
   private readonly config: AppConfig;
   private readonly ffmpegPath: string;
   private readonly logger: PlaybackMediaServiceOptions['logger'];
-  private readonly beforeOpen: (() => void) | undefined;
+  private readonly beforeOpen: (() => void | Promise<void>) | undefined;
   private readonly onIdle: (() => void) | undefined;
+  private readonly exitTimeoutMs: number;
+  private readonly slotWaitMs: number;
+  private readonly slotRetryMs: number;
   private readonly spawnImpl: typeof spawn;
-  private active: { stop: () => void } | undefined;
+  private active: ActiveSession | undefined;
   private opening = false;
-  /** Last time the bridge delivered output; an idle session must not block previews. */
+  /** Last time the bridge delivered output; diagnostics only (see isBusy). */
   private lastActivityAt = 0;
-  /** Fires once a session stops delivering frames so a queued preview can start. */
+  /** Fires once a session stops so a queued preview can start. */
   private idleTimer: ReturnType<typeof setTimeout> | undefined;
   private shutdown = false;
 
@@ -64,6 +97,9 @@ export class PlaybackMediaService {
     this.logger = options.logger;
     this.beforeOpen = options.beforeOpen;
     this.onIdle = options.onIdle;
+    this.exitTimeoutMs = options.exitTimeoutMs ?? 5_000;
+    this.slotWaitMs = options.slotWaitMs ?? SLOT_WAIT_MS;
+    this.slotRetryMs = options.slotRetryMs ?? SLOT_RETRY_MS;
     this.spawnImpl = options.spawnImpl ?? spawn;
   }
 
@@ -73,19 +109,18 @@ export class PlaybackMediaService {
   }
 
   /**
-   * True from the moment a session starts opening until it is either
-   * delivering frames or gone. The scheduler must treat this as busy so a
-   * preview pass never races the player for the single recorded slot.
+   * True while a session is opening or open. An open session holds the
+   * device's single recorded slot even when the player is paused (the
+   * ffmpeg process and its RTSP session stay registered), so frame
+   * activity must not free it; only stop/close does.
    */
   isBusy(): boolean {
-    return this.opening || this.isStreaming();
+    return this.opening || this.active !== undefined;
   }
 
   /**
-   * Whether playback is actively delivering frames. A player left open but
-   * paused keeps its recorded session registered, and the NVR can still hold
-   * it; only a session streaming right now should keep the preview indexer
-   * off the device.
+   * Whether playback is actively delivering frames. Diagnostics for the
+   * Scheduled tasks page; unlike `isBusy` it goes false while paused.
    */
   isStreaming(): boolean {
     return this.active !== undefined && Date.now() - this.lastActivityAt < PLAYBACK_IDLE_MS;
@@ -96,96 +131,204 @@ export class PlaybackMediaService {
       throw new Error('playback media is shutting down');
     }
 
-    // Free the recorded slot before opening playback: a preview pass would
-    // otherwise sit in front of the very seek the user wants.
-    try {
-      await this.beforeOpen?.();
-    } catch (error) {
-      this.logger?.warn(`playback beforeOpen failed: ${redactRtsp(String(error))}`);
-    }
-
-    // Stop the previous session before touching the device so the NVR never
-    // sees two recorded streams from this bridge.
-    this.active?.stop();
-
-    const source = playbackSourceFor(this.config, {
-      channel: request.channel,
-      start: request.start,
-      end: request.end,
-      ...(request.playbackUri ? { playbackUri: request.playbackUri } : {}),
-    });
+    // Mark opening before any await: the scheduler must see the slot as
+    // taken for the whole cancel/replace/open sequence, not just after it.
     this.opening = true;
-    this.lastActivityAt = 0;
-
-    const child = this.spawnImpl(this.ffmpegPath, ffmpegArguments(source), {
-      stdio: ['ignore', 'pipe', 'pipe'],
-      windowsHide: true,
-    });
-    const stream = child.stdout;
-    if (!stream) {
-      this.opening = false;
-      child.kill();
-      throw new Error('ffmpeg did not expose stdout');
-    }
-
-    let stopped = false;
-    let stderr = '';
-    const stop = () => {
-      if (stopped) return;
-      stopped = true;
-      this.clearIdleTimer();
-      child.kill();
-      this.opening = false;
-      if (this.active === session) this.active = undefined;
-      this.notifyIdle();
-    };
-    const session: { stop: () => void } = { stop };
-
-    // Track real delivery so the indexer can use the device while the player
-    // is paused, and cancel a preview pass the moment playback resumes so a
-    // seek is never queued behind it.
-    stream.on('data', () => {
-      this.opening = false;
-      const now = Date.now();
-      if (this.lastActivityAt !== 0 && now - this.lastActivityAt >= PLAYBACK_IDLE_MS) {
-        try {
-          this.beforeOpen?.();
-        } catch (error) {
-          this.logger?.warn(`playback resume hook failed: ${redactRtsp(String(error))}`);
-        }
+    try {
+      // Free the recorded slot before opening playback: a preview pass would
+      // otherwise sit in front of the very seek the user wants.
+      try {
+        await this.beforeOpen?.();
+      } catch (error) {
+        this.logger?.warn(`playback beforeOpen failed: ${redactRtsp(String(error))}`);
       }
-      this.lastActivityAt = now;
-      this.scheduleIdle();
-    });
 
-    child.stderr?.setEncoding('utf8');
-    child.stderr?.on('data', (chunk: string) => {
-      stderr = `${stderr}${chunk}`.slice(-2_000);
-    });
-    child.on('error', (error) => {
-      if (stopped) return;
-      this.logger?.warn(`playback ffmpeg failed: ${redactRtsp(error.message)}`);
-      stop();
-      stream.destroy(error);
-    });
-    child.on('close', (code) => {
-      if (!stopped) {
+      // Stop the previous session and wait for its ffmpeg to actually exit
+      // before touching the device, so the NVR never sees two recorded
+      // streams from this bridge and a seek cannot lose the race against
+      // its own predecessor's teardown.
+      const previous = this.active;
+      if (previous) await this.terminate(previous);
+
+      const source = playbackSourceFor(this.config, {
+        channel: request.channel,
+        start: request.start,
+        end: request.end,
+        ...(request.playbackUri ? { playbackUri: request.playbackUri } : {}),
+      });
+      this.lastActivityAt = 0;
+
+      const output = new PassThrough();
+      let stopped = false;
+      let currentChild: ReturnType<typeof spawn> | undefined;
+      let anyOutput = false;
+      let retryTimer: ReturnType<typeof setTimeout> | undefined;
+      const deadline = Date.now() + this.slotWaitMs;
+
+      let finishDone!: () => void;
+      const done = new Promise<void>((resolve) => {
+        finishDone = resolve;
+      });
+
+      const clearRetry = () => {
+        if (retryTimer !== undefined) clearTimeout(retryTimer);
+        retryTimer = undefined;
+      };
+
+      const stop = () => {
+        if (stopped) return;
         stopped = true;
         this.clearIdleTimer();
+        clearRetry();
         this.opening = false;
         if (this.active === session) this.active = undefined;
+        const child = currentChild;
+        child?.kill();
+        if (!child) finishDone();
+        output.destroy();
         this.notifyIdle();
+      };
+
+      const session: ActiveSession = {
+        stop,
+        forceKill: () => currentChild?.kill('SIGKILL'),
+        done,
+      };
+
+      const finalClose = (code: number | null, stderr: string) => {
+        this.opening = false;
+        if (this.active === session) this.active = undefined;
+        this.clearIdleTimer();
+        finishDone();
         if (code && code !== 0) {
           const tail = redactRtsp(stderr.trim().split(/\r?\n/).slice(-2).join(' '));
           this.logger?.warn(`playback ffmpeg exited ${code}: ${tail}`);
-          stream.destroy();
+          output.destroy();
+        } else {
+          output.end();
         }
-      }
-    });
+        this.notifyIdle();
+      };
 
-    this.active = session;
-    this.logger?.debug(`playback media opened for channel ${request.channel}`);
-    return { stream, stop };
+      const onFailure = (error: Error) => {
+        if (stopped) return;
+        // Any failure before the first frame is the slot not being acquired
+        // yet — a `453`, a DESCRIBE hang ended by the RTSP timeout, or a
+        // refused connection while the device clears a killed session all
+        // look different in stderr but mean the same thing here. Retry
+        // inside the slot window; after output started, or past the
+        // deadline, fail honestly below.
+        if (!anyOutput && Date.now() < deadline) {
+          scheduleRetry();
+          return;
+        }
+        this.logger?.warn(`playback ffmpeg failed: ${redactRtsp(error.message)}`);
+        this.opening = false;
+        if (this.active === session) this.active = undefined;
+        this.clearIdleTimer();
+        finishDone();
+        output.destroy(error);
+        this.notifyIdle();
+      };
+
+      const scheduleRetry = () => {
+        clearRetry();
+        retryTimer = setTimeout(
+          () => {
+            retryTimer = undefined;
+            spawnAttempt();
+          },
+          Math.min(this.slotRetryMs, Math.max(0, deadline - Date.now())),
+        );
+        retryTimer.unref?.();
+      };
+
+      const spawnAttempt = () => {
+        if (stopped) return;
+        const child = this.spawnImpl(this.ffmpegPath, ffmpegArguments(source), {
+          stdio: ['ignore', 'pipe', 'pipe'],
+          windowsHide: true,
+        });
+        currentChild = child;
+        if (!child.stdout) {
+          child.kill();
+          currentChild = undefined;
+          onFailure(new Error('ffmpeg did not expose stdout'));
+          return;
+        }
+        let stderr = '';
+
+        child.stdout?.on('data', () => {
+          anyOutput = true;
+          this.onActivity();
+        });
+        child.stdout?.pipe(output, { end: false });
+
+        child.stderr?.setEncoding('utf8');
+        child.stderr?.on('data', (chunk: string) => {
+          stderr = `${stderr}${chunk}`.slice(-2_000);
+        });
+        child.on('error', (error) => onFailure(error));
+        child.on('close', (code) => {
+          if (currentChild === child) currentChild = undefined;
+          if (stopped) {
+            finishDone();
+            return;
+          }
+          if (code && code !== 0 && !anyOutput && Date.now() < deadline) {
+            scheduleRetry();
+            return;
+          }
+          finalClose(code, stderr);
+        });
+      };
+
+      this.active = session;
+      spawnAttempt();
+      this.logger?.debug(`playback media opened for channel ${request.channel}`);
+      return { stream: output, stop };
+    } catch (error) {
+      this.active?.stop();
+      this.opening = false;
+      throw error;
+    }
+  }
+
+  /** Stop a replaced session and wait (with kill escalation) for its ffmpeg to exit. */
+  private async terminate(session: ActiveSession): Promise<void> {
+    session.stop();
+    if (await this.waitDone(session, this.exitTimeoutMs)) return;
+    session.forceKill();
+    await this.waitDone(session, this.exitTimeoutMs);
+  }
+
+  private async waitDone(session: ActiveSession, ms: number): Promise<boolean> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<false>((resolve) => {
+      timer = setTimeout(() => resolve(false), ms);
+      timer.unref?.();
+    });
+    const done = session.done.then(() => true as const);
+    const result = await Promise.race([done, timeout]);
+    if (timer !== undefined) clearTimeout(timer);
+    return result;
+  }
+
+  /** Bridge delivered a frame: track activity and cancel a preview pass on resume. */
+  private onActivity(): void {
+    this.opening = false;
+    const now = Date.now();
+    if (this.lastActivityAt !== 0 && now - this.lastActivityAt >= PLAYBACK_IDLE_MS) {
+      try {
+        void Promise.resolve(this.beforeOpen?.()).catch((error) => {
+          this.logger?.warn(`playback resume hook failed: ${redactRtsp(String(error))}`);
+        });
+      } catch (error) {
+        this.logger?.warn(`playback resume hook failed: ${redactRtsp(String(error))}`);
+      }
+    }
+    this.lastActivityAt = now;
+    this.scheduleIdle();
   }
 
   /** Check back once the session should have gone quiet. */
@@ -211,9 +354,9 @@ export class PlaybackMediaService {
 
   /**
    * Let the preview indexer start a request it queued while playback owned
-   * the recorded slot. This fires when a session stops (`ended`) or when an
-   * open session goes idle; another session still opening or streaming
-   * keeps the device.
+   * the recorded slot. Fires when a session stops; the idle path only
+   * re-checks (an open-but-paused session still holds the slot, so the
+   * scheduler's busy predicate keeps it out until stop/close).
    */
   private notifyIdle(ended = true): void {
     if (this.opening) return;
@@ -268,7 +411,7 @@ export interface PlaybackMedia {
   open(request: PlaybackSourceInput): Promise<PlaybackMediaOpenResult>;
   cancelAll(): void;
   isActive?(): boolean;
-  /** True while opening or streaming; blocks the preview scheduler. */
+  /** True while opening or open (paused included); blocks the preview scheduler. */
   isBusy?(): boolean;
   /** True only while the bridge is actually delivering frames. */
   isStreaming?(): boolean;

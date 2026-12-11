@@ -67,6 +67,26 @@ describe('LiveStreamsService reconnect after a device reboot', () => {
     expect(go2rtc.restartStreams).not.toHaveBeenCalled();
   });
 
+  it('serializes a rebuild behind an in-flight periodic sync', async () => {
+    let releaseSync!: (value: unknown) => void;
+    const pending = new Promise<unknown>((resolve) => {
+      releaseSync = resolve;
+    });
+    const { service, go2rtc } = buildService(() => pending);
+
+    const syncing = service.sync();
+    const reconnecting = service.reconnect('device recovered');
+    // Let both calls reach their first await.
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(go2rtc.restartStreams).not.toHaveBeenCalled();
+
+    releaseSync({});
+    await syncing;
+    await reconnecting;
+    expect(go2rtc.restartStreams).toHaveBeenCalledTimes(1);
+  });
+
   it('swallows a rebuild failure so the health request still answers', async () => {
     const { service, go2rtc, logger } = buildService(() => Promise.resolve({}));
     vi.mocked(go2rtc.restartStreams).mockRejectedValueOnce(new Error('go2rtc down'));
