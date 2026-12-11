@@ -106,7 +106,6 @@ const TASKS_DOC = {
     bytesRead: 1_048_576,
   },
   diagnosis: { stalled: false, reason: null, detail: null },
-  recordedActive: true,
   held: false,
   retentionDays: 5,
   storageBytes: 2 * 1024 * 1024,

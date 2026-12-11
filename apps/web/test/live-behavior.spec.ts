@@ -233,11 +233,11 @@ test.describe('Live UI behaviors (mocked media)', () => {
     await expect(page.getByText('Snapshot failed with HTTP 502')).toBeVisible();
     await expect(tile1).toHaveAttribute('data-state', 'playing');
 
-    // Stop releases the tile and shows the stream-closing toast; Start
+    // Stop releases the tile and confirms the close in the toast; Start
     // re-attaches it.
     await tile1.getByRole('button', { name: 'Stop' }).click();
     await expect(tile1).toHaveAttribute('data-state', 'stopped');
-    await expect(page.getByText('Waiting for stream to close…')).toBeVisible();
+    await expect(page.getByText('Stream closed.')).toBeVisible();
     await tile1.getByRole('button', { name: 'Start' }).first().click();
     await expect(tile1).toHaveAttribute('data-state', 'playing');
 

@@ -1046,6 +1046,10 @@ h2 {
   color: #fcd34d;
 }
 
+.tile-state-stalled {
+  color: #fcd34d;
+}
+
 .tile-state-error {
   color: #fca5a5;
 }

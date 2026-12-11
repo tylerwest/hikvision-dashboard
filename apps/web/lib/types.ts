@@ -29,17 +29,10 @@ export interface ChannelHealth {
   sub?: number;
 }
 
-export interface MediaStreamHealth {
-  name: string;
-  producers: number;
-  consumers: number;
-}
-
 /** The media plane (go2rtc) can fail independently of the NVR. */
 export interface MediaHealth {
   reachable: boolean;
   checkedAt: string;
-  streams?: MediaStreamHealth[];
 }
 
 /** Mirrors the `GET /api/health` contract. */

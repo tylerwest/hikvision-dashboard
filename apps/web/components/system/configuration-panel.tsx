@@ -1,9 +1,10 @@
 'use client';
 
 import { useQuery } from '@tanstack/react-query';
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { useSession } from '@/lib/query';
-import { ApiError } from '@/lib/api';
+import { ApiError, apiFetch } from '@/lib/api';
+import type { HealthDocument } from '@/lib/types';
 import {
   fetchConfiguration,
   rebootDevice,
@@ -65,6 +66,40 @@ export function ConfigurationPanel() {
   const [rebootNotice, setRebootNotice] = useState<string | null>(null);
   const [rebootError, setRebootError] = useState<string | null>(null);
   const [rebootBusy, setRebootBusy] = useState(false);
+  const rebootTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const rebootConfirmRef = useRef<HTMLButtonElement | null>(null);
+  const rebootBusyRef = useRef(false);
+  rebootBusyRef.current = rebootBusy;
+  const prevConfirmRebootRef = useRef(false);
+  const rebootPollTimerRef = useRef<number | undefined>(undefined);
+  const rebootAttemptRef = useRef(0);
+
+  // Reboot confirm: focus the confirm button on open, Escape cancels, and
+  // closing returns focus to the trigger that opened it.
+  useEffect(() => {
+    const wasOpen = prevConfirmRebootRef.current;
+    prevConfirmRebootRef.current = confirmReboot;
+    if (confirmReboot) {
+      rebootConfirmRef.current?.focus();
+      const onKeyDown = (event: KeyboardEvent) => {
+        if (event.key === 'Escape' && !rebootBusyRef.current) setConfirmReboot(false);
+      };
+      document.addEventListener('keydown', onKeyDown);
+      return () => document.removeEventListener('keydown', onKeyDown);
+    }
+    if (wasOpen) rebootTriggerRef.current?.focus();
+  }, [confirmReboot]);
+
+  // Stop waiting for the device when this panel goes away.
+  useEffect(() => {
+    return () => {
+      rebootAttemptRef.current += 1;
+      if (rebootPollTimerRef.current !== undefined) {
+        window.clearInterval(rebootPollTimerRef.current);
+        rebootPollTimerRef.current = undefined;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (configuration.data) {
@@ -186,22 +221,64 @@ export function ConfigurationPanel() {
     }
   };
 
+  const stopRebootPoll = () => {
+    if (rebootPollTimerRef.current !== undefined) {
+      window.clearInterval(rebootPollTimerRef.current);
+      rebootPollTimerRef.current = undefined;
+    }
+  };
+
+  // Unconfirmed restart: the request landed but the acknowledgement was
+  // lost. Poll health every 5 s for up to 3 minutes until the device is
+  // back, then settle to a neutral state.
+  const startRebootPoll = (attempt: number) => {
+    stopRebootPoll();
+    const deadline = Date.now() + 3 * 60_000;
+    rebootPollTimerRef.current = window.setInterval(() => {
+      void (async () => {
+        if (attempt !== rebootAttemptRef.current) return;
+        const health = await apiFetch<HealthDocument>('/api/health').catch(() => null);
+        const back = Boolean(health && health.device !== null && !health.degraded);
+        if (attempt !== rebootAttemptRef.current) return;
+        if (back) {
+          stopRebootPoll();
+          setRebootNotice('Device is back.');
+          return;
+        }
+        if (Date.now() >= deadline) {
+          stopRebootPoll();
+          setRebootNotice('The device has not come back yet.');
+        }
+      })();
+    }, 5_000);
+  };
+
   const restartDevice = async () => {
     if (!csrfToken) {
       setRebootError('Your session has expired. Sign in again.');
       return;
     }
+    const attempt = ++rebootAttemptRef.current;
+    stopRebootPoll();
     setRebootBusy(true);
     setRebootError(null);
     setRebootNotice(null);
     try {
-      await rebootDevice(csrfToken);
+      const result = await rebootDevice(csrfToken);
+      if (attempt !== rebootAttemptRef.current) return;
       setConfirmReboot(false);
-      setRebootNotice('Device is restarting. It usually takes a minute or two to come back.');
+      if (result.confirmed === false) {
+        setRebootNotice('Restart requested — waiting for the device to come back.');
+        startRebootPoll(attempt);
+      } else {
+        setRebootNotice('Device is restarting.');
+      }
     } catch (caught) {
+      if (attempt !== rebootAttemptRef.current) return;
+      // Failure keeps the confirmation open so the operator can retry.
       setRebootError(errorText(caught));
     } finally {
-      setRebootBusy(false);
+      if (attempt === rebootAttemptRef.current) setRebootBusy(false);
     }
   };
 
@@ -453,6 +530,7 @@ export function ConfigurationPanel() {
                 Cancel
               </button>
               <button
+                ref={rebootConfirmRef}
                 className="button primary"
                 type="button"
                 onClick={() => void restartDevice()}
@@ -465,6 +543,7 @@ export function ConfigurationPanel() {
         ) : (
           <div className="setup-actions">
             <button
+              ref={rebootTriggerRef}
               className="button subtle"
               type="button"
               disabled={rebootBusy || !csrfToken}

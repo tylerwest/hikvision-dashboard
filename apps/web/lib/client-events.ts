@@ -21,10 +21,18 @@ export interface ClientEventInput {
 }
 
 const MAX_QUEUE = 100;
+/** The API caps one client-events request at 20 events. */
+const FLUSH_BATCH_SIZE = 20;
 const FLUSH_DEBOUNCE_MS = 500;
+/** Flush at most this long after the first queued event, debounce aside. */
+const FLUSH_MAX_WAIT_MS = 2_000;
+/** Identical error events inside this window collapse into one count. */
+const DEDUPE_WINDOW_MS = 1_000;
 
 let queue: ClientEventInput[] = [];
 let timer: number | undefined;
+let maxWaitTimer: number | undefined;
+let firstQueuedAt: number | null = null;
 let flushing = false;
 let installed = false;
 let cachedToken: { token: string; expiresAtMs: number } | undefined;
@@ -51,13 +59,51 @@ function scrubEvent(event: ClientEventInput): ClientEventInput {
   };
 }
 
+function clearFlushTimers(): void {
+  if (timer !== undefined) window.clearTimeout(timer);
+  timer = undefined;
+  if (maxWaitTimer !== undefined) window.clearTimeout(maxWaitTimer);
+  maxWaitTimer = undefined;
+}
+
+function scheduleFlush(): void {
+  const now = Date.now();
+  if (firstQueuedAt === null) firstQueuedAt = now;
+  if (timer !== undefined) window.clearTimeout(timer);
+  timer = window.setTimeout(() => void flushClientEvents(), FLUSH_DEBOUNCE_MS);
+  if (maxWaitTimer === undefined) {
+    const waitMs = Math.max(0, firstQueuedAt + FLUSH_MAX_WAIT_MS - now);
+    maxWaitTimer = window.setTimeout(() => void flushClientEvents(), waitMs);
+  }
+}
+
 /** Queue a browser-side event for the API's bounded client-event log. Never throws. */
 export function reportClientEvent(event: ClientEventInput): void {
   if (typeof window === 'undefined') return;
-  queue.push(scrubEvent(event));
+  const scrubbed = scrubEvent(event);
+  // A repeating page error should not flood the queue: fold repeats of the
+  // same error inside the window into the queued event with a count.
+  if (scrubbed.type === 'web.error' || scrubbed.type === 'web.unhandledrejection') {
+    const now = scrubbed.at ?? Date.now();
+    const existing = [...queue]
+      .reverse()
+      .find(
+        (queued) =>
+          queued.type === scrubbed.type &&
+          queued.message === scrubbed.message &&
+          now - (queued.at ?? now) <= DEDUPE_WINDOW_MS,
+      );
+    if (existing) {
+      const count = typeof existing.data?.count === 'number' ? existing.data.count : 1;
+      existing.data = { ...existing.data, count: count + 1 };
+      existing.at = now;
+      scheduleFlush();
+      return;
+    }
+  }
+  queue.push(scrubbed);
   if (queue.length > MAX_QUEUE) queue.splice(0, queue.length - MAX_QUEUE);
-  if (timer !== undefined) window.clearTimeout(timer);
-  timer = window.setTimeout(() => void flushClientEvents(), FLUSH_DEBOUNCE_MS);
+  scheduleFlush();
 }
 
 async function csrfToken(): Promise<string | undefined> {
@@ -75,28 +121,30 @@ async function csrfToken(): Promise<string | undefined> {
 }
 
 async function flushClientEvents(): Promise<void> {
-  timer = undefined;
+  clearFlushTimers();
+  firstQueuedAt = null;
   if (flushing || queue.length === 0) return;
   flushing = true;
-  const batch = queue;
+  const pending = queue;
   queue = [];
   try {
     const token = await csrfToken();
-    await apiFetch('/api/client-events', {
-      method: 'POST',
-      body: JSON.stringify({ events: batch }),
-      ...(token ? { csrfToken: token } : {}),
-      keepalive: true,
-    });
+    // Sequential batches of at most 20, oldest first, matching the API cap.
+    for (let offset = 0; offset < pending.length; offset += FLUSH_BATCH_SIZE) {
+      await apiFetch('/api/client-events', {
+        method: 'POST',
+        body: JSON.stringify({ events: pending.slice(offset, offset + FLUSH_BATCH_SIZE) }),
+        ...(token ? { csrfToken: token } : {}),
+        keepalive: true,
+      });
+    }
   } catch {
-    // Telemetry must never break the dashboard. The batch is dropped rather
-    // than retried in a loop against a dead API.
+    // Telemetry must never break the dashboard. The failed remainder is
+    // dropped rather than retried in a loop against a dead API.
     cachedToken = undefined;
   } finally {
     flushing = false;
-    if (queue.length > 0) {
-      timer = window.setTimeout(() => void flushClientEvents(), FLUSH_DEBOUNCE_MS);
-    }
+    if (queue.length > 0) scheduleFlush();
   }
 }
 

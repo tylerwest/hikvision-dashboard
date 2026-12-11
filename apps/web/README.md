@@ -83,10 +83,12 @@ the Fastify service so cookies and CSRF stay same-origin:
   snapshot, stop/retry, and status overlays.
 - `hooks/use-live-player.ts` - WebRTC → MSE → HLS selection, last-working
   transport remembered per browser, and 1/2/4/8/16/30 s reconnect backoff.
-  A live tile whose playhead stops advancing for 10 s reconnects through the
-  same backoff, and the first healthy health poll after a degraded one retries
-  every tile that had exhausted it. This is what makes an NVR reboot a
-  non-event: the tile freezes for a few seconds instead of claiming Live.
+  A live tile whose playhead stops advancing shows **Reconnecting** after 4 s
+  and reconnects through the same backoff at 10 s; the reconnect budget
+  resets only after 30 s of continuous progress. The first healthy health
+  poll after a degraded one retries every tile that had exhausted it. This
+  is what makes an NVR reboot a non-event: the tile freezes for a few
+  seconds instead of claiming Live.
 - Firefox fails WebRTC ICE on this host and plays through MSE; stopping an MSE
   tile aborts its fetch so go2rtc releases the producer.
 - `hooks/use-visible.ts` — releases a source after 30 s hidden or offscreen.
@@ -216,8 +218,8 @@ second timer.
   device-clock window so archive timestamps align. Rows are de-duplicated by
   playback URI.
 - `/playback` is one player and one recording at a time. The device's current day
-  is selected on first load and its newest segment is selected, but the playback
-  stream waits for Play so timeline previews stay fast. If that day has no
+  is selected on first load and its newest segment is selected and waiting;
+  press Play to open it. If that day has no
   footage, the newest recorded day in the month is selected. Event links carry
   `channel`, `start`, `end`, and `autoplay=1` and open the exact segment. The
   Latest jump searches back up to 12 months and shows an explicit empty-archive
@@ -225,7 +227,10 @@ second timer.
   listed newest first; each row can
   save the whole segment, which stops the player first because the device allows
   one recorded stream at a time. Clicking the timeline seeks
-  to that time; dragging shows the playhead timestamp so the user can release at
+  to that time; a seek landing inside the already-buffered range moves
+  locally without reopening the recording. Recorded opening gets one long
+  attempt with an elapsed timer and Cancel; failure shows a manual Retry.
+  Dragging shows the playhead timestamp so the user can release at
   the time they want. Hovering or dragging also shows a preview card from the
   server's background index; the card's clock is the frame's own source time,
   and a miss reads "Preview not ready" rather than showing a frame from another
@@ -236,7 +241,8 @@ second timer.
 - `/system/tasks` shows the **Timeline previews** background task: the active
   segment and progress, waiting queue, last result, recorded-consumer pause,
   and retention/storage summary. It polls while open and can pause or
-  resume the task.
+  resume the task. Previews start paused; **Resume** on this page starts
+  them.
 - `public/manifest.webmanifest` and `public/sw.js` provide the installable PWA.
   The worker precaches the shell and excludes every `/api/` and `/ws/` request,
   so device data and credentials are never cached. `pwa-register.tsx` registers

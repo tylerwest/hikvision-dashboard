@@ -31,7 +31,7 @@ export function VideoTile({
   const containerRef = useRef<HTMLElement | null>(null);
   const [fullscreen, setFullscreen] = useState(false);
   const [stopped, setStopped] = useState(false);
-  const { active } = useIdleVisibility(containerRef, {
+  const { active, visible } = useIdleVisibility(containerRef, {
     timeoutMs: 30_000,
     enabled: slotVisible,
   });
@@ -49,13 +49,27 @@ export function VideoTile({
   // exhausted its reconnect budget and was waiting for a manual Retry.
   const seenRecoveryKey = useRef(recoveryKey);
   const retry = player.retry;
+  const playerState = player.state;
+  const playerStalled = player.stalled;
   useEffect(() => {
     if (recoveryKey === seenRecoveryKey.current) return;
+    // A tile that is playing and progressing needs no recovery nudge.
+    if (playerState === 'playing' && !playerStalled) {
+      seenRecoveryKey.current = recoveryKey;
+      return;
+    }
+    // A manually stopped tile must not wake a stream just because the
+    // device recovered; Start connects it again.
+    if (stopped) {
+      seenRecoveryKey.current = recoveryKey;
+      return;
+    }
+    // Hidden tab or offscreen tile: leave the key unconsumed so regaining
+    // visibility retries the exhausted tile (this effect reruns then).
+    if (!visible || document.visibilityState !== 'visible') return;
     seenRecoveryKey.current = recoveryKey;
-    // A hidden tab or a manually stopped tile must not wake a stream just
-    // because the device recovered; idle teardown reattaches it when shown.
-    if (!stopped && document.visibilityState === 'visible') retry();
-  }, [recoveryKey, stopped, retry]);
+    retry();
+  }, [recoveryKey, stopped, retry, playerState, playerStalled, visible]);
 
   useEffect(() => {
     const onFullscreenChange = () => {
@@ -108,7 +122,8 @@ export function VideoTile({
   };
 
   const idle = !active && !stopped;
-  const label = stateLabel(player.state, { stopped, idle });
+  const showStalled = player.state === 'playing' && player.stalled && !idle && !stopped;
+  const label = stateLabel(player.state, { stopped, idle, stalled: showStalled });
   const showOverlay = player.state !== 'playing' || idle;
 
   return (
@@ -137,13 +152,19 @@ export function VideoTile({
 
       <header className="tile-header">
         <span
-          className={`status-dot ${player.state === 'playing' ? 'online' : 'pending'}`}
+          className={`status-dot ${
+            player.state === 'playing' ? (showStalled ? 'warning' : 'online') : 'pending'
+          }`}
           aria-hidden="true"
         />
         <span className="tile-name">{channel.name}</span>
         <span className="tile-channel-id">CH {channel.id}</span>
         <span className="tile-stream">{sourceKind === 'main' ? 'Main' : 'Sub'}</span>
-        <span className={`tile-state tile-state-${player.state}`}>{label}</span>
+        <span
+          className={`tile-state tile-state-${player.state}${showStalled ? ' tile-state-stalled' : ''}`}
+        >
+          {label}
+        </span>
       </header>
 
       {showOverlay ? (

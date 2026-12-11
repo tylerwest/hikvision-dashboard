@@ -37,7 +37,13 @@ export interface UseLivePlayerResult {
   transport: Transport | null;
   /** Milliseconds until the next automatic reconnect, when counting down. */
   retryIn: number | null;
+  /** True while a live stream is connected but making no progress (>=4 s). */
+  stalled: boolean;
+  /** Epoch ms when the current connection attempt started, while connecting. */
+  connectStartedAt: number | null;
   retry: () => void;
+  /** Abort the current attempt and wait for a manual retry. */
+  cancel: () => void;
 }
 
 const TRANSPORT_TIMEOUTS: Record<Transport, number> = {
@@ -63,7 +69,12 @@ const RECORDED_OPEN_TIMEOUT_MS = 190_000;
  * still says Live. Watch the playhead so a frozen stream reconnects on its own.
  */
 const STALL_CHECK_MS = 2_000;
+/** Soft stall: show "Reconnecting" after 4 s without progress. */
+const STALL_SOFT_LIMIT_MS = 4_000;
+/** Hard stall: reconnect after 10 s without progress. */
 const STALL_LIMIT_MS = 10_000;
+/** Reconnect budget resets only after 30 s of continuous progress. */
+const HEALTHY_RESET_MS = 30_000;
 
 /**
  * Transport selector and reconnect loop. Tries WebRTC, then MSE, then HLS,
@@ -88,22 +99,42 @@ export function useLivePlayer({
   const [state, setState] = useState<TileState>('idle');
   const [transport, setTransport] = useState<Transport | null>(null);
   const [retryIn, setRetryIn] = useState<number | null>(null);
+  const [stalled, setStalled] = useState(false);
+  const [connectStartedAt, setConnectStartedAt] = useState<number | null>(null);
   const [retryNonce, setRetryNonce] = useState(0);
+  const [cancelNonce, setCancelNonce] = useState(0);
+  const suppressedRef = useRef(false);
 
   const startWhep = useWhep();
   const startMse = useMse();
   const startHls = useHls();
 
   const retry = useCallback(() => {
+    suppressedRef.current = false;
     setRetryIn(null);
+    setStalled(false);
     setState('connecting');
     setRetryNonce((value) => value + 1);
   }, []);
 
+  const cancel = useCallback(() => {
+    suppressedRef.current = true;
+    setCancelNonce((value) => value + 1);
+  }, []);
+
   useEffect(() => {
+    if (suppressedRef.current) {
+      setState('error');
+      setRetryIn(null);
+      setStalled(false);
+      setConnectStartedAt(null);
+      return;
+    }
     if (!enabled || !source || (!media && !directMseUrl)) {
       setState(enabled ? 'idle' : 'stopped');
       setRetryIn(null);
+      setStalled(false);
+      setConnectStartedAt(null);
       return;
     }
 
@@ -160,6 +191,25 @@ export function useLivePlayer({
       stopWatchdog();
       let lastTime = video.currentTime;
       let lastProgressAt = Date.now();
+      let pausedSinceAt: number | null = null;
+      let healthySince: number | null = null;
+
+      const noteStall = () => {
+        reportClientEvent({
+          type: 'player.stall',
+          ...(preferredRef.current ? { transport: preferredRef.current } : {}),
+          message: 'Live stream stalled.',
+          data: {
+            readyState: video.readyState,
+            networkState: video.networkState,
+            paused: video.paused,
+            currentTime: Math.round(video.currentTime * 10) / 10,
+            attempts: retryCount,
+          },
+        });
+        setStalled(false);
+        scheduleRetry('Live stream stalled.');
+      };
 
       stallTimer = window.setInterval(() => {
         if (cancelled || !handle) return;
@@ -167,32 +217,40 @@ export function useLivePlayer({
         if (directMseUrl || document.visibilityState !== 'visible') {
           lastTime = video.currentTime;
           lastProgressAt = Date.now();
-          return;
-        }
-        if (video.paused || video.seeking) {
-          lastTime = video.currentTime;
-          lastProgressAt = Date.now();
+          pausedSinceAt = null;
+          healthySince = null;
+          setStalled(false);
           return;
         }
         if (video.currentTime > lastTime + 0.1) {
+          const now = Date.now();
           lastTime = video.currentTime;
-          lastProgressAt = Date.now();
+          lastProgressAt = now;
+          pausedSinceAt = null;
+          if (healthySince === null) healthySince = now;
+          if (now - healthySince >= HEALTHY_RESET_MS) retryCount = 0;
+          setStalled(false);
           return;
         }
-        if (Date.now() - lastProgressAt >= STALL_LIMIT_MS) {
-          reportClientEvent({
-            type: 'player.stall',
-            ...(preferredRef.current ? { transport: preferredRef.current } : {}),
-            message: 'Live stream stalled.',
-            data: {
-              readyState: video.readyState,
-              networkState: video.networkState,
-              paused: video.paused,
-              currentTime: Math.round(video.currentTime * 10) / 10,
-              attempts: retryCount,
-            },
-          });
-          scheduleRetry('Live stream stalled.');
+        healthySince = null;
+        const stuckForMs = Date.now() - lastProgressAt;
+        if (video.paused || video.seeking) {
+          // Pausing defers the stall check, but only for a bounded window:
+          // a stream paused or seeking for 10 s is treated as stalled.
+          if (pausedSinceAt === null) pausedSinceAt = Date.now();
+          const pausedForMs = Date.now() - pausedSinceAt;
+          if (pausedForMs >= STALL_LIMIT_MS) {
+            noteStall();
+          } else if (pausedForMs >= STALL_SOFT_LIMIT_MS) {
+            setStalled(true);
+          }
+          return;
+        }
+        pausedSinceAt = null;
+        if (stuckForMs >= STALL_LIMIT_MS) {
+          noteStall();
+        } else if (stuckForMs >= STALL_SOFT_LIMIT_MS) {
+          setStalled(true);
         }
       }, STALL_CHECK_MS);
     };
@@ -203,6 +261,18 @@ export function useLivePlayer({
       stopWatchdog();
       handle?.stop();
       handle = undefined;
+      setStalled(false);
+      setConnectStartedAt(null);
+
+      // Recorded playback gets one long attempt (the 190 s open timeout);
+      // composing it with the live reconnect loop would spin for many
+      // minutes. Failure goes straight to the manual Retry in the player.
+      if (directMseUrl) {
+        setState('error');
+        setRetryIn(null);
+        onErrorRef.current?.(reason || 'The recording could not be opened.');
+        return;
+      }
 
       if (retryCount >= MAX_RECONNECT_ATTEMPTS) {
         setState('error');
@@ -226,6 +296,7 @@ export function useLivePlayer({
     const connect = async (): Promise<void> => {
       if (cancelled) return;
       setRetryIn(null);
+      setStalled(false);
       stopWatchdog();
 
       if (typeof navigator !== 'undefined' && navigator.onLine === false) {
@@ -243,6 +314,7 @@ export function useLivePlayer({
         currentController = controller;
         attempting = true;
         const attemptStartedAt = Date.now();
+        setConnectStartedAt(attemptStartedAt);
         let timeout: number | undefined;
 
         try {
@@ -312,7 +384,8 @@ export function useLivePlayer({
           }
           setTransport(candidate);
           setState('playing');
-          retryCount = 0;
+          setConnectStartedAt(null);
+          setStalled(false);
           startWatchdog();
           return;
         } catch (error) {
@@ -339,7 +412,17 @@ export function useLivePlayer({
 
     void connect();
     return cleanup;
-  }, [enabled, source, media, directMseUrl, retryNonce, startWhep, startMse, startHls]);
+  }, [
+    enabled,
+    source,
+    media,
+    directMseUrl,
+    retryNonce,
+    cancelNonce,
+    startWhep,
+    startMse,
+    startHls,
+  ]);
 
-  return { videoRef, state, transport, retryIn, retry };
+  return { videoRef, state, transport, retryIn, stalled, connectStartedAt, retry, cancel };
 }

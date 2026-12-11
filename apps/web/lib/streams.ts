@@ -98,14 +98,17 @@ export function snapshotFilename(name: string, date = new Date()): string {
   return `${safeName || 'channel'}_${stamp}.jpg`;
 }
 
-export function stateLabel(state: TileState, options: { stopped: boolean; idle: boolean }): string {
+export function stateLabel(
+  state: TileState,
+  options: { stopped: boolean; idle: boolean; stalled?: boolean },
+): string {
   if (options.stopped) return 'Stopped';
   if (options.idle) return 'Paused';
   switch (state) {
     case 'connecting':
       return 'Connecting';
     case 'playing':
-      return 'Live';
+      return options.stalled ? 'Reconnecting' : 'Live';
     case 'error':
       return 'Error';
     case 'stopped':

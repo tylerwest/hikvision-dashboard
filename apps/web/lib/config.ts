@@ -54,10 +54,22 @@ export function saveConfiguration(
   });
 }
 
-/** Ask the device to restart. The connection may drop as it goes down. */
-export function rebootDevice(
-  csrfToken: string,
-): Promise<{ ok: true; rebooting: true; connectionDropped?: boolean }> {
+export interface RebootResult {
+  ok: true;
+  rebooting: true;
+  /** True when the API confirmed the device accepted the restart. */
+  confirmed: boolean;
+  /** True when the connection dropped before confirmation arrived. */
+  connectionDropped?: boolean;
+}
+
+/**
+ * Ask the device to restart. Confirmed means the device acknowledged;
+ * unconfirmed with `connectionDropped` means the request landed but the
+ * acknowledgement was lost as the device went down. A 502 `reboot_failed`
+ * response rejects instead.
+ */
+export function rebootDevice(csrfToken: string): Promise<RebootResult> {
   return apiFetch('/api/system/reboot', {
     method: 'POST',
     body: JSON.stringify({}),

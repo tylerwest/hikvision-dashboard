@@ -1,7 +1,8 @@
 'use client';
 
-import { useEffect, useRef, type RefObject } from 'react';
+import { useEffect, useRef, useState, type RefObject } from 'react';
 import { useLivePlayer } from '@/hooks/use-live-player';
+import { reportClientEvent } from '@/lib/client-events';
 import type { PlaybackSession } from '@/lib/recordings';
 import type { StreamsDocument } from '@/lib/streams';
 
@@ -20,6 +21,20 @@ export interface PlaybackPlayerProps {
   onAutoplayBlocked: () => void;
   /** Optional shared element ref so the controller can seek locally in-buffer. */
   videoRef?: RefObject<HTMLVideoElement | null>;
+  /** Abort the connecting attempt and stop the session (overlay Cancel). */
+  onCancel?: () => void;
+  /** Reopen the recording at the current position (early-end Retry). */
+  onRetryPlayback?: () => void;
+  /** End of the selected recording; an end well before it is unavailable. */
+  recordingEndMs?: number;
+  /** Report the connecting state so the page can gate transport controls. */
+  onConnectingChange?: (connecting: boolean) => void;
+}
+
+function formatElapsed(startedAt: number, now: number): string {
+  const seconds = Math.max(0, Math.floor((now - startedAt) / 1_000));
+  const minutes = Math.floor(seconds / 60);
+  return `${String(minutes).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`;
 }
 
 /**
@@ -39,6 +54,10 @@ export function PlaybackPlayer({
   onError,
   onAutoplayBlocked,
   videoRef: externalVideoRef,
+  onCancel,
+  onRetryPlayback,
+  recordingEndMs,
+  onConnectingChange,
 }: PlaybackPlayerProps) {
   const player = useLivePlayer({
     source: session?.stream ?? null,
@@ -49,8 +68,47 @@ export function PlaybackPlayer({
   });
   const { videoRef } = player;
   const startMs = session ? Date.parse(session.start) : Number.NaN;
-  const callbacks = useRef({ onTime, onEnded, onAutoplayBlocked, startMs, playing, rate });
-  callbacks.current = { onTime, onEnded, onAutoplayBlocked, startMs, playing, rate };
+  const sessionEndMs = session ? Date.parse(session.end) : Number.NaN;
+  const endMs =
+    recordingEndMs !== undefined && Number.isFinite(recordingEndMs) ? recordingEndMs : sessionEndMs;
+  const [earlyEnded, setEarlyEnded] = useState(false);
+  const [elapsedNow, setElapsedNow] = useState(() => Date.now());
+  const callbacks = useRef({
+    onTime,
+    onEnded,
+    onAutoplayBlocked,
+    startMs,
+    endMs,
+    playing,
+    rate,
+    transport: player.transport,
+  });
+  callbacks.current = {
+    onTime,
+    onEnded,
+    onAutoplayBlocked,
+    startMs,
+    endMs,
+    playing,
+    rate,
+    transport: player.transport,
+  };
+
+  useEffect(() => {
+    setEarlyEnded(false);
+  }, [session?.stream]);
+
+  const connecting = player.state === 'connecting';
+  useEffect(() => {
+    onConnectingChange?.(connecting);
+  }, [connecting, onConnectingChange]);
+
+  useEffect(() => {
+    if (!connecting || player.connectStartedAt === null) return;
+    setElapsedNow(Date.now());
+    const timer = window.setInterval(() => setElapsedNow(Date.now()), 1_000);
+    return () => window.clearInterval(timer);
+  }, [connecting, player.connectStartedAt]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -67,7 +125,27 @@ export function PlaybackPlayer({
       if (Number.isNaN(base)) return;
       emit(base + video.currentTime * 1_000);
     };
-    const handleEnded = () => callbacks.current.onEnded();
+    const handleEnded = () => {
+      const current = callbacks.current;
+      // A finite stream ending well before the recording end is a failed
+      // playback, not a natural end: say so and offer a retry.
+      if (Number.isFinite(current.startMs) && Number.isFinite(current.endMs)) {
+        const positionMs = current.startMs + video.currentTime * 1_000;
+        if (positionMs < current.endMs - 2_000) {
+          setEarlyEnded(true);
+          reportClientEvent({
+            type: 'player.error',
+            ...(current.transport ? { transport: current.transport } : {}),
+            message: 'Playback ended before the recording finished.',
+            data: {
+              positionMs: Math.round(positionMs),
+              recordingEndMs: Math.round(current.endMs),
+            },
+          });
+        }
+      }
+      current.onEnded();
+    };
     const handleReady = () => {
       sessionReady = true;
       const {
@@ -122,6 +200,22 @@ export function PlaybackPlayer({
               : 'Pick a day with a dot in the calendar, then choose a segment on the timeline.'}
           </p>
         </div>
+      ) : earlyEnded ? (
+        <div className="playback-overlay">
+          <p className="tile-overlay-title">Playback unavailable</p>
+          <p className="muted small">This recording stopped before it finished.</p>
+          <button
+            type="button"
+            className="button primary"
+            onClick={() => {
+              setEarlyEnded(false);
+              if (onRetryPlayback) onRetryPlayback();
+              else player.retry();
+            }}
+          >
+            Retry
+          </button>
+        </div>
       ) : player.state !== 'playing' ? (
         <div className="playback-overlay">
           {player.state === 'connecting' ? (
@@ -131,8 +225,21 @@ export function PlaybackPlayer({
               <p className="muted small">
                 {player.retryIn
                   ? `Retrying in ${Math.ceil(player.retryIn / 1_000)} s`
-                  : 'This can take a few seconds on the NVR.'}
+                  : player.connectStartedAt !== null
+                    ? formatElapsed(player.connectStartedAt, elapsedNow)
+                    : 'Opening…'}
               </p>
+              <button
+                type="button"
+                className="button subtle"
+                aria-label="Cancel opening recording"
+                onClick={() => {
+                  player.cancel();
+                  onCancel?.();
+                }}
+              >
+                Cancel
+              </button>
             </>
           ) : player.state === 'error' ? (
             <>

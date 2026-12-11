@@ -39,6 +39,12 @@ export const TOAST_TIMEOUT_MS = 5_000;
 
 export const STREAM_CLOSING_TOAST_ID = 'stream-closing';
 export const STREAM_CLOSING_MESSAGE = 'Waiting for stream to close…';
+export const STREAM_CLOSED_MESSAGE = 'Stream closed.';
+
+/** Maximum ordinary toasts kept on screen; the oldest info toast drops first. */
+const MAX_TOASTS = 3;
+/** Identical ordinary notifications inside this window collapse to one. */
+const DEDUPE_WINDOW_MS = 1_000;
 
 const ToastContext = createContext<ToastContextValue | null>(null);
 
@@ -65,8 +71,13 @@ export function useToast(): ToastContextValue {
  */
 export function ToastProvider({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const toastsRef = useRef<ToastItem[]>([]);
+  toastsRef.current = toasts;
   const timersRef = useRef(new Map<string, number>());
   const nextIdRef = useRef(0);
+  const lastNotifyRef = useRef<{ message: string; tone: ToastTone; at: number; id: string } | null>(
+    null,
+  );
   const streamCloseCountRef = useRef(0);
   const streamCloseStartedAtRef = useRef<number | null>(null);
   const streamCloseTimerRef = useRef<number | undefined>(undefined);
@@ -101,21 +112,52 @@ export function ToastProvider({ children }: { children: ReactNode }) {
 
   const notify = useCallback(
     (message: string, tone: ToastTone = 'info', options: NotifyOptions = {}): string => {
+      const persistent = options.persistent ?? false;
+      // Collapse an identical ordinary notification repeated right away
+      // (for example a wall of tiles reporting the same failure).
+      if (!options.id && !persistent) {
+        const last = lastNotifyRef.current;
+        if (
+          last &&
+          last.message === message &&
+          last.tone === tone &&
+          Date.now() - last.at <= DEDUPE_WINDOW_MS &&
+          toastsRef.current.some((toast) => toast.id === last.id)
+        ) {
+          last.at = Date.now();
+          clearTimer(last.id);
+          const timer = window.setTimeout(() => dismiss(last.id), TOAST_TIMEOUT_MS);
+          timersRef.current.set(last.id, timer);
+          return last.id;
+        }
+      }
       nextIdRef.current += 1;
       const id = options.id ?? `toast-${nextIdRef.current}`;
-      const persistent = options.persistent ?? false;
+      if (!options.id) lastNotifyRef.current = { message, tone, at: Date.now(), id };
       clearTimer(id);
       if (!persistent) {
         const timer = window.setTimeout(() => dismiss(id), TOAST_TIMEOUT_MS);
         timersRef.current.set(id, timer);
       }
-      setToasts((current) => {
-        const existing = current.find((toast) => toast.id === id);
-        if (!existing) return [...current, { id, message, tone, persistent }];
-        return current.map((toast) =>
-          toast.id === id ? { ...toast, message, tone, persistent } : toast,
+      const current = toastsRef.current;
+      const existing = current.find((toast) => toast.id === id);
+      let next = existing
+        ? current.map((toast) =>
+            toast.id === id ? { ...toast, message, tone, persistent } : toast,
+          )
+        : [...current, { id, message, tone, persistent }];
+      // Cap the stack: drop the oldest ordinary info toast first. Errors
+      // and the persistent stream-closing toast are never dropped here.
+      while (next.length > MAX_TOASTS) {
+        const dropIndex = next.findIndex(
+          (toast) => toast.tone === 'info' && !toast.persistent && toast.id !== id,
         );
-      });
+        if (dropIndex < 0) break;
+        clearTimer(next[dropIndex]!.id);
+        next = next.filter((_, index) => index !== dropIndex);
+      }
+      toastsRef.current = next;
+      setToasts(next);
       return id;
     },
     [clearTimer, dismiss],
@@ -140,19 +182,27 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       dismiss(STREAM_CLOSING_TOAST_ID);
       return;
     }
-    // Confirmed closed, but hold the toast until the minimum display has
-    // elapsed so an instant close is still seen; a slow close simply
-    // holds it until now.
+    // Confirmed closed. If the minimum display already elapsed, dismiss
+    // now; otherwise hold the tail showing the outcome instead of the
+    // stale "waiting" message.
     const remainingMs = TOAST_TIMEOUT_MS - (Date.now() - startedAt);
     if (remainingMs <= 0) {
       dismiss(STREAM_CLOSING_TOAST_ID);
       return;
     }
+    clearStreamCloseTimer();
+    setToasts((current) =>
+      current.map((toast) =>
+        toast.id === STREAM_CLOSING_TOAST_ID
+          ? { ...toast, message: STREAM_CLOSED_MESSAGE, persistent: false }
+          : toast,
+      ),
+    );
     streamCloseTimerRef.current = window.setTimeout(() => {
       streamCloseTimerRef.current = undefined;
       dismiss(STREAM_CLOSING_TOAST_ID);
     }, remainingMs);
-  }, [dismiss]);
+  }, [clearStreamCloseTimer, dismiss]);
 
   useEffect(() => {
     const timers = timersRef.current;
@@ -175,15 +225,15 @@ export function ToastProvider({ children }: { children: ReactNode }) {
             <div
               key={toast.id}
               className={`toast toast-${toast.tone}`}
-              role="status"
-              aria-live="polite"
+              role={toast.tone === 'error' ? 'alert' : 'status'}
+              aria-live={toast.tone === 'error' ? 'assertive' : 'polite'}
             >
               <span>{toast.message}</span>
               <button
                 type="button"
                 className="toast-dismiss"
                 onClick={() => dismiss(toast.id)}
-                aria-label="Dismiss notification"
+                aria-label={`Dismiss notification: ${toast.message}`}
               >
                 Dismiss
               </button>

@@ -28,6 +28,38 @@ const FRAME_MS = 40;
 const FRAME_STEP_MS = 1_000;
 const MAX_SNAPSHOT_WINDOW_MS = 5_000;
 const LATEST_SEARCH_MONTHS = 12;
+/** Media kept on both sides of a local-seek target so rendering has room. */
+export const LOCAL_SEEK_MARGIN_SECONDS = 0.5;
+
+export interface BufferedRangeLike {
+  start: number;
+  end: number;
+}
+
+/**
+ * Resolve a local seek target against the buffered ranges. Returns the
+ * target time when it sits inside one range with the margin kept on both
+ * edges (the tail margin mirrors the existing 0.5 s guard); otherwise null,
+ * and the caller falls back to restarting the session.
+ */
+export function localSeekTargetInBuffer(
+  ranges: readonly BufferedRangeLike[],
+  targetTime: number,
+  marginSeconds: number = LOCAL_SEEK_MARGIN_SECONDS,
+): number | null {
+  if (!Number.isFinite(targetTime) || targetTime < 0) return null;
+  for (const range of ranges) {
+    if (
+      Number.isFinite(range.start) &&
+      Number.isFinite(range.end) &&
+      targetTime >= range.start + marginSeconds &&
+      targetTime <= range.end - marginSeconds
+    ) {
+      return targetTime;
+    }
+  }
+  return null;
+}
 
 /** Selection, device-clock bootstrap, media session, and notices for playback. */
 export function usePlaybackController() {
@@ -44,6 +76,8 @@ export function usePlaybackController() {
   const [selected, setSelected] = useState<RecordingItem | null>(null);
   const [positionMs, setPositionMs] = useState<number | null>(null);
   const [playing, setPlaying] = useState(false);
+  const [playerConnecting, setPlayerConnecting] = useState(false);
+  const startAtGenerationRef = useRef(0);
   const [rate, setRate] = useState(1);
   const [snapshotBusy, setSnapshotBusy] = useState(false);
   const { notify } = useToast();
@@ -97,6 +131,7 @@ export function usePlaybackController() {
 
   const startAt = useCallback(
     async (recording: RecordingItem, atMs: number, autoplay: boolean) => {
+      const generation = ++startAtGenerationRef.current;
       const start = clamp(atMs, Date.parse(recording.start), Date.parse(recording.end) - FRAME_MS);
       setSelected(recording);
       setPositionMs(start);
@@ -105,6 +140,7 @@ export function usePlaybackController() {
         recording,
         new Date(start).toISOString().replace(/\.\d{3}Z$/, 'Z'),
       );
+      if (generation !== startAtGenerationRef.current) return;
       // A refused or failed start must not leave the controls claiming playback.
       if (!session) setPlaying(false);
     },
@@ -234,27 +270,33 @@ export function usePlaybackController() {
     const video = videoRef.current;
     const sess = playback.session;
     if (!video || !sess || !selected) return false;
+    if (video.readyState === 0 || video.seeking || video.ended) return false;
     if (recording.playbackUri !== selected.playbackUri) return false;
     const sessionStartMs = Date.parse(sess.start);
     if (!Number.isFinite(sessionStartMs)) return false;
     const targetTime = (targetMs - sessionStartMs) / 1_000;
-    if (targetTime < 0) return false;
-    const buffered = video.buffered;
-    for (let i = 0; i < buffered.length; i += 1) {
-      const start = buffered.start(i);
-      const end = buffered.end(i);
-      // Keep a small tail after the target so playback/rendering has media
-      // to work with; targets at the very edge fall back to a restart.
-      if (targetTime >= start && targetTime <= end - 0.5) {
-        video.currentTime = targetTime;
-        setPositionMs(targetMs);
-        return true;
-      }
+    let ranges: BufferedRangeLike[];
+    try {
+      const buffered = video.buffered;
+      ranges = Array.from({ length: buffered.length }, (_, index) => ({
+        start: buffered.start(index),
+        end: buffered.end(index),
+      }));
+    } catch {
+      return false;
     }
-    return false;
+    if (localSeekTargetInBuffer(ranges, targetTime) === null) return false;
+    try {
+      video.currentTime = targetTime;
+    } catch {
+      return false;
+    }
+    setPositionMs(targetMs);
+    return true;
   };
 
   const handleSeek = (atMs: number) => {
+    if (playback.busy || playerConnecting) return;
     // Drag across the day, not just inside the selected segment: start the
     // recording that covers the released time (or the nearest earlier one).
     const target = segmentAt(recordingList, atMs);
@@ -268,6 +310,7 @@ export function usePlaybackController() {
   };
 
   const handleTogglePlay = () => {
+    if (playback.busy || playerConnecting) return;
     if (!selected) return;
     if (!playback.session) {
       void startAt(selected, positionMs ?? selectedStartMs, true);
@@ -277,6 +320,7 @@ export function usePlaybackController() {
   };
 
   const handleStep = (direction: -1 | 1) => {
+    if (playback.busy || playerConnecting) return;
     if (!selected || positionMs === null) return;
     const target = clamp(
       positionMs + direction * FRAME_STEP_MS,
@@ -289,6 +333,7 @@ export function usePlaybackController() {
   };
 
   const handleSkip = (seconds: number) => {
+    if (playback.busy || playerConnecting) return;
     if (!selected || positionMs === null) return;
     const at = positionMs + seconds * 1_000;
     // A skip may cross into the next or previous recording; start whichever
@@ -300,6 +345,18 @@ export function usePlaybackController() {
     if (target === selected && Math.abs(clamped - positionMs) < 500) return;
     if (tryLocalSeek(target, clamped)) return;
     void startAt(target, at, playing);
+  };
+
+  /** Cancel a connecting attempt: the player aborts its fetch, this stops the session. */
+  const handleCancelPlayback = () => {
+    setPlaying(false);
+    void playback.stop();
+  };
+
+  /** Reopen the selected recording at the current position, playing. */
+  const handleRetryPlayback = () => {
+    if (!selected) return;
+    void startAt(selected, positionMs ?? selectedStartMs, true);
   };
 
   const handleTime = useCallback(
@@ -526,6 +583,10 @@ export function usePlaybackController() {
     latestSearchMonths: LATEST_SEARCH_MONTHS,
     setRate,
     setPlaying,
+    playerConnecting,
+    setPlayerConnecting,
+    handleCancelPlayback,
+    handleRetryPlayback,
     stopPlayback: playback.stop,
     handleSelectDay,
     handleSelectRecording,

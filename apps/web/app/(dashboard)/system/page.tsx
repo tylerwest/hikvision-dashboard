@@ -7,10 +7,11 @@ import { StatCard } from '@/components/system/stat-card';
 import { WarningBanner } from '@/components/system/warning-banner';
 import { useSystemInfo, useWarnings } from '@/hooks/use-system';
 import { apiFetch } from '@/lib/api';
-import { queryFreshness, useHealth } from '@/lib/query';
+import { queryFreshness, useHealth, useSession } from '@/lib/query';
 import { formatFreeSpace, formatUptime } from '@/lib/system';
 
 export default function SystemPage() {
+  const session = useSession();
   const health = useHealth();
   const info = useSystemInfo();
   const warnings = useWarnings();
@@ -24,14 +25,21 @@ export default function SystemPage() {
     setDiagnosticsBusy(true);
     setDiagnosticsError(null);
     try {
-      const diagnostics = await apiFetch<unknown>('/api/system/diagnostics');
+      const csrfToken = session.data?.csrfToken;
+      const diagnostics = await apiFetch<unknown>('/api/system/diagnostics', {
+        method: 'POST',
+        body: JSON.stringify({ deviceLogs: true }),
+        ...(csrfToken ? { csrfToken } : {}),
+      });
       const blob = new Blob([JSON.stringify(diagnostics, null, 2)], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;
       link.download = `diagnostics-${new Date().toISOString().replace(/[-:]/g, '').slice(0, 15)}.json`;
+      document.body.appendChild(link);
       link.click();
-      URL.revokeObjectURL(url);
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
     } catch {
       setDiagnosticsError('Diagnostics download failed. Try again.');
     } finally {

@@ -29,32 +29,51 @@ export function usePlayback(csrfToken: string | undefined): UsePlaybackResult {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const activeRef = useRef<string | null>(null);
+  const generationRef = useRef(0);
   const csrfRef = useRef(csrfToken);
   csrfRef.current = csrfToken;
   const { notify, beginStreamClose, endStreamClose } = useToast();
   const toastRef = useRef({ notify, beginStreamClose, endStreamClose });
   toastRef.current = { notify, beginStreamClose, endStreamClose };
 
-  const stopActive = useCallback(async () => {
-    const stream = activeRef.current;
-    activeRef.current = null;
-    setSession(null);
-    if (!stream) return;
-    // The closing toast stays until the API confirms the session is gone.
-    beginStreamClose();
-    let closed = false;
+  const stopActive = useCallback(
+    async (options: { superseded?: boolean } = {}) => {
+      const stream = activeRef.current;
+      if (activeRef.current === stream) activeRef.current = null;
+      setSession((current) => (current?.stream === stream ? null : current));
+      if (!stream) return;
+      // A start() replacing this session is mid-flight user intent, not an
+      // exit: suppress the closing toast episode for superseded stops.
+      const silent = Boolean(options.superseded);
+      if (!silent) beginStreamClose();
+      let closed = false;
+      try {
+        await apiFetch<void>(`/api/playback/${encodeURIComponent(stream)}`, {
+          method: 'DELETE',
+          ...(csrfRef.current ? { csrfToken: csrfRef.current } : {}),
+        });
+        closed = true;
+      } catch {
+        // The source may already be gone; a failed teardown must not block a seek.
+      }
+      if (!silent) {
+        endStreamClose();
+        if (!closed) notify("Couldn't close the playback stream.", 'error');
+      }
+    },
+    [beginStreamClose, endStreamClose, notify],
+  );
+
+  const closeStreamSilently = useCallback(async (stream: string) => {
     try {
       await apiFetch<void>(`/api/playback/${encodeURIComponent(stream)}`, {
         method: 'DELETE',
         ...(csrfRef.current ? { csrfToken: csrfRef.current } : {}),
       });
-      closed = true;
     } catch {
-      // The source may already be gone; a failed teardown must not block a seek.
+      // Best effort: a superseded start must not leave its stream orphaned.
     }
-    endStreamClose();
-    if (!closed) notify('Playback stream did not close.', 'error');
-  }, [beginStreamClose, endStreamClose, notify]);
+  }, []);
 
   const start = useCallback(
     async (recording: RecordingItem, startIso?: string): Promise<PlaybackSession | null> => {
@@ -63,10 +82,16 @@ export function usePlayback(csrfToken: string | undefined): UsePlaybackResult {
         return null;
       }
 
+      // Serialize rapid starts: each new start supersedes the previous one,
+      // whose late completion is ignored (and its stream closed) instead of
+      // orphaning a device-side session.
+      const generation = ++generationRef.current;
+      const isCurrent = () => generation === generationRef.current;
       setBusy(true);
       setError(null);
       try {
-        await stopActive();
+        await stopActive({ superseded: true });
+        if (!isCurrent()) return null;
         const start = startIso ?? recording.start;
         const end = recording.end;
         if (Date.parse(start) >= Date.parse(end)) {
@@ -85,20 +110,25 @@ export function usePlayback(csrfToken: string | undefined): UsePlaybackResult {
             playbackUri: recording.playbackUri,
           }),
         });
+        if (!isCurrent()) {
+          await closeStreamSilently(next.stream);
+          return null;
+        }
         activeRef.current = next.stream;
         setSession(next);
         return next;
       } catch (cause) {
-        setError(messageOf(cause));
+        if (isCurrent()) setError(messageOf(cause));
         return null;
       } finally {
-        setBusy(false);
+        if (isCurrent()) setBusy(false);
       }
     },
-    [csrfToken, stopActive],
+    [csrfToken, stopActive, closeStreamSilently],
   );
 
   const stop = useCallback(async () => {
+    generationRef.current += 1;
     setBusy(true);
     try {
       await stopActive();
@@ -109,6 +139,7 @@ export function usePlayback(csrfToken: string | undefined): UsePlaybackResult {
 
   useEffect(() => {
     return () => {
+      generationRef.current += 1;
       const stream = activeRef.current;
       activeRef.current = null;
       if (!stream) return;
@@ -124,7 +155,7 @@ export function usePlayback(csrfToken: string | undefined): UsePlaybackResult {
         () => end(),
         () => {
           end();
-          report('Playback stream did not close.', 'error');
+          report("Couldn't close the playback stream.", 'error');
         },
       );
     };

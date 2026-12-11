@@ -128,12 +128,57 @@ async function clickTimeline(page: Page, iso: string) {
   await track.click({ position: { x: box.width * dayRatio(iso), y: box.height / 2 } });
 }
 
+/** Replace the video element's buffered ranges with a fixed stub. */
+async function stubBuffered(page: Page, ranges: Array<[number, number]>) {
+  await page.evaluate((stubRanges) => {
+    const video = document.querySelector('.playback-video') as HTMLVideoElement | null;
+    if (!video) throw new Error('playback video is not on the page');
+    Object.defineProperty(video, 'buffered', {
+      configurable: true,
+      value: {
+        length: stubRanges.length,
+        start: (index: number) => stubRanges[index]![0],
+        end: (index: number) => stubRanges[index]![1],
+      },
+    });
+    // The mocked source is a canvas stream; give the element a writable
+    // playhead and a settled state so the local-seek path can run on it.
+    let playhead = video.currentTime;
+    Object.defineProperty(video, 'currentTime', {
+      configurable: true,
+      get: () => playhead,
+      set: (value: number) => {
+        playhead = value;
+      },
+    });
+    Object.defineProperty(video, 'readyState', { configurable: true, get: () => 4 });
+    Object.defineProperty(video, 'seeking', { configurable: true, get: () => false });
+    Object.defineProperty(video, 'ended', { configurable: true, get: () => false });
+  }, ranges);
+}
+
+/** Open the newest segment on the device day, then pause near its start. */
+async function openPausedAtSegmentStart(page: Page) {
+  await page.goto('/playback');
+  await waitForDeviceDay(page);
+  await page.locator('.transport-play').click();
+  await expect(page.locator('.transport-play')).toHaveAttribute('aria-label', 'Pause');
+  await page.locator('.transport-play').click();
+  await expect(page.locator('.transport-play')).toHaveAttribute('aria-label', 'Play');
+}
+
 async function installMockEnvironment(
   page: Page,
   items: Array<Record<string, unknown>> = [SEGMENT, SECOND_SEGMENT, NEIGHBOUR_SEGMENT],
-  options: { thumbnailMiss?: boolean; playbackDeleteGate?: () => Promise<void> } = {},
+  options: {
+    thumbnailMiss?: boolean;
+    playbackDeleteGate?: () => Promise<void>;
+    mediaFailure?: boolean;
+    mediaGate?: () => Promise<void>;
+  } = {},
 ) {
   const playbackRequests: string[] = [];
+  let mediaAttempts = 0;
   let exportPolls = 0;
 
   await page.addInitScript(() => {
@@ -254,6 +299,9 @@ async function installMockEnvironment(
           start: SEGMENT.start,
           end: SEGMENT.end,
           createdAt: '2026-11-30T18:00:00.000Z',
+          ...(options.mediaFailure || options.mediaGate
+            ? { mediaPath: '/media/recorded.mp4' }
+            : {}),
         }),
       });
     }
@@ -270,6 +318,11 @@ async function installMockEnvironment(
       body: 'v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\n',
     }),
   );
+  await page.route('**/media/recorded.mp4', async (route) => {
+    mediaAttempts += 1;
+    await options.mediaGate?.();
+    return route.fulfill({ status: 500, body: '' });
+  });
   await page.route('**/api/recordings/snapshot*', (route) =>
     route.fulfill({
       status: 200,
@@ -345,7 +398,7 @@ async function installMockEnvironment(
     }),
   );
 
-  return { playbackRequests };
+  return { playbackRequests, mediaAttempts: () => mediaAttempts };
 }
 
 test.describe('Playback UI (mocked device)', () => {
@@ -817,14 +870,15 @@ test.describe('Playback UI (mocked device)', () => {
     await expect(page.locator('.transport-play')).toHaveAttribute('aria-label', 'Pause');
 
     const closingToast = page.getByText('Waiting for stream to close…');
+    const closedToast = page.getByText('Stream closed.');
 
     // Playback navigation (day change) stops the open stream first. The
-    // DELETE confirms almost immediately here, but the toast must still be
-    // on screen a second later, then clear once its minimum display ends.
+    // DELETE confirms almost immediately here: the toast switches to its
+    // confirmed message for the minimum-display tail, then clears.
     await page.getByRole('gridcell', { name: /11.*has recordings/ }).click();
     await page.waitForTimeout(1_000);
-    await expect(closingToast).toBeVisible();
-    await expect(closingToast).toBeHidden();
+    await expect(closedToast).toBeVisible();
+    await expect(closedToast).toBeHidden();
 
     // Reopen, then leave for Live with the DELETE held open: the toast
     // started by the playback unmount cleanup shows on the destination
@@ -843,5 +897,128 @@ test.describe('Playback UI (mocked device)', () => {
     await expect(closingToast).toBeVisible();
     releaseClose();
     await expect(closingToast).toBeHidden();
+  });
+
+  test('seeks locally inside the buffered range without restarting', async ({ page }) => {
+    const { playbackRequests } = await installMockEnvironment(page);
+    await openPausedAtSegmentStart(page);
+    await expect.poll(() => playbackRequests.length).toBe(1);
+
+    await stubBuffered(page, [[0, 600]]);
+    const clockBefore = await page.locator('.transport-clock').textContent();
+    await page.getByRole('button', { name: 'Forward 10 seconds' }).click();
+
+    // The clock jumps locally; no new playback session is opened.
+    await expect(page.locator('.transport-clock')).not.toHaveText(clockBefore ?? '');
+    await page.waitForTimeout(600);
+    await expect.poll(() => playbackRequests.length).toBe(1);
+  });
+
+  test('restarts the session when the seek target is outside the buffer', async ({ page }) => {
+    const { playbackRequests } = await installMockEnvironment(page);
+    await openPausedAtSegmentStart(page);
+    await expect.poll(() => playbackRequests.length).toBe(1);
+
+    await stubBuffered(page, [[0, 5]]);
+    await page.getByRole('button', { name: 'Forward 10 seconds' }).click();
+    await expect.poll(() => playbackRequests.length).toBe(2);
+  });
+
+  test('restarts when the target is within the buffered-range tail margin', async ({ page }) => {
+    const { playbackRequests } = await installMockEnvironment(page);
+    await openPausedAtSegmentStart(page);
+    await expect.poll(() => playbackRequests.length).toBe(1);
+
+    // The target (~10 s in) is inside [0, 10.2] but within 0.5 s of its end.
+    await stubBuffered(page, [[0, 10.2]]);
+    await page.getByRole('button', { name: 'Forward 10 seconds' }).click();
+    await expect.poll(() => playbackRequests.length).toBe(2);
+  });
+
+  test('restarts when the target is within the buffered-range head margin', async ({ page }) => {
+    const { playbackRequests } = await installMockEnvironment(page);
+    await openPausedAtSegmentStart(page);
+    await expect.poll(() => playbackRequests.length).toBe(1);
+
+    // The target (~10 s in) precedes the range start plus its 0.5 s margin.
+    await stubBuffered(page, [[11.8, 600]]);
+    await page.getByRole('button', { name: 'Forward 10 seconds' }).click();
+    await expect.poll(() => playbackRequests.length).toBe(2);
+  });
+
+  test('seeks locally in a later buffered range', async ({ page }) => {
+    const { playbackRequests } = await installMockEnvironment(page);
+    await openPausedAtSegmentStart(page);
+    await expect.poll(() => playbackRequests.length).toBe(1);
+
+    await stubBuffered(page, [
+      [0, 5],
+      [8, 600],
+    ]);
+    const clockBefore = await page.locator('.transport-clock').textContent();
+    await page.getByRole('button', { name: 'Forward 10 seconds' }).click();
+
+    await expect(page.locator('.transport-clock')).not.toHaveText(clockBefore ?? '');
+    await page.waitForTimeout(600);
+    await expect.poll(() => playbackRequests.length).toBe(1);
+  });
+
+  test('does not show the stream-closing toast for a seek replacement', async ({ page }) => {
+    const { playbackRequests } = await installMockEnvironment(page);
+    await page.goto('/playback');
+    await waitForDeviceDay(page);
+    await page.locator('.transport-play').click();
+    await expect.poll(() => playbackRequests.length).toBe(1);
+
+    // Skipping restarts the session: the old stream's stop is superseded,
+    // so no "waiting for stream to close" episode is shown for it.
+    await page.getByRole('button', { name: 'Forward 10 seconds' }).click();
+    await expect.poll(() => playbackRequests.length).toBe(2);
+    await page.waitForTimeout(800);
+    await expect(page.getByText('Waiting for stream to close…')).toHaveCount(0);
+  });
+
+  test('recorded failure after one attempt offers a manual retry only', async ({ page }) => {
+    const { mediaAttempts } = await installMockEnvironment(page, undefined, {
+      mediaFailure: true,
+    });
+    await page.goto('/playback');
+    await waitForDeviceDay(page);
+    await page.locator('.transport-play').click();
+
+    await expect(page.locator('.playback-overlay')).toContainText('Playback unavailable');
+    await expect.poll(() => mediaAttempts()).toBe(1);
+    // No automatic reconnect loop: the attempt count stays at one well past
+    // the first live backoff delays.
+    await page.waitForTimeout(2_500);
+    await expect.poll(() => mediaAttempts()).toBe(1);
+
+    await page.getByRole('button', { name: 'Retry', exact: true }).click();
+    await expect.poll(() => mediaAttempts()).toBe(2);
+    await expect(page.locator('.playback-overlay')).toContainText('Playback unavailable');
+  });
+
+  test('cancel stops a connecting recorded attempt', async ({ page }) => {
+    let releaseMedia: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      releaseMedia = resolve;
+    });
+    const { mediaAttempts } = await installMockEnvironment(page, undefined, {
+      mediaGate: () => gate,
+    });
+    await page.goto('/playback');
+    await waitForDeviceDay(page);
+    await page.locator('.transport-play').click();
+
+    const cancel = page.getByRole('button', { name: 'Cancel opening recording' });
+    await expect(cancel).toBeVisible();
+    await expect(page.locator('.playback-overlay')).toContainText('Opening recording…');
+    await page.waitForTimeout(1_200);
+    await expect(page.locator('.playback-overlay')).toContainText(/\d{2}:\d{2}/);
+
+    await cancel.click();
+    await expect(page.locator('.playback-overlay')).toContainText('Ready to play');
+    await expect.poll(() => mediaAttempts()).toBe(1);
+    releaseMedia();
   });
 });

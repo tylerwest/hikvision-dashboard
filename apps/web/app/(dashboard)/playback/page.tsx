@@ -180,10 +180,14 @@ function PlaybackPageInner() {
               hasSelection={Boolean(playback.selected)}
               playing={playback.playing}
               rate={playback.rate}
+              recordingEndMs={playback.selectedEndMs || undefined}
               onTime={playback.handleTime}
               onEnded={() => playback.setPlaying(false)}
               onError={(message) => notify(message, 'error')}
               onAutoplayBlocked={() => playback.setPlaying(false)}
+              onCancel={playback.handleCancelPlayback}
+              onRetryPlayback={playback.handleRetryPlayback}
+              onConnectingChange={playback.setPlayerConnecting}
             />
 
             <TransportControls
@@ -192,7 +196,12 @@ function PlaybackPageInner() {
               positionMs={playback.positionMs}
               recordingStartMs={playback.selectedStartMs}
               recordingEndMs={playback.selectedEndMs}
-              disabled={!playback.selected || !streams.data}
+              disabled={
+                !playback.selected ||
+                !streams.data ||
+                playback.playerConnecting ||
+                playback.playback.busy
+              }
               onTogglePlay={playback.handleTogglePlay}
               onStep={playback.handleStep}
               onRate={playback.setRate}
@@ -209,6 +218,7 @@ function PlaybackPageInner() {
             positionMs={playback.positionMs}
             selectedUri={playback.selected?.playbackUri ?? null}
             onSeek={playback.handleSeek}
+            disabled={playback.playerConnecting || playback.playback.busy}
           />
 
           {exportJob.job ? <ExportPanel job={exportJob.job} onReset={exportJob.reset} /> : null}

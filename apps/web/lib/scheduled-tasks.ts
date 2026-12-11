@@ -47,7 +47,6 @@ export interface ScheduledTasksDocument {
     reason: 'opening' | 'silent' | 'no-frames' | null;
     detail: string | null;
   };
-  recordedActive: boolean;
   /** True when the operator paused previews from this page. */
   held: boolean;
   retentionDays: number;

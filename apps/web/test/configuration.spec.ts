@@ -227,7 +227,7 @@ test.describe('system configuration', () => {
       return route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify({ ok: true, rebooting: true }),
+        body: JSON.stringify({ ok: true, rebooting: true, confirmed: true }),
       });
     });
     await page.route('**/api/config', (route) =>
@@ -248,5 +248,145 @@ test.describe('system configuration', () => {
     await page.getByRole('button', { name: 'Restart device now' }).click();
     await expect(page.getByText('Device is restarting.')).toBeVisible();
     expect(rebootCalls).toBe(1);
+  });
+
+  test('waits for the device to come back after an unconfirmed restart', async ({
+    page,
+    context,
+  }) => {
+    let rebooted = false;
+    await context.addCookies([{ name: 'sid', value: 'test-session', url: WEB_URL }]);
+
+    await page.route('**/api/setup', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: '{"required":false}' }),
+    );
+    await page.route('**/api/session', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          user: { name: 'admin' },
+          csrfToken: 'test-csrf',
+          expiresAt: '2026-12-05T12:00:00.000Z',
+        }),
+      }),
+    );
+    await page.route('**/api/health', (route) => {
+      const device = rebooted
+        ? { model: 'TEST-NVR-MODEL', firmware: 'TEST-FIRMWARE', deviceType: 'IPC' }
+        : null;
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          degraded: !rebooted,
+          checkedAt: '2026-12-04T12:00:00.000Z',
+          accountLock: null,
+          device,
+          clock: null,
+          storage: null,
+          channels: [],
+          media: { reachable: rebooted, checkedAt: '2026-12-04T12:00:00.000Z' },
+          warnings: [],
+        }),
+      });
+    });
+    await page.route('**/api/system/reboot', (route) => {
+      rebooted = true;
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          ok: true,
+          rebooting: true,
+          confirmed: false,
+          connectionDropped: true,
+        }),
+      });
+    });
+    await page.route('**/api/config', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(CONFIG_DOC),
+      }),
+    );
+
+    await page.goto('/system/configuration');
+    await page.getByRole('button', { name: 'Restart device', exact: true }).click();
+    await page.getByRole('button', { name: 'Restart device now' }).click();
+
+    await expect(
+      page.getByText('Restart requested — waiting for the device to come back.'),
+    ).toBeVisible();
+    // The panel polls health every 5 s; the device answers on the next poll.
+    await expect(page.getByText('Device is back.')).toBeVisible({ timeout: 20_000 });
+  });
+
+  test('reboot confirmation focuses confirm, Escape cancels, focus returns', async ({
+    page,
+    context,
+  }) => {
+    let rebootCalls = 0;
+    await context.addCookies([{ name: 'sid', value: 'test-session', url: WEB_URL }]);
+
+    await page.route('**/api/setup', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: '{"required":false}' }),
+    );
+    await page.route('**/api/session', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          user: { name: 'admin' },
+          csrfToken: 'test-csrf',
+          expiresAt: '2026-12-05T12:00:00.000Z',
+        }),
+      }),
+    );
+    await page.route('**/api/health', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          degraded: false,
+          checkedAt: '2026-12-04T12:00:00.000Z',
+          accountLock: null,
+          device: null,
+          clock: null,
+          storage: null,
+          channels: [],
+          media: { reachable: true, checkedAt: '2026-12-04T12:00:00.000Z' },
+          warnings: [],
+        }),
+      }),
+    );
+    await page.route('**/api/system/reboot', (route) => {
+      rebootCalls += 1;
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ ok: true, rebooting: true, confirmed: true }),
+      });
+    });
+    await page.route('**/api/config', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(CONFIG_DOC),
+      }),
+    );
+
+    await page.goto('/system/configuration');
+    const trigger = page.getByRole('button', { name: 'Restart device', exact: true });
+    await trigger.click();
+
+    const confirm = page.getByRole('button', { name: 'Restart device now' });
+    await expect(confirm).toBeFocused();
+
+    await page.keyboard.press('Escape');
+    await expect(page.getByRole('alertdialog')).toHaveCount(0);
+    await expect(trigger).toBeFocused();
+    expect(rebootCalls).toBe(0);
   });
 });
