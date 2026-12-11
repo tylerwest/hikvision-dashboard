@@ -179,6 +179,14 @@ export class LiveStreamsService {
     const channels = await this.channels.list();
     const desired = desiredStreams(channels, this.config);
     this.desiredEmpty = Object.keys(desired).length === 0;
+    this.logger?.debug(
+      {
+        channels: channels.length,
+        online: channels.filter((channel) => channel.online).length,
+        desiredStreams: Object.keys(desired).length,
+      },
+      'live sync desired state',
+    );
     return this.go2rtc.syncStreams(desired);
   }
 }

@@ -32,6 +32,22 @@ async function main(): Promise<void> {
 
   await app.listen({ host: '0.0.0.0', port: resolved.config.PORT });
 
+  app.log.info(
+    {
+      mode: 'configured',
+      port: resolved.config.PORT,
+      logLevel: resolved.config.LOG_LEVEL,
+      healthPollSeconds: resolved.config.HEALTH_POLL_SECONDS,
+      node: process.version,
+      nvrHost: resolved.config.NVR_HOST,
+      nvrHttpPort: resolved.config.NVR_HTTP_PORT,
+      nvrRtspPort: resolved.config.NVR_RTSP_PORT,
+      go2rtcUrl: resolved.config.GO2RTC_URL,
+      ffmpegPath: resolved.config.FFMPEG_PATH,
+    },
+    'runtime configuration',
+  );
+
   if (resolved.seededFromEnv) {
     app.log.warn(
       { configPath: base.CONFIG_PATH },

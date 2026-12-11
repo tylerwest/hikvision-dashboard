@@ -12,6 +12,7 @@ import {
   type TileState,
   type Transport,
 } from '../lib/streams';
+import { reportClientEvent } from '../lib/client-events';
 import { PlayerError, type PlaybackHandle } from './player-types';
 import { useHls } from './use-hls';
 import { useMse } from './use-mse';
@@ -145,6 +146,18 @@ export function useLivePlayer({
           return;
         }
         if (Date.now() - lastProgressAt >= STALL_LIMIT_MS) {
+          reportClientEvent({
+            type: 'player.stall',
+            ...(preferredRef.current ? { transport: preferredRef.current } : {}),
+            message: 'Live stream stalled.',
+            data: {
+              readyState: video.readyState,
+              networkState: video.networkState,
+              paused: video.paused,
+              currentTime: Math.round(video.currentTime * 10) / 10,
+              attempts: retryCount,
+            },
+          });
           scheduleRetry('Live stream stalled.');
         }
       }, STALL_CHECK_MS);
@@ -195,6 +208,7 @@ export function useLivePlayer({
         const controller = new AbortController();
         currentController = controller;
         attempting = true;
+        const attemptStartedAt = Date.now();
         let timeout: number | undefined;
 
         try {
@@ -214,6 +228,12 @@ export function useLivePlayer({
               finite: Boolean(directMseUrl),
               onError: (error) => {
                 if (cancelled || attempting) return;
+                reportClientEvent({
+                  type: 'player.error',
+                  transport: candidate,
+                  message: error.message,
+                  data: { attempts: retryCount },
+                });
                 scheduleRetry(error.message);
               },
             }).then(
@@ -242,6 +262,13 @@ export function useLivePlayer({
           }
 
           handle = result;
+          reportClientEvent({
+            type: 'player.transport',
+            transport: candidate,
+            message: 'playing',
+            durationMs: Date.now() - attemptStartedAt,
+            data: { attempts: retryCount },
+          });
           if (!directMseUrl) {
             preferredRef.current = candidate;
             storeTransport(candidate);
@@ -251,11 +278,18 @@ export function useLivePlayer({
           retryCount = 0;
           startWatchdog();
           return;
-        } catch {
+        } catch (error) {
           attempting = false;
           if (timeout !== undefined) window.clearTimeout(timeout);
           controller.abort();
           if (cancelled) return;
+          reportClientEvent({
+            type: 'player.transport',
+            transport: candidate,
+            message: error instanceof Error ? error.message : 'Transport could not connect.',
+            durationMs: Date.now() - attemptStartedAt,
+            data: { attempts: retryCount },
+          });
         } finally {
           currentController = undefined;
         }

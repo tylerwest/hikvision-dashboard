@@ -147,6 +147,54 @@ The credential-bearing playback URL is passed to ffmpeg as a process argument.
 Do not run the API with a shared PID namespace or any process-argument audit
 logging, and keep `EXPORT_DIR` private.
 
+## Observability
+
+Logs are structured JSON (Pino) with a `component` field (`health`, `isapi`,
+`go2rtc`, `live`, `playback-media`, `ffmpeg`, `exports`, `thumbnails`,
+`device-auth`) and a UUID request id. Steady-state polls stay quiet; state
+changes log once: device degraded/recovered (with per-endpoint failure codes
+and consecutive counts), reboot detection from uptime drops, clock/storage
+health flips, account lock set/cleared, channel online/offline flips, media
+reachability, and go2rtc streams left with consumers but no producer.
+Slow ISAPI requests, timeouts, network failures (OS cause code only), Digest
+retries, and lock transitions log at `warn` even at the default
+`LOG_LEVEL=info`; every dispatch also logs at `debug` with queue wait/depth.
+The recorded slot announces itself in the logs: playback first-frame and
+retry summaries, ffmpeg attempt/slot-retry summaries, and export job
+start/finish/failure with channel and range.
+
+s6 writes each service log to `$LOG_DIR/<service>/current` on the data volume
+(container default `/data/logs`, five 10 MB files per service) and mirrors it
+to `docker logs`, so logs survive container recreates. The supervisor logs
+every service exit with code, signal, uptime, and restart count.
+
+- `HEALTH_POLL_SECONDS` (default `0`): server-side health poll interval.
+  Non-zero observes and logs transitions while no browser is open, at the
+  cost of one read-only ISAPI fan-out per interval.
+- `GO2RTC_LOG_LEVEL` (container env, unset by default): sets go2rtc's
+  `log.level` in `/data/go2rtc.yaml` at start (`trace|debug|info|warn|error`).
+  Unset leaves a hand-edited level untouched.
+- `LOG_LEVEL=debug`: per-request ISAPI/go2rtc dispatch detail. Expect volume;
+  the 50 MB per-service cap rolls oldest first.
+
+`GET /api/system/diagnostics` downloads one JSON bundle for troubleshooting:
+current health, the transition ring, endpoint failure counts, go2rtc
+producer/consumer counts (never source URLs), recorded-slot and thumbnail
+state, browser-reported events, runtime/ffmpeg facts, `/data` sizes, and
+credential-scrubbed log tails. `POST /api/client-events` (session + CSRF,
+rate-limited) receives browser player/page events that the server cannot
+observe itself. Diagnostics device logs are opt-in with `?deviceLogs=1`;
+log tails can be dropped with `?logs=0`.
+
+```bash
+docker logs --since 2h --timestamps <container> 2>&1 | grep -E '"level":(40|50)|device\\.|media\\.|channel\\.'
+docker exec <container> sh -c 'for s in api web go2rtc; do echo "== $s"; tail -n 200 /data/logs/$s/current; done'
+```
+
+Container healthcheck failures are recorded by Docker (`docker inspect`), not
+in app logs. Cap Docker's own log driver (`--log-opt max-size=10m
+--log-opt max-file=5`) if the daemon's json-file logs grow past the s6 copy.
+
 ## Run
 
 ```bash
@@ -183,6 +231,8 @@ both. The web app rewrites `/api/*` to the API (`API_ORIGIN`, default
 | `GET /api/system/logs`                | session      | Paged device log filtered by major/minor type and time range.            |
 | `GET /api/system/logs/export`         | session      | The same filter as a CSV download, capped at 1,000 entries.              |
 | `GET /api/warnings`                   | session      | Derived NTP, clock, storage, UPnP, media, offline warnings.              |
+| `GET /api/system/diagnostics`         | session      | Troubleshooting bundle: health, transitions, log tails, runtime facts.   |
+| `POST /api/client-events`             | session+CSRF | Browser player/page events, scrubbed and rate-limited.                   |
 | `GET /api/streams`                    | session      | Public go2rtc base URL and WHEP/MSE/HLS paths.                           |
 | `GET /api/channels/:id/snapshot`      | session      | Proxied ISAPI JPEG snapshot.                                             |
 | `GET /api/recordings/days`            | session      | Recording days for a channel/month (`dailyDistribution`).                |

@@ -327,6 +327,12 @@ export class ThumbnailScheduler {
   }
 
   private async runPass(segment: ThumbnailSegment): Promise<void> {
+    this.logger?.debug({
+      channel: segment.channel,
+      start: segment.segmentStart,
+      end: segment.segmentEnd,
+      queued: this.queue.length,
+    });
     try {
       const result = await this.thumbnails.index(segment);
       if (result.outcome === 'busy') {

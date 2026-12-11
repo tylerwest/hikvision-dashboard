@@ -1,7 +1,12 @@
 import { spawn } from 'node:child_process';
 import { PassThrough, type Readable } from 'node:stream';
 import type { AppConfig } from '../config.js';
-import { playbackSourceFor, redactRtsp, type PlaybackSourceInput } from '../lib/playback.js';
+import {
+  isRecordedSlotBusy,
+  playbackSourceFor,
+  redactRtsp,
+  type PlaybackSourceInput,
+} from '../lib/playback.js';
 
 /**
  * Playback counts as idle once the bridge has not delivered a frame for this
@@ -32,6 +37,7 @@ export interface PlaybackMediaOpenResult {
 
 export interface PlaybackMediaLogger {
   warn: (fields: object | string, message?: string) => void;
+  info: (fields: object | string, message?: string) => void;
   debug: (fields: object | string, message?: string) => void;
 }
 
@@ -134,13 +140,17 @@ export class PlaybackMediaService {
     // Mark opening before any await: the scheduler must see the slot as
     // taken for the whole cancel/replace/open sequence, not just after it.
     this.opening = true;
+    const openedAt = Date.now();
     try {
       // Free the recorded slot before opening playback: a preview pass would
       // otherwise sit in front of the very seek the user wants.
       try {
         await this.beforeOpen?.();
       } catch (error) {
-        this.logger?.warn(`playback beforeOpen failed: ${redactRtsp(String(error))}`);
+        this.logger?.warn(
+          { channel: request.channel, reason: redactRtsp(String(error)) },
+          'playback beforeOpen failed',
+        );
       }
 
       // Stop the previous session and wait for its ffmpeg to actually exit
@@ -162,6 +172,8 @@ export class PlaybackMediaService {
       let stopped = false;
       let currentChild: ReturnType<typeof spawn> | undefined;
       let anyOutput = false;
+      let attempts = 0;
+      let retryLogged = false;
       let retryTimer: ReturnType<typeof setTimeout> | undefined;
       const deadline = Date.now() + this.slotWaitMs;
 
@@ -178,6 +190,10 @@ export class PlaybackMediaService {
       const stop = () => {
         if (stopped) return;
         stopped = true;
+        this.logger?.debug(
+          { channel: request.channel, attempts, hadOutput: anyOutput },
+          'playback media stopped',
+        );
         this.clearIdleTimer();
         clearRetry();
         this.opening = false;
@@ -202,7 +218,17 @@ export class PlaybackMediaService {
         finishDone();
         if (code && code !== 0) {
           const tail = redactRtsp(stderr.trim().split(/\r?\n/).slice(-2).join(' '));
-          this.logger?.warn(`playback ffmpeg exited ${code}: ${tail}`);
+          this.logger?.warn(
+            {
+              channel: request.channel,
+              exitCode: code,
+              attempts,
+              hadOutput: anyOutput,
+              durationMs: Date.now() - openedAt,
+              stderrTail: tail,
+            },
+            'playback ffmpeg exited',
+          );
           output.destroy();
         } else {
           output.end();
@@ -219,10 +245,18 @@ export class PlaybackMediaService {
         // inside the slot window; after output started, or past the
         // deadline, fail honestly below.
         if (!anyOutput && Date.now() < deadline) {
-          scheduleRetry();
+          scheduleRetry(error.message);
           return;
         }
-        this.logger?.warn(`playback ffmpeg failed: ${redactRtsp(error.message)}`);
+        this.logger?.warn(
+          {
+            channel: request.channel,
+            attempts,
+            durationMs: Date.now() - openedAt,
+            reason: redactRtsp(error.message),
+          },
+          'playback ffmpeg failed',
+        );
         this.opening = false;
         if (this.active === session) this.active = undefined;
         this.clearIdleTimer();
@@ -231,7 +265,18 @@ export class PlaybackMediaService {
         this.notifyIdle();
       };
 
-      const scheduleRetry = () => {
+      const scheduleRetry = (reasonText = '') => {
+        if (!retryLogged) {
+          retryLogged = true;
+          this.logger?.debug(
+            {
+              channel: request.channel,
+              attempts,
+              reason: isRecordedSlotBusy(reasonText) ? 'recorded_slot_busy' : 'open_failed',
+            },
+            'playback slot busy; retrying',
+          );
+        }
         clearRetry();
         retryTimer = setTimeout(
           () => {
@@ -245,6 +290,7 @@ export class PlaybackMediaService {
 
       const spawnAttempt = () => {
         if (stopped) return;
+        attempts += 1;
         const child = this.spawnImpl(this.ffmpegPath, ffmpegArguments(source), {
           stdio: ['ignore', 'pipe', 'pipe'],
           windowsHide: true,
@@ -259,6 +305,16 @@ export class PlaybackMediaService {
         let stderr = '';
 
         child.stdout?.on('data', () => {
+          if (!anyOutput) {
+            this.logger?.info(
+              {
+                channel: request.channel,
+                attempts,
+                msToFirstFrame: Date.now() - openedAt,
+              },
+              'playback media first frame',
+            );
+          }
           anyOutput = true;
           this.onActivity();
         });
@@ -276,7 +332,7 @@ export class PlaybackMediaService {
             return;
           }
           if (code && code !== 0 && !anyOutput && Date.now() < deadline) {
-            scheduleRetry();
+            scheduleRetry(stderr);
             return;
           }
           finalClose(code, stderr);
@@ -285,7 +341,10 @@ export class PlaybackMediaService {
 
       this.active = session;
       spawnAttempt();
-      this.logger?.debug(`playback media opened for channel ${request.channel}`);
+      this.logger?.debug(
+        { channel: request.channel, start: request.start },
+        'playback media opening',
+      );
       return { stream: output, stop };
     } catch (error) {
       this.active?.stop();
@@ -321,10 +380,10 @@ export class PlaybackMediaService {
     if (this.lastActivityAt !== 0 && now - this.lastActivityAt >= PLAYBACK_IDLE_MS) {
       try {
         void Promise.resolve(this.beforeOpen?.()).catch((error) => {
-          this.logger?.warn(`playback resume hook failed: ${redactRtsp(String(error))}`);
+          this.logger?.warn({ reason: redactRtsp(String(error)) }, 'playback resume hook failed');
         });
       } catch (error) {
-        this.logger?.warn(`playback resume hook failed: ${redactRtsp(String(error))}`);
+        this.logger?.warn({ reason: redactRtsp(String(error)) }, 'playback resume hook failed');
       }
     }
     this.lastActivityAt = now;
@@ -365,7 +424,7 @@ export class PlaybackMediaService {
     try {
       this.onIdle?.();
     } catch (error) {
-      this.logger?.warn(`playback idle hook failed: ${redactRtsp(String(error))}`);
+      this.logger?.warn({ reason: redactRtsp(String(error)) }, 'playback idle hook failed');
     }
   }
 

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import Fastify, { type FastifyInstance, type FastifyServerOptions } from 'fastify';
 import type { Logger } from 'pino';
 import { registerAuditRoutes } from './audit/routes.js';
@@ -5,12 +6,15 @@ import { registerAuthGuard } from './auth/guard.js';
 import { registerCsrfProtection } from './auth/csrf.js';
 import type { AppConfig } from './config.js';
 import { IsapiError } from './isapi/errors.js';
+import type { ClientEventsStore } from './lib/client-events.js';
 import { loggerOptions } from './lib/logger.js';
 import type { NtpProbeResult } from './lib/ntp.js';
 import { registerSecurityPlugins } from './plugins/security.js';
+import { registerClientEventRoutes } from './routes/client-events.js';
 import { registerChannelWriteRoutes } from './routes/channel-write.js';
 import { registerChannelRoutes } from './routes/channels.js';
 import { registerConfigRoutes } from './routes/config.js';
+import { registerDiagnosticsRoutes } from './routes/diagnostics.js';
 import { registerEditorWriteRoutes } from './routes/editor-write.js';
 import { registerEventRoutes } from './routes/events.js';
 import { registerExportRoutes } from './routes/exports.js';
@@ -60,6 +64,7 @@ export interface BuiltApp {
   sessions: ReturnType<typeof createServices>['sessions'];
   loginLimiter: ReturnType<typeof createServices>['loginLimiter'];
   audit: ReturnType<typeof createServices>['audit'];
+  clientEvents: ClientEventsStore;
 }
 
 export function buildApp(config: AppConfig, options: BuildAppOptions = {}): BuiltApp {
@@ -67,6 +72,7 @@ export function buildApp(config: AppConfig, options: BuildAppOptions = {}): Buil
     options.loggerInstance
       ? { loggerInstance: options.loggerInstance }
       : {
+          genReqId: () => randomUUID(),
           logger:
             options.logger === false
               ? false
@@ -100,6 +106,8 @@ export function buildApp(config: AppConfig, options: BuildAppOptions = {}): Buil
     loginLimiter,
     authenticate,
     audit,
+    clientEvents,
+    healthPoll,
   } = createServices(app, config, options);
 
   registerSecurityPlugins(app, config);
@@ -131,6 +139,17 @@ export function buildApp(config: AppConfig, options: BuildAppOptions = {}): Buil
   registerChannelRoutes(app, channels);
   registerSystemRoutes(app, system, health, config);
   registerDeviceLogRoutes(app, { logs, health });
+  registerClientEventRoutes(app, { store: clientEvents });
+  registerDiagnosticsRoutes(app, {
+    health,
+    clientEvents,
+    go2rtc,
+    playbackMedia,
+    exportQueue,
+    thumbnailScheduler,
+    logs,
+    config,
+  });
   registerStreamRoutes(app, config);
   registerSnapshotRoutes(app, { channels, client });
   registerRecordingRoutes(app, {
@@ -158,6 +177,7 @@ export function buildApp(config: AppConfig, options: BuildAppOptions = {}): Buil
 
   app.addHook('onClose', async () => {
     clearInterval(sessionSweep);
+    if (healthPoll) clearInterval(healthPoll);
     live.stopPeriodic();
     exportQueue.cancelAll();
     playbackMedia.cancelAll();
@@ -236,5 +256,6 @@ export function buildApp(config: AppConfig, options: BuildAppOptions = {}): Buil
     sessions,
     loginLimiter,
     audit,
+    clientEvents,
   };
 }

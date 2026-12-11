@@ -1,0 +1,95 @@
+import type { FastifyInstance } from 'fastify';
+import { z } from 'zod';
+import { requireSession } from '../auth/guard.js';
+import type { ClientEventsStore } from '../lib/client-events.js';
+import { redactSecrets } from '../lib/logger.js';
+
+const eventSchema = z.object({
+  type: z.enum([
+    'player.transport',
+    'player.stall',
+    'player.error',
+    'web.error',
+    'web.unhandledrejection',
+    'network',
+    'visibility',
+  ]),
+  transport: z.enum(['webrtc', 'mse', 'hls']).optional(),
+  message: z.string().max(300).optional(),
+  durationMs: z.number().nonnegative().max(600_000).optional(),
+  at: z.number().finite().optional(),
+  data: z
+    .record(z.string().max(40), z.union([z.string().max(100), z.number(), z.boolean()]))
+    .optional(),
+});
+
+const bodySchema = z.object({ events: z.array(eventSchema).min(1).max(20) });
+
+const RATE_LIMIT = 120;
+const RATE_WINDOW_MS = 60_000;
+
+/**
+ * Browser-reported events the server cannot observe itself (WebRTC/ICE
+ * outcomes, stall-watchdog fires, page errors). Session + CSRF required like
+ * every other mutation; payloads are schema-bounded, URL/credential-scrubbed,
+ * rate-limited, logged through Pino, and kept in a bounded ring for the
+ * diagnostics bundle. This endpoint changes no device or app state.
+ */
+export function registerClientEventRoutes(
+  app: FastifyInstance,
+  deps: { store: ClientEventsStore },
+): void {
+  const stamps: number[] = [];
+
+  app.post('/api/client-events', async (request, reply) => {
+    if (!requireSession(request.session)) return reply.code(401).send({ error: 'unauthenticated' });
+
+    const now = Date.now();
+    while (stamps.length > 0 && now - (stamps[0] as number) > RATE_WINDOW_MS) stamps.shift();
+    if (stamps.length >= RATE_LIMIT) {
+      return reply.code(429).send({ error: 'rate_limited' });
+    }
+
+    const parsed = bodySchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: 'invalid_request' });
+
+    stamps.push(now);
+    let accepted = 0;
+    for (const event of parsed.data.events) {
+      const scrubbed = {
+        ...event,
+        ...(event.message ? { message: redactSecrets(event.message) } : {}),
+        ...(event.data
+          ? {
+              data: Object.fromEntries(
+                Object.entries(event.data).map(([key, value]) => [
+                  key,
+                  typeof value === 'string' ? redactSecrets(value) : value,
+                ]),
+              ),
+            }
+          : {}),
+      };
+      deps.store.add(scrubbed);
+      accepted += 1;
+      const fields = {
+        clientEventType: scrubbed.type,
+        transport: scrubbed.transport,
+        message: scrubbed.message,
+        durationMs: scrubbed.durationMs,
+        data: scrubbed.data,
+      };
+      if (
+        scrubbed.type === 'player.stall' ||
+        scrubbed.type === 'player.error' ||
+        scrubbed.type === 'web.error' ||
+        scrubbed.type === 'web.unhandledrejection'
+      ) {
+        request.log.warn(fields, 'client event');
+      } else {
+        request.log.info(fields, 'client event');
+      }
+    }
+    return reply.code(202).send({ accepted });
+  });
+}

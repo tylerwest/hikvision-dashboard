@@ -7,6 +7,8 @@
  * - WEBRTC_CANDIDATES=<ip>:8555[,<ip>:8555] replaces the `webrtc.candidates`
  *   list in place, which is the usual fix when bridge networking hides the
  *   host's LAN address from browsers on other machines.
+ * - GO2RTC_LOG_LEVEL=<level> (trace|debug|info|warn|error) sets `log.level`.
+ *   Unset leaves an existing config untouched, so a hand-edited level sticks.
  */
 import { chmod, readFile, writeFile } from 'node:fs/promises';
 
@@ -73,7 +75,43 @@ function insertCandidates(lines, candidates) {
   return [...lines.slice(0, listenIndex + 1), ...rendered, ...lines.slice(listenIndex + 1)];
 }
 
-let content = await ensureConfig();
+const LOG_LEVELS = new Set(['trace', 'debug', 'info', 'warn', 'error']);
+
+function applyLogLevel(input) {
+  const requested = (process.env.GO2RTC_LOG_LEVEL ?? '').trim().toLowerCase();
+  if (!requested) return input;
+  if (!LOG_LEVELS.has(requested)) {
+    console.warn(`render-go2rtc: ignoring invalid GO2RTC_LOG_LEVEL=${requested}`);
+    return input;
+  }
+  const lines = input.split('\n');
+  const logIndex = lines.findIndex((line) => /^log:\s*$/.test(line));
+  if (logIndex === -1) {
+    console.log(`render-go2rtc: log level = ${requested}`);
+    return `log:\n  level: ${requested}\n\n${input}`;
+  }
+  for (let i = logIndex + 1; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (line !== undefined && /^\S/.test(line)) break;
+    if (/^\s+level:\s*\S+/.test(line ?? '')) {
+      lines[i] = line.replace(/level:\s*\S+/, `level: ${requested}`);
+      console.log(`render-go2rtc: log level = ${requested}`);
+      return lines.join('\n');
+    }
+  }
+  lines.splice(logIndex + 1, 0, `  level: ${requested}`);
+  console.log(`render-go2rtc: log level = ${requested}`);
+  return lines.join('\n');
+}
+
+let content = applyLogLevel(await ensureConfig());
+if (content !== (await readFile(target, 'utf8').catch(() => ''))) {
+  await writeFile(target, content.endsWith('\n') ? content : `${content}\n`, {
+    encoding: 'utf8',
+    mode: 0o600,
+  });
+  await chmod(target, 0o600);
+}
 const candidates = (process.env.WEBRTC_CANDIDATES ?? '')
   .split(/[\s,]+/)
   .map((value) => value.trim())

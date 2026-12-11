@@ -11,6 +11,23 @@ export interface Go2RtcStreamInfo {
   consumers?: unknown[];
 }
 
+/** Counts only. Producer entries carry credential-bearing source URLs. */
+export interface Go2RtcStreamSummary {
+  name: string;
+  producers: number;
+  consumers: number;
+}
+
+export function summarizeStreams(streams: Record<string, Go2RtcStreamInfo>): Go2RtcStreamSummary[] {
+  return Object.entries(streams)
+    .map(([name, info]) => ({
+      name,
+      producers: Array.isArray(info?.producers) ? info.producers.length : 0,
+      consumers: Array.isArray(info?.consumers) ? info.consumers.length : 0,
+    }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+}
+
 export interface Go2RtcSyncResult {
   added: string[];
   removed: string[];
@@ -59,6 +76,16 @@ export class Go2RtcClient {
       return response.ok || response.status === 404;
     } catch {
       return false;
+    }
+  }
+
+  /** Reachability plus per-stream counts, for the health document. */
+  async probeStreams(): Promise<{ reachable: boolean; streams?: Go2RtcStreamSummary[] }> {
+    try {
+      const streams = await this.listStreams();
+      return { reachable: true, streams: summarizeStreams(streams) };
+    } catch {
+      return { reachable: false };
     }
   }
 

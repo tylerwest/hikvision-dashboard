@@ -12,6 +12,14 @@ const baseEnvSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().int().min(1).max(65535).default(3000),
   LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']).default('info'),
+  /**
+   * Server-side health poll interval in seconds. `0` (default) builds health
+   * only on demand (browser poll, events, log ranges), so a closed dashboard
+   * observes no device transitions. Non-zero keeps transition logging and the
+   * diagnostics trail running while the dashboard is closed, at the cost of
+   * one fan-out of read-only ISAPI requests per interval.
+   */
+  HEALTH_POLL_SECONDS: z.coerce.number().int().min(0).max(3600).default(0),
 
   SESSION_SECRET: z.string().min(16, 'SESSION_SECRET must be at least 16 characters'),
 
@@ -87,6 +95,9 @@ const baseEnvSchema = z.object({
 
   /** Operator settings persisted on the mapped volume. */
   CONFIG_PATH: z.string().min(1).default('./.data/config.json'),
+
+  /** s6-log output directories (`<LOG_DIR>/<service>/current`), for diagnostics tails. */
+  LOG_DIR: z.string().min(1).default('./.data/logs'),
 });
 
 /** Operator-owned settings stored in `/data/config.json`. */

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { Response, type RequestInit } from 'undici';
 import { IsapiClient } from '../src/isapi/client.js';
 import {
@@ -26,6 +26,10 @@ function headersOf(init: RequestInit | undefined): Record<string, string> {
 function makeClient(
   fetchImpl: (url: string, init?: RequestInit) => Promise<Response>,
   nonceCache = new NonceCache(),
+  extra: {
+    logger?: ConstructorParameters<typeof IsapiClient>[0]['logger'];
+    slowRequestMs?: number;
+  } = {},
 ): IsapiClient {
   return new IsapiClient({
     host: '192.0.2.10',
@@ -34,7 +38,16 @@ function makeClient(
     pass: 'test-password',
     fetchImpl,
     nonceCache,
+    ...extra,
   });
+}
+
+function fakeLogger() {
+  return {
+    debug: vi.fn(),
+    info: vi.fn(),
+    warn: vi.fn(),
+  };
 }
 
 describe('IsapiClient', () => {
@@ -300,5 +313,63 @@ describe('IsapiClient', () => {
     expect(binary.contentType).toBe('image/jpeg');
     expect(Buffer.concat(chunks).equals(Buffer.from([0xff, 0xd8, 0xff]))).toBe(true);
     expect(signal).toBeUndefined();
+  });
+
+  it('warns with queue wait on timeout and slow requests', async () => {
+    const logger = fakeLogger();
+    const slow = makeClient(
+      async () => {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        return new Response(DEVICE_INFO_XML, { status: 200 });
+      },
+      new NonceCache(),
+      { logger, slowRequestMs: 10 },
+    );
+    await slow.get('/ISAPI/System/deviceInfo');
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ path: '/ISAPI/System/deviceInfo', status: 200 }),
+      'isapi request slow',
+    );
+
+    const timingOut = makeClient(
+      async (_url, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            const error = new Error('aborted');
+            error.name = 'AbortError';
+            reject(error);
+          });
+        }),
+      new NonceCache(),
+      { logger },
+    );
+    await expect(
+      timingOut.get('/ISAPI/System/deviceInfo', { timeoutMs: 10 }),
+    ).rejects.toBeInstanceOf(IsapiTimeoutError);
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ code: 'timeout', timeoutMs: 10 }),
+      'isapi request timed out',
+    );
+  });
+
+  it('warns on network failure with the OS cause code and no credentials', async () => {
+    const logger = fakeLogger();
+    const client = makeClient(
+      async () => {
+        const error = new Error('fetch failed', {
+          cause: Object.assign(new Error('connect refused'), { code: 'ECONNREFUSED' }),
+        });
+        throw error;
+      },
+      new NonceCache(),
+      { logger },
+    );
+
+    await expect(client.get('/ISAPI/System/deviceInfo')).rejects.toBeInstanceOf(Error);
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ code: 'network_error', causeCode: 'ECONNREFUSED' }),
+      'isapi request failed',
+    );
+    expect(JSON.stringify(logger.warn.mock.calls)).not.toContain('test-password');
   });
 });

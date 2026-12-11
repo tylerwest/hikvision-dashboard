@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import Fastify, { type FastifyInstance, type FastifyServerOptions } from 'fastify';
 import { registerCsrfProtection } from './auth/csrf.js';
 import type { BaseConfig } from './config.js';
@@ -24,6 +25,7 @@ export interface SetupApp {
  */
 export function buildSetupApp(base: BaseConfig, options: BuildSetupAppOptions): SetupApp {
   const app = Fastify({
+    genReqId: () => randomUUID(),
     logger:
       options.logger === false
         ? false

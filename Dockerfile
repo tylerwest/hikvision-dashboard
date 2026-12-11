@@ -67,6 +67,7 @@ ENV NODE_ENV=production \
     THUMBNAIL_DIR=/data/thumbnails \
     AUDIT_LOG_PATH=/data/audit.jsonl \
     CONFIG_PATH=/data/config.json \
+    LOG_DIR=/data/logs \
     GO2RTC_CONFIG=/data/go2rtc.yaml \
     FFMPEG_PATH=/usr/bin/ffmpeg \
     FFPROBE_PATH=/usr/bin/ffprobe \

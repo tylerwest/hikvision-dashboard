@@ -28,6 +28,8 @@ export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>
 /** Minimal logger shape shared by pino and Fastify's request logger. */
 export interface ClientLogger {
   debug: (fields: object, message?: string) => void;
+  info?: (fields: object, message?: string) => void;
+  warn?: (fields: object, message?: string) => void;
 }
 
 export interface RequestOptions {
@@ -49,6 +51,8 @@ export interface IsapiClientOptions {
   now?: () => number;
   statusTimeoutMs?: number;
   writeTimeoutMs?: number;
+  /** Requests slower than this log at `warn` instead of `debug`. */
+  slowRequestMs?: number;
 }
 
 export interface BinaryResponse {
@@ -77,6 +81,8 @@ export class IsapiClient {
   private queue: Promise<unknown> = Promise.resolve();
   private readonly statusTimeoutMs: number;
   private readonly writeTimeoutMs: number;
+  private readonly slowRequestMs: number;
+  private queueDepth = 0;
 
   constructor(options: IsapiClientOptions) {
     const host = options.host
@@ -97,6 +103,7 @@ export class IsapiClient {
     this.now = options.now ?? Date.now;
     this.statusTimeoutMs = options.statusTimeoutMs ?? 5_000;
     this.writeTimeoutMs = options.writeTimeoutMs ?? 15_000;
+    this.slowRequestMs = options.slowRequestMs ?? 2_000;
   }
 
   async get<T>(path: string, options: RequestOptions = {}): Promise<T> {
@@ -221,10 +228,13 @@ export class IsapiClient {
     timeoutMs: number | null,
     contentType?: string,
   ): Promise<Response> {
-    const next = this.queue.then(
-      () => this.authorizedRequestOnce(method, path, body, timeoutMs, contentType),
-      () => this.authorizedRequestOnce(method, path, body, timeoutMs, contentType),
-    );
+    const queuedAt = Date.now();
+    const depth = ++this.queueDepth;
+    const run = () =>
+      this.authorizedRequestOnce(method, path, body, timeoutMs, contentType, queuedAt, depth);
+    const next = this.queue.then(run, run).finally(() => {
+      this.queueDepth -= 1;
+    });
     this.queue = next.then(
       () => undefined,
       () => undefined,
@@ -237,23 +247,40 @@ export class IsapiClient {
     path: string,
     body: IsapiBody,
     timeoutMs: number | null,
-    contentType?: string,
+    contentType: string | undefined,
+    queuedAt: number,
+    queueDepth: number,
   ): Promise<Response> {
+    if (this.lockedUntil !== 0 && this.lockedUntil <= this.now()) {
+      this.lockedUntil = 0;
+      this.logger?.info?.({ path }, 'device lock cleared');
+    }
     if (this.lockedUntil > this.now()) {
       throw new IsapiLockedError(Math.ceil((this.lockedUntil - this.now()) / 1_000));
     }
 
     let authorization = this.authorizationFor(method, path);
 
-    let response = await this.dispatch(method, path, body, timeoutMs, authorization, contentType);
+    let response = await this.dispatch(
+      method,
+      path,
+      body,
+      timeoutMs,
+      authorization,
+      contentType,
+      queuedAt,
+      queueDepth,
+    );
     if (response.status !== 401) return response;
 
     const challenge = parseDigestChallenge(response.headers.get('www-authenticate'));
     await this.discard(response);
 
     if (!challenge) {
+      this.logger?.warn?.({ method, path, status: 401, code: 'auth_failed' }, 'isapi auth failed');
       throw new IsapiAuthError('The device returned 401 without a Digest challenge');
     }
+    this.logger?.debug({ method, path, attempt: 2 }, 'isapi digest challenge retry');
 
     // Retry with the challenge from this exact response. Looking it up in the
     // process-wide cache would race when two requests negotiate at once: the
@@ -270,15 +297,29 @@ export class IsapiClient {
       nc: negotiated?.nc ?? 1,
     });
 
-    response = await this.dispatch(method, path, body, timeoutMs, authorization, contentType);
+    response = await this.dispatch(
+      method,
+      path,
+      body,
+      timeoutMs,
+      authorization,
+      contentType,
+      queuedAt,
+      queueDepth,
+    );
     if (response.status === 401) {
       const lock = parseLock(await response.text().catch(() => ''));
       if (lock) {
         // Repeated failed Digests extend Hikvision's lockout. Stop talking to
         // the device until its advertised unlock time.
         this.lockedUntil = this.now() + lock.unlockSeconds * 1_000;
+        this.logger?.warn?.(
+          { path, code: 'device_locked', retryAfterSeconds: lock.unlockSeconds },
+          'device account locked',
+        );
         throw new IsapiLockedError(lock.unlockSeconds);
       }
+      this.logger?.warn?.({ method, path, status: 401, code: 'auth_failed' }, 'isapi auth failed');
       throw new IsapiAuthError('The device rejected the Digest credentials');
     }
     return response;
@@ -302,7 +343,9 @@ export class IsapiClient {
     body: IsapiBody,
     timeoutMs: number | null,
     authorization: string | undefined,
-    contentType?: string,
+    contentType: string | undefined,
+    queuedAt: number,
+    queueDepth: number,
   ): Promise<Response> {
     const headers: Record<string, string> = {
       Accept: 'application/xml, text/xml, */*',
@@ -317,6 +360,7 @@ export class IsapiClient {
     }
 
     const startedAt = Date.now();
+    const queueWaitMs = Math.max(0, startedAt - queuedAt);
     try {
       const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
         method,
@@ -325,18 +369,43 @@ export class IsapiClient {
         ...(this.dispatcher ? { dispatcher: this.dispatcher } : {}),
         ...(timeoutMs === null ? {} : { signal: AbortSignal.timeout(timeoutMs) }),
       });
-      this.logger?.debug(
-        { method, path, status: response.status, durationMs: Date.now() - startedAt },
-        'isapi request',
-      );
+      const durationMs = Date.now() - startedAt;
+      const fields = {
+        method,
+        path,
+        status: response.status,
+        durationMs,
+        queueWaitMs,
+        queueDepth,
+        timeoutMs,
+      };
+      if (durationMs >= this.slowRequestMs || queueWaitMs >= this.slowRequestMs) {
+        this.logger?.warn?.(fields, 'isapi request slow');
+      } else {
+        this.logger?.debug(fields, 'isapi request');
+      }
       return response;
     } catch (error) {
+      const durationMs = Date.now() - startedAt;
       if (isAbortError(error)) {
+        this.logger?.warn?.(
+          { method, path, code: 'timeout', durationMs, queueWaitMs, queueDepth, timeoutMs },
+          'isapi request timed out',
+        );
         throw new IsapiTimeoutError(path, timeoutMs ?? 0);
       }
-      this.logger?.debug(
-        { method, path, durationMs: Date.now() - startedAt },
-        'isapi network error',
+      this.logger?.warn?.(
+        {
+          method,
+          path,
+          code: 'network_error',
+          durationMs,
+          queueWaitMs,
+          queueDepth,
+          timeoutMs,
+          causeCode: networkCauseCode(error),
+        },
+        'isapi request failed',
       );
       throw new IsapiNetworkError(path, error);
     }
@@ -385,6 +454,18 @@ function deviceError(status: Record<string, unknown>, path: string): IsapiDevice
     requestURL: textValue(child(status, 'requestURL')),
     path,
   });
+}
+
+/** OS-level failure code (ECONNREFUSED, ETIMEDOUT, …) without the message. */
+function networkCauseCode(error: unknown): string | undefined {
+  if (error === null || typeof error !== 'object') return undefined;
+  const cause = (error as { cause?: unknown }).cause;
+  if (cause !== null && typeof cause === 'object') {
+    const code = (cause as { code?: unknown }).code;
+    if (typeof code === 'string' && code.length > 0) return code;
+  }
+  const code = (error as { code?: unknown }).code;
+  return typeof code === 'string' && code.length > 0 ? code : undefined;
 }
 
 function isAbortError(error: unknown): boolean {

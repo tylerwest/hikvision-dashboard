@@ -207,7 +207,10 @@ export class ExportQueue {
     };
 
     this.jobs.set(id, record);
-    this.logger?.info?.({ id, channel: record.channel }, 'export queued');
+    this.logger?.info?.(
+      { id, channel: record.channel, start: record.start, end: record.end },
+      'export queued',
+    );
     setImmediate(() => void this.pump());
     return toView(record);
   }
@@ -299,7 +302,10 @@ export class ExportQueue {
     job.startedAt = new Date(this.now()).toISOString();
     const controller = new AbortController();
     this.controller = controller;
-    this.logger?.info?.({ id: job.id }, 'export started');
+    this.logger?.info?.(
+      { id: job.id, channel: job.channel, start: job.start, end: job.end },
+      'export started',
+    );
 
     try {
       try {
@@ -352,7 +358,10 @@ export class ExportQueue {
       job.progress = 100;
       job.bytes = result.bytes;
       job.finishedAt = new Date(this.now()).toISOString();
-      this.logger?.info?.({ id: job.id, bytes: result.bytes }, 'export finished');
+      this.logger?.info?.(
+        { id: job.id, channel: job.channel, bytes: result.bytes },
+        'export finished',
+      );
     } catch (error) {
       await unlink(job.filePath).catch(() => undefined);
       job.finishedAt = new Date(this.now()).toISOString();
@@ -362,7 +371,10 @@ export class ExportQueue {
       } else {
         job.status = 'failed';
         job.error = redactRtsp(error instanceof Error ? error.message : String(error));
-        this.logger?.warn?.({ id: job.id, reason: job.error }, 'export failed');
+        this.logger?.warn?.(
+          { id: job.id, channel: job.channel, reason: job.error },
+          'export failed',
+        );
       }
     } finally {
       if (this.current === job) this.current = undefined;

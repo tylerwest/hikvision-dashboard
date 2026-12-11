@@ -1,6 +1,6 @@
 import { ENDPOINTS } from '../isapi/endpoints.js';
 import type { RequestOptions } from '../isapi/client.js';
-import { IsapiLockedError } from '../isapi/errors.js';
+import { IsapiDeviceError, IsapiError, IsapiHttpError, IsapiLockedError } from '../isapi/errors.js';
 import { asArray, asRecord, child, numberValue, textValue, type XmlRecord } from '../isapi/xml.js';
 import { parseDeviceChannels } from './channels.js';
 
@@ -40,10 +40,35 @@ export interface ChannelHealth {
   sub?: number;
 }
 
+/** One go2rtc stream's producer/consumer counts. Source URLs are never included. */
+export interface MediaStreamHealth {
+  name: string;
+  producers: number;
+  consumers: number;
+}
+
 /** The media plane (go2rtc) is separate from the NVR; it can fail on its own. */
 export interface MediaHealth {
   reachable: boolean;
   checkedAt: string;
+  /** Per-stream counts when the probe could list go2rtc streams. */
+  streams?: MediaStreamHealth[];
+}
+
+/** Minimal logger shape; a Pino child logger satisfies it. */
+export interface HealthLogger {
+  info: (fields: object, message?: string) => void;
+  warn: (fields: object, message?: string) => void;
+}
+
+/** One failed endpoint fetch in the most recent build. Safe to log and show. */
+export interface EndpointFailure {
+  name: string;
+  code: string;
+  status?: number;
+  subStatusCode?: string;
+  retryAfterSeconds?: number;
+  consecutive: number;
 }
 
 export interface HealthDocument {
@@ -63,11 +88,29 @@ export interface HealthDocument {
   warnings: string[];
 }
 
+interface PreviousHealth {
+  degraded: boolean;
+  clockOk: boolean | null;
+  storageOk: boolean | null;
+  mediaReachable: boolean | null;
+  locked: boolean;
+  channels: Map<number, { online: boolean; name: string }>;
+  mediaStreams: Map<string, MediaStreamHealth>;
+}
+
 export interface HealthServiceOptions {
   ttlMs?: number;
   now?: () => number;
-  /** Cheap go2rtc reachability probe; omitted in unit tests that do not care. */
-  mediaCheck?: () => Promise<boolean>;
+  logger?: HealthLogger;
+  /**
+   * Cheap go2rtc probe; omitted in unit tests that do not care. A bare
+   * boolean is reachability only; the object form also carries per-stream
+   * producer/consumer counts for transition detection.
+   */
+  mediaCheck?: () =>
+    | Promise<boolean | { reachable: boolean; streams?: MediaStreamHealth[] }>
+    | boolean
+    | { reachable: boolean; streams?: MediaStreamHealth[] };
   /**
    * Called once when a build follows a degraded one. A rebooted NVR leaves
    * stale media producers behind, so the caller rebuilds the live streams here
@@ -91,8 +134,13 @@ export class HealthService {
   private readonly client: HealthClient;
   private readonly ttlMs: number;
   private readonly now: () => number;
-  private readonly mediaCheck: (() => Promise<boolean>) | undefined;
+  private readonly mediaCheck: HealthServiceOptions['mediaCheck'];
   private readonly onRecovered: ((document: HealthDocument) => void) | undefined;
+  private readonly logger: HealthLogger | undefined;
+  private readonly failureCounts = new Map<string, number>();
+  private lastFailures: EndpointFailure[] = [];
+  private previous: PreviousHealth | undefined;
+  private readonly transitionRing: Array<Record<string, unknown>> = [];
   private cached: HealthDocument | undefined;
   private cachedAt = 0;
   private inflight: Promise<HealthDocument> | undefined;
@@ -107,6 +155,17 @@ export class HealthService {
     this.now = options.now ?? Date.now;
     this.mediaCheck = options.mediaCheck;
     this.onRecovered = options.onRecovered;
+    this.logger = options.logger;
+  }
+
+  /** Bounded ring of state transitions (newest last), for diagnostics. */
+  transitions(limit = 100): Array<Record<string, unknown>> {
+    return this.transitionRing.slice(-limit);
+  }
+
+  /** Consecutive failure count per endpoint name from the latest builds. */
+  failureCountsSnapshot(): Record<string, number> {
+    return Object.fromEntries(this.failureCounts);
   }
 
   async get(): Promise<HealthDocument> {
@@ -125,11 +184,13 @@ export class HealthService {
         // check also catches a reboot that happened entirely between polls
         // (dashboard closed during the outage), where no degraded build
         // was ever observed.
+        const previousUptime = this.lastUptimeSeconds;
         const rebooted =
           document.uptimeSeconds !== null &&
-          this.lastUptimeSeconds !== null &&
-          this.lastUptimeSeconds !== undefined &&
-          document.uptimeSeconds < this.lastUptimeSeconds;
+          previousUptime !== null &&
+          previousUptime !== undefined &&
+          document.uptimeSeconds < previousUptime;
+        this.logTransitions(document, rebooted, previousUptime);
         if ((this.wasDegraded === true || rebooted) && !document.degraded) {
           this.onRecovered?.(document);
         }
@@ -152,15 +213,175 @@ export class HealthService {
     this.cachedAt = 0;
   }
 
+  /**
+   * Emit one log line per state change (never per poll) and keep the bounded
+   * transition ring for diagnostics. Steady-state polls stay silent; the
+   * lines that matter for instability are degraded/recovered, reboot,
+   * clock, storage, lock, media reachability, channel flips, and streams
+   * left with consumers but no producer.
+   */
+  private logTransitions(
+    document: HealthDocument,
+    rebooted: boolean,
+    previousUptime: number | null | undefined,
+  ): void {
+    const prev = this.previous;
+    const emit = (level: 'info' | 'warn', event: string, fields: Record<string, unknown>) => {
+      const record = { at: document.checkedAt, event, ...fields };
+      this.transitionRing.push(record);
+      if (this.transitionRing.length > 100) this.transitionRing.shift();
+      this.logger?.[level](record, event);
+    };
+
+    if (rebooted) {
+      emit('warn', 'device.reboot_detected', {
+        previousUptimeSeconds: previousUptime ?? null,
+        uptimeSeconds: document.uptimeSeconds,
+      });
+    }
+    if (prev?.degraded !== document.degraded) {
+      if (document.degraded) {
+        emit('warn', 'device.degraded', {
+          failures: this.lastFailures,
+          warnings: document.warnings,
+        });
+      } else if (prev) {
+        emit('info', 'device.recovered', {
+          rebooted,
+          uptimeSeconds: document.uptimeSeconds,
+          memoryAvailableMb: document.memoryAvailableMb,
+        });
+      }
+    }
+
+    const locked = document.accountLock !== null;
+    if (locked && !(prev?.locked ?? false)) {
+      emit('warn', 'device.locked', {
+        retryAfterSeconds: document.accountLock?.retryAfterSeconds ?? null,
+      });
+    } else if (!locked && prev?.locked) {
+      emit('info', 'device.lock_cleared', {});
+    }
+
+    if (prev) {
+      const clockOk = document.clock?.ok ?? null;
+      if (prev.clockOk === true && clockOk === false) {
+        emit('warn', 'clock.unhealthy', {
+          skewSeconds: document.clock?.skewSeconds ?? null,
+          deviceTime: document.clock?.deviceTime ?? null,
+          serverTime: document.clock?.serverTime ?? null,
+        });
+      } else if (prev.clockOk === false && clockOk === true) {
+        emit('info', 'clock.recovered', { skewSeconds: document.clock?.skewSeconds ?? null });
+      }
+
+      const storageOk = document.storage?.ok ?? null;
+      if (prev.storageOk === true && storageOk === false) {
+        emit('warn', 'storage.unhealthy', {
+          status: document.storage?.status ?? null,
+          freeMb: document.storage?.freeMb ?? null,
+          capacityMb: document.storage?.capacityMb ?? null,
+        });
+      } else if (prev.storageOk === false && storageOk === true) {
+        emit('info', 'storage.recovered', { status: document.storage?.status ?? null });
+      }
+
+      // Channel flips during a degraded build are explained by the outage
+      // itself; logging each one would bury the degraded/recovered pair.
+      if (!prev.degraded && !document.degraded) {
+        for (const channel of document.channels) {
+          const before = prev.channels.get(channel.id);
+          if (!before || before.online === channel.online) continue;
+          emit(
+            channel.online ? 'info' : 'warn',
+            channel.online ? 'channel.online' : 'channel.offline',
+            {
+              channel: channel.id,
+              name: channel.name,
+            },
+          );
+        }
+      }
+    }
+
+    const mediaReachable = document.media?.reachable ?? null;
+    if (mediaReachable !== null && prev?.mediaReachable !== mediaReachable) {
+      if (mediaReachable === false) {
+        emit('warn', 'media.unreachable', {});
+      } else if (prev) {
+        emit('info', 'media.recovered', {});
+      }
+    }
+    if (prev && document.media?.streams) {
+      for (const stream of document.media.streams) {
+        const before = prev.mediaStreams.get(stream.name);
+        const producerless = stream.producers === 0 && stream.consumers > 0;
+        const wasProducerless =
+          before !== undefined && before.producers === 0 && before.consumers > 0;
+        if (producerless && !wasProducerless) {
+          emit('warn', 'media.producerless', {
+            stream: stream.name,
+            producers: stream.producers,
+            consumers: stream.consumers,
+          });
+        } else if (!producerless && wasProducerless) {
+          emit('info', 'media.producer_restored', {
+            stream: stream.name,
+            producers: stream.producers,
+            consumers: stream.consumers,
+          });
+        }
+      }
+    }
+
+    this.previous = {
+      degraded: document.degraded,
+      clockOk: document.clock?.ok ?? null,
+      storageOk: document.storage?.ok ?? null,
+      mediaReachable,
+      locked,
+      channels: new Map(
+        document.channels.map((channel) => [
+          channel.id,
+          { online: channel.online, name: channel.name },
+        ]),
+      ),
+      mediaStreams: new Map((document.media?.streams ?? []).map((s) => [s.name, s])),
+    };
+  }
+
+  private async probeMedia(): Promise<{
+    reachable: boolean;
+    streams?: MediaStreamHealth[];
+  } | null> {
+    if (!this.mediaCheck) return null;
+    try {
+      const result = await this.mediaCheck();
+      return typeof result === 'boolean' ? { reachable: result } : result;
+    } catch {
+      return { reachable: false };
+    }
+  }
+
   private async build(nowMs: number): Promise<HealthDocument> {
-    const [results, mediaReachable] = await Promise.all([
+    const [results, mediaProbe] = await Promise.all([
       Promise.allSettled(FETCHES.map(({ path }) => this.client.get(path))),
-      this.mediaCheck ? this.mediaCheck().catch(() => false) : Promise.resolve(null),
+      this.probeMedia(),
     ]);
 
     const warnings = results.flatMap((result, index) =>
       result.status === 'rejected' ? [FETCHES[index]?.name ?? 'unknown'] : [],
     );
+    this.lastFailures = results.flatMap((result, index) => {
+      const name = FETCHES[index]?.name ?? 'unknown';
+      if (result.status === 'fulfilled') {
+        this.failureCounts.delete(name);
+        return [];
+      }
+      const consecutive = (this.failureCounts.get(name) ?? 0) + 1;
+      this.failureCounts.set(name, consecutive);
+      return [endpointFailure(name, result.reason, consecutive)];
+    });
     const locked = results.find(
       (result): result is PromiseRejectedResult =>
         result.status === 'rejected' && result.reason instanceof IsapiLockedError,
@@ -202,11 +423,46 @@ export class HealthService {
       clock,
       storage,
       channels,
-      media: mediaReachable === null ? null : { reachable: mediaReachable, checkedAt: serverTime },
+      media:
+        mediaProbe === null
+          ? null
+          : {
+              reachable: mediaProbe.reachable,
+              checkedAt: serverTime,
+              ...(mediaProbe.streams ? { streams: mediaProbe.streams } : {}),
+            },
       ...toStatus(value('status')),
       warnings,
     };
   }
+}
+
+/** Reduce a fetch failure to log-safe fields: codes only, never messages or bodies. */
+function endpointFailure(name: string, reason: unknown, consecutive: number): EndpointFailure {
+  if (reason instanceof IsapiLockedError) {
+    return {
+      name,
+      code: 'device_locked',
+      retryAfterSeconds: reason.retryAfterSeconds,
+      consecutive,
+    };
+  }
+  if (reason instanceof IsapiDeviceError) {
+    return {
+      name,
+      code: 'device_error',
+      status: reason.statusCode,
+      ...(reason.subStatusCode ? { subStatusCode: reason.subStatusCode } : {}),
+      consecutive,
+    };
+  }
+  if (reason instanceof IsapiHttpError) {
+    return { name, code: 'http_error', status: reason.status, consecutive };
+  }
+  if (reason instanceof IsapiError) {
+    return { name, code: reason.code, consecutive };
+  }
+  return { name, code: 'unknown', consecutive };
 }
 
 /**

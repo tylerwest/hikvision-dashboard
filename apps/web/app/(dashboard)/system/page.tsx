@@ -1,10 +1,12 @@
 'use client';
 
+import { useState } from 'react';
 import { Freshness } from '@/components/shell/freshness';
 import { DeviceCard } from '@/components/system/device-card';
 import { StatCard } from '@/components/system/stat-card';
 import { WarningBanner } from '@/components/system/warning-banner';
 import { useSystemInfo, useWarnings } from '@/hooks/use-system';
+import { apiFetch } from '@/lib/api';
 import { queryFreshness, useHealth } from '@/lib/query';
 import { formatFreeSpace, formatUptime } from '@/lib/system';
 
@@ -15,6 +17,27 @@ export default function SystemPage() {
   const data = info.data;
   const online = health.data?.channels.filter((channel) => channel.online).length ?? 0;
   const freshness = queryFreshness(info, { pollMs: 30_000 });
+  const [diagnosticsBusy, setDiagnosticsBusy] = useState(false);
+  const [diagnosticsError, setDiagnosticsError] = useState<string | null>(null);
+
+  async function downloadDiagnostics() {
+    setDiagnosticsBusy(true);
+    setDiagnosticsError(null);
+    try {
+      const diagnostics = await apiFetch<unknown>('/api/system/diagnostics');
+      const blob = new Blob([JSON.stringify(diagnostics, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `diagnostics-${new Date().toISOString().replace(/[-:]/g, '').slice(0, 15)}.json`;
+      link.click();
+      URL.revokeObjectURL(url);
+    } catch {
+      setDiagnosticsError('Diagnostics download failed. Try again.');
+    } finally {
+      setDiagnosticsBusy(false);
+    }
+  }
 
   return (
     <>
@@ -22,7 +45,20 @@ export default function SystemPage() {
         <div>
           <h1>System</h1>
         </div>
+        <button
+          className="button subtle"
+          type="button"
+          disabled={diagnosticsBusy}
+          onClick={() => void downloadDiagnostics()}
+        >
+          {diagnosticsBusy ? 'Preparing…' : 'Download diagnostics'}
+        </button>
       </div>
+      {diagnosticsError ? (
+        <p className="muted" role="alert">
+          {diagnosticsError}
+        </p>
+      ) : null}
 
       <WarningBanner
         warnings={warnings.data}

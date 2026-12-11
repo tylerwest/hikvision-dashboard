@@ -19,6 +19,7 @@ import { PlaybackMediaService, type PlaybackMedia } from './jobs/playback-media.
 import { ThumbnailIndexService, type Thumbnails } from './jobs/thumbnail-index.js';
 import { ThumbnailScheduler } from './jobs/thumbnail-scheduler.js';
 import { ChannelService, type LiveClient } from './lib/channels.js';
+import { ClientEventsStore } from './lib/client-events.js';
 import { Go2RtcClient } from './lib/go2rtc.js';
 import { HealthService } from './lib/health.js';
 import { LiveStreamsService } from './lib/live.js';
@@ -48,6 +49,7 @@ export interface ServiceOverrides {
   loginLimiter?: LoginRateLimiter;
   auditStore?: AuditStore;
   authenticate?: (username: string, password: string) => Promise<boolean>;
+  clientEvents?: ClientEventsStore;
   now?: () => number;
 }
 
@@ -74,6 +76,9 @@ export interface AppServices {
    */
   recordedBusy: () => boolean;
   writeClient: WriteClient;
+  clientEvents: ClientEventsStore;
+  /** Server-side health poll timer; undefined while `HEALTH_POLL_SECONDS` is 0. */
+  healthPoll: NodeJS.Timeout | undefined;
   sessions: SessionStore;
   sessionSweep: NodeJS.Timeout;
   loginLimiter: LoginRateLimiter;
@@ -90,6 +95,10 @@ export function createServices(
   config: AppConfig,
   options: ServiceOverrides = {},
 ): AppServices {
+  const isapiLog = app.log.child({ component: 'isapi' });
+  const go2rtcLog = app.log.child({ component: 'go2rtc' });
+  const healthLog = app.log.child({ component: 'health' });
+  const ffmpegLog = app.log.child({ component: 'ffmpeg' });
   const client =
     options.client ??
     new IsapiClient({
@@ -97,7 +106,7 @@ export function createServices(
       port: config.NVR_HTTP_PORT,
       user: config.NVR_USER,
       pass: config.NVR_PASS,
-      logger: app.log,
+      logger: isapiLog,
     });
 
   // Export downloads hold one ISAPI socket open for the whole segment. Give
@@ -110,7 +119,7 @@ export function createServices(
       port: config.NVR_HTTP_PORT,
       user: config.NVR_USER,
       pass: config.NVR_PASS,
-      logger: app.log,
+      logger: isapiLog,
       dispatcher: new Agent({ connections: 2, pipelining: 0 }),
     });
 
@@ -122,7 +131,7 @@ export function createServices(
     options.go2rtc ??
     new Go2RtcClient({
       url: config.GO2RTC_URL,
-      logger: app.log,
+      logger: go2rtcLog,
     });
 
   const live =
@@ -131,7 +140,7 @@ export function createServices(
       channels,
       go2rtc,
       config,
-      logger: app.log,
+      logger: app.log.child({ component: 'live' }),
     });
 
   // The media plane is independent of the NVR: health reports it separately so
@@ -142,11 +151,22 @@ export function createServices(
   const health =
     options.healthService ??
     new HealthService(client, {
-      mediaCheck: () => go2rtc.isReachable(),
+      logger: healthLog,
+      mediaCheck: () => go2rtc.probeStreams(),
       onRecovered: () => {
         void live.reconnect('device recovered');
       },
     });
+
+  // Optional server-side poll so transitions are observed and logged while
+  // no browser is open. Off by default: it spends read-only ISAPI requests.
+  let healthPoll: NodeJS.Timeout | undefined;
+  if (config.HEALTH_POLL_SECONDS > 0) {
+    healthPoll = setInterval(() => {
+      void health.get().catch(() => undefined);
+    }, config.HEALTH_POLL_SECONDS * 1_000);
+    healthPoll.unref?.();
+  }
 
   const recordings =
     options.recordings ??
@@ -157,7 +177,7 @@ export function createServices(
     options.playbackService ??
     new PlaybackService({
       config,
-      logger: app.log,
+      logger: app.log.child({ component: 'playback' }),
     });
   // Operator-owned preview policy; System → Configuration can change it at runtime.
   const thumbnailPolicy = { retentionDays: config.THUMBNAIL_RETENTION_DAYS };
@@ -181,7 +201,7 @@ export function createServices(
       dir: config.THUMBNAIL_DIR,
       cacheBytes: config.THUMBNAIL_CACHE_BYTES,
       retentionDays: () => thumbnailPolicy.retentionDays,
-      logger: app.log,
+      logger: app.log.child({ component: 'thumbnails' }),
       isDeviceBusy: recordedBusy,
     });
   const playbackMedia =
@@ -189,7 +209,7 @@ export function createServices(
     new PlaybackMediaService({
       config,
       ffmpegPath: config.FFMPEG_PATH,
-      logger: app.log,
+      logger: app.log.child({ component: 'playback-media' }),
       // A preview pass must not sit in front of the player's stream.
       beforeOpen: async () => {
         await playbackThumbnails.cancel();
@@ -199,7 +219,8 @@ export function createServices(
       },
     });
   const exportRunner =
-    options.exportRunner ?? new FfmpegExportRunner({ ffmpegPath: config.FFMPEG_PATH });
+    options.exportRunner ??
+    new FfmpegExportRunner({ ffmpegPath: config.FFMPEG_PATH, logger: ffmpegLog });
   const segmentDownloader =
     options.segmentDownloader ??
     new IsapiSegmentDownloader({
@@ -223,13 +244,14 @@ export function createServices(
       onIdle: () => {
         thumbnailScheduler.kick();
       },
-      logger: app.log,
+      logger: app.log.child({ component: 'exports' }),
       maxDurationSeconds: config.EXPORT_MAX_MINUTES * 60,
       maxBytes: config.EXPORT_MAX_BYTES,
       ttlMs: config.EXPORT_TTL_MS,
     });
   const baseFrameExtractor =
-    options.frameExtractor ?? new FfmpegFrameExtractor({ ffmpegPath: config.FFMPEG_PATH });
+    options.frameExtractor ??
+    new FfmpegFrameExtractor({ ffmpegPath: config.FFMPEG_PATH, logger: ffmpegLog });
   const frameExtractor: FrameExtractor = {
     extract: async (extractionOptions) => {
       // Tier 2 serializes: a snapshot never opens a recorded stream while
@@ -264,7 +286,7 @@ export function createServices(
         const document = await health.get();
         return document.clock?.deviceTime ?? null;
       },
-      logger: app.log,
+      logger: app.log.child({ component: 'thumbnails' }),
     });
   void playbackThumbnails
     .reconcile()
@@ -286,8 +308,9 @@ export function createServices(
   const authenticate =
     options.authenticate ??
     createDeviceAuthenticator(config, {
-      logger: app.log,
+      logger: app.log.child({ component: 'device-auth' }),
     });
+  const clientEvents = options.clientEvents ?? new ClientEventsStore();
   const audit =
     options.auditStore ??
     new JsonlAuditStore({
@@ -314,6 +337,8 @@ export function createServices(
     frameExtractor,
     recordedBusy,
     writeClient: client as unknown as WriteClient,
+    clientEvents,
+    healthPoll,
     sessions,
     sessionSweep,
     loginLimiter,

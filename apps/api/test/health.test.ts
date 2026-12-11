@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { ENDPOINTS } from '../src/isapi/endpoints.js';
 import { IsapiLockedError } from '../src/isapi/errors.js';
 import { HealthService, type HealthClient } from '../src/lib/health.js';
@@ -256,5 +256,102 @@ describe('HealthService', () => {
     });
 
     expect((await service.get()).media?.reachable).toBe(false);
+  });
+
+  it('logs degraded and recovered transitions once, with failure detail', async () => {
+    const logger = { info: vi.fn(), warn: vi.fn() };
+    const client = new StubClient(documents(), new Set(Object.values(ENDPOINTS)));
+    let now = 0;
+    const service = new HealthService(client, { now: () => now, logger });
+
+    await service.get();
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: 'device.degraded',
+        failures: expect.arrayContaining([
+          expect.objectContaining({ name: 'deviceInfo', consecutive: 1 }),
+        ]),
+      }),
+      'device.degraded',
+    );
+
+    // Still degraded on the next build: no duplicate transition line.
+    now += 11_000;
+    await service.get();
+    expect(logger.warn.mock.calls.filter((call) => call[1] === 'device.degraded')).toHaveLength(1);
+
+    client.failing.clear();
+    now += 11_000;
+    await service.get();
+    expect(logger.info).toHaveBeenCalledWith(
+      expect.objectContaining({ event: 'device.recovered', rebooted: false }),
+      'device.recovered',
+    );
+    expect(service.transitions().map((entry) => entry.event)).toEqual([
+      'device.degraded',
+      'device.recovered',
+    ]);
+    expect(service.failureCountsSnapshot()).toEqual({});
+  });
+
+  it('logs channel flips and producerless media streams', async () => {
+    const logger = { info: vi.fn(), warn: vi.fn() };
+    const docs = documents();
+    const client = new StubClient(docs);
+    let now = 0;
+    let streams = [{ name: 'ch1_sub', producers: 1, consumers: 1 }];
+    const service = new HealthService(client, {
+      now: () => now,
+      logger,
+      mediaCheck: async () => ({ reachable: true, streams }),
+    });
+
+    await service.get();
+
+    now += 11_000;
+    const statusList = docs[ENDPOINTS.channelsStatus] as {
+      InputProxyChannelStatusList: { InputProxyChannelStatus: Array<{ online: string }> };
+    };
+    const first = statusList.InputProxyChannelStatusList.InputProxyChannelStatus[0];
+    if (first) first.online = 'false';
+    streams = [{ name: 'ch1_sub', producers: 0, consumers: 1 }];
+    await service.get();
+
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ event: 'channel.offline', channel: 1 }),
+      'channel.offline',
+    );
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ event: 'media.producerless', stream: 'ch1_sub' }),
+      'media.producerless',
+    );
+
+    now += 11_000;
+    if (first) first.online = 'true';
+    streams = [{ name: 'ch1_sub', producers: 1, consumers: 1 }];
+    await service.get();
+    expect(logger.info).toHaveBeenCalledWith(
+      expect.objectContaining({ event: 'channel.online', channel: 1 }),
+      'channel.online',
+    );
+    expect(logger.info).toHaveBeenCalledWith(
+      expect.objectContaining({ event: 'media.producer_restored', stream: 'ch1_sub' }),
+      'media.producer_restored',
+    );
+  });
+
+  it('logs device.locked when the account locks', async () => {
+    const logger = { info: vi.fn(), warn: vi.fn() };
+    const lockedClient: HealthClient = {
+      async get<T>(): Promise<T> {
+        throw new IsapiLockedError(900);
+      },
+    };
+    await new HealthService(lockedClient, { logger }).get();
+
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ event: 'device.locked', retryAfterSeconds: 900 }),
+      'device.locked',
+    );
   });
 });

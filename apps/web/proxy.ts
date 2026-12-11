@@ -79,6 +79,9 @@ export function proxy(request: NextRequest): NextResponse {
     // Forward the browser-facing host so the API can derive the go2rtc origin
     // for /api/streams without a per-site setting.
     const forwardedHeaders = new Headers(request.headers);
+    if (!forwardedHeaders.has('x-request-id')) {
+      forwardedHeaders.set('x-request-id', crypto.randomUUID());
+    }
     forwardedHeaders.set('x-forwarded-host', request.headers.get('host') ?? request.nextUrl.host);
     forwardedHeaders.set('x-forwarded-proto', request.nextUrl.protocol.replace(':', ''));
     return withSecurityHeaders(

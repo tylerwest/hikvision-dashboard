@@ -9,6 +9,7 @@ export const TEST_CONFIG: AppConfig = {
   NODE_ENV: 'test',
   PORT: 3000,
   LOG_LEVEL: 'silent',
+  HEALTH_POLL_SECONDS: 0,
   NVR_HOST: '192.0.2.10',
   NVR_USER: 'admin',
   NVR_PASS: 'test-password',
@@ -34,6 +35,7 @@ export const TEST_CONFIG: AppConfig = {
   NTP_SERVER: 'pool.ntp.org',
   NTP_PORT: 123,
   CONFIG_PATH: './.data/test-config.json',
+  LOG_DIR: './.data/test-logs',
 };
 
 export const unavailableClient: LiveClient = {

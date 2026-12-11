@@ -74,8 +74,15 @@ export class ExportSlotBusyError extends Error {
   }
 }
 
+export interface FfmpegLogger {
+  debug: (fields: object, message?: string) => void;
+  info: (fields: object, message?: string) => void;
+  warn: (fields: object, message?: string) => void;
+}
+
 export interface FfmpegExportRunnerOptions {
   ffmpegPath: string;
+  logger?: FfmpegLogger;
 }
 
 /**
@@ -84,10 +91,12 @@ export interface FfmpegExportRunnerOptions {
  */
 export class FfmpegExportRunner implements ExportRunner {
   private readonly ffmpegPath: string;
+  private readonly logger: FfmpegLogger | undefined;
   private active: ChildProcess | null = null;
 
   constructor(options: FfmpegExportRunnerOptions) {
     this.ffmpegPath = options.ffmpegPath;
+    this.logger = options.logger;
   }
 
   cancel(): void {
@@ -99,13 +108,22 @@ export class FfmpegExportRunner implements ExportRunner {
     // One slot deadline shared by both attempts: a slot held by playback
     // must not burn a full window on copy and another on transcode.
     const slotDeadline = Date.now() + SLOT_WAIT_MS;
+    const startedAt = Date.now();
     try {
       await this.runAttemptWithSlotRetry(options, 'copy', slotDeadline);
     } catch (error) {
       if (error instanceof ExportCanceledError || error instanceof ExportSlotBusyError) throw error;
+      this.logger?.warn(
+        { mode: 'copy', reason: redactRtsp(messageOf(error)) },
+        'ffmpeg copy failed; trying transcode',
+      );
       await safeUnlink(options.outputPath);
       await this.runAttemptWithSlotRetry(options, 'transcode', slotDeadline);
     }
+    this.logger?.debug(
+      { input: options.input ?? 'rtsp', durationMs: Date.now() - startedAt },
+      'ffmpeg export attempt finished',
+    );
 
     const info = await stat(options.outputPath);
     if (info.size === 0) {
@@ -126,9 +144,18 @@ export class FfmpegExportRunner implements ExportRunner {
     mode: 'copy' | 'transcode',
     deadline: number,
   ): Promise<void> {
+    const startedAt = Date.now();
+    let attempts = 0;
     for (;;) {
+      attempts += 1;
       try {
         await this.runAttempt(options, mode);
+        if (attempts > 1) {
+          this.logger?.info(
+            { mode, attempts, waitedMs: Date.now() - startedAt },
+            'ffmpeg recorded slot acquired after retries',
+          );
+        }
         return;
       } catch (error) {
         // File inputs never touch the recorded slot; a `453`-looking string
@@ -143,9 +170,16 @@ export class FfmpegExportRunner implements ExportRunner {
           (isRecordedSlotBusy(messageOf(error)) || isSlotOpenTimeout(messageOf(error)));
         if (!slotBusy) throw error;
         if (Date.now() >= deadline) {
+          this.logger?.warn(
+            { mode, attempts, waitedMs: Date.now() - startedAt },
+            'ffmpeg recorded slot stayed busy',
+          );
           throw new ExportSlotBusyError(
             `recorded slot stayed busy: ${redactRtsp(messageOf(error))}`,
           );
+        }
+        if (attempts === 1) {
+          this.logger?.debug({ mode, attempts }, 'ffmpeg recorded slot busy; retrying');
         }
         await delay(Math.min(SLOT_RETRY_MS, Math.max(0, deadline - Date.now())));
       }
@@ -153,6 +187,10 @@ export class FfmpegExportRunner implements ExportRunner {
   }
 
   private runAttempt(options: ExportRunOptions, mode: 'copy' | 'transcode'): Promise<void> {
+    this.logger?.debug(
+      { mode, input: options.input ?? 'rtsp', durationSeconds: options.durationSeconds },
+      'ffmpeg attempt started',
+    );
     const duration = Math.max(0.1, options.durationSeconds);
     const args = ['-hide_banner', '-nostdin', '-y'];
     if (options.input !== 'file') {
@@ -245,18 +283,37 @@ export class FfmpegExportRunner implements ExportRunner {
 
 export class FfmpegFrameExtractor implements FrameExtractor {
   private readonly ffmpegPath: string;
+  private readonly logger: FfmpegLogger | undefined;
 
   constructor(options: FfmpegExportRunnerOptions) {
     this.ffmpegPath = options.ffmpegPath;
+    this.logger = options.logger;
   }
 
   async extract(options: FrameExtractOptions): Promise<Buffer> {
-    const deadline = Date.now() + (options.timeoutMs ?? 30_000);
+    const startedAt = Date.now();
+    const deadline = startedAt + (options.timeoutMs ?? 30_000);
+    let attempts = 0;
     for (;;) {
+      attempts += 1;
       try {
-        return await this.extractOnce(options, Math.max(1_000, deadline - Date.now()));
+        const frame = await this.extractOnce(options, Math.max(1_000, deadline - Date.now()));
+        this.logger?.debug(
+          { bytes: frame.length, attempts, durationMs: Date.now() - startedAt },
+          'ffmpeg snapshot extracted',
+        );
+        return frame;
       } catch (error) {
-        if (!isRecordedSlotBusy(messageOf(error)) || Date.now() >= deadline) throw error;
+        if (!isRecordedSlotBusy(messageOf(error)) || Date.now() >= deadline) {
+          this.logger?.warn(
+            { attempts, durationMs: Date.now() - startedAt, reason: redactRtsp(messageOf(error)) },
+            'ffmpeg snapshot failed',
+          );
+          throw error;
+        }
+        if (attempts === 1) {
+          this.logger?.debug({ attempts }, 'ffmpeg snapshot slot busy; retrying');
+        }
         await delay(SLOT_RETRY_MS);
       }
     }
