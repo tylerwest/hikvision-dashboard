@@ -64,6 +64,9 @@ async function installMocks(page: Page) {
       expiresAt: '2026-12-02T12:00:00.000Z',
     }),
   );
+  await page.route('**/api/system/throughput', (route) =>
+    json(route, { networkRxBytesPerSecond: 12_500_000, sampledAt: new Date().toISOString() }),
+  );
 }
 
 test.describe('mobile layout at 390 px', () => {

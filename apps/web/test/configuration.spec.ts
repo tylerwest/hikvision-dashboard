@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
 
 const WEB_URL = process.env.WEB_URL ?? 'http://127.0.0.1:3001';
 
@@ -13,6 +13,7 @@ const CONFIG_DOC = {
       hasPassword: true,
     },
     thumbnails: { retentionDays: 1 },
+    bandwidth: { maxMbPerSecond: 18, backgroundPercent: 70 },
     updatedAt: '2026-12-04T12:00:00.000Z',
   },
   deployment: {
@@ -25,6 +26,19 @@ const CONFIG_DOC = {
   },
 };
 
+async function mockThroughput(page: Page) {
+  await page.route('**/api/system/throughput', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        networkRxBytesPerSecond: null,
+        sampledAt: new Date().toISOString(),
+      }),
+    }),
+  );
+}
+
 /**
  * The Configuration pane is a signed-in surface. Mock the API so this runs
  * without a device; the live container pass verifies the real save.
@@ -34,6 +48,7 @@ test.describe('system configuration', () => {
     let savedBody: Record<string, unknown> | null = null;
 
     await context.addCookies([{ name: 'sid', value: 'test-session', url: WEB_URL }]);
+    await mockThroughput(page);
 
     await page.route('**/api/setup', async (route) => {
       await route.fulfill({
@@ -121,6 +136,7 @@ test.describe('system configuration', () => {
   test('warns before saving a shorter preview retention', async ({ page, context }) => {
     let saved: Record<string, unknown> | null = null;
     await context.addCookies([{ name: 'sid', value: 'test-session', url: WEB_URL }]);
+    await mockThroughput(page);
 
     await page.route('**/api/setup', (route) =>
       route.fulfill({ status: 200, contentType: 'application/json', body: '{"required":false}' }),
@@ -187,9 +203,104 @@ test.describe('system configuration', () => {
     expect(saved).toEqual({ retentionDays: 3 });
   });
 
+  test('saves bandwidth limits for preview downloads', async ({ page, context }) => {
+    let saved: Record<string, unknown> | null = null;
+    let storedBandwidth = { maxMbPerSecond: 18, backgroundPercent: 70 };
+    await context.addCookies([{ name: 'sid', value: 'test-session', url: WEB_URL }]);
+    await mockThroughput(page);
+
+    await page.route('**/api/setup', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: '{"required":false}' }),
+    );
+    await page.route('**/api/session', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          user: { name: 'admin' },
+          csrfToken: 'test-csrf',
+          expiresAt: '2026-12-05T12:00:00.000Z',
+        }),
+      }),
+    );
+    await page.route('**/api/health', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          degraded: false,
+          checkedAt: '2026-12-04T12:00:00.000Z',
+          accountLock: null,
+          device: null,
+          clock: null,
+          storage: null,
+          channels: [],
+          media: { reachable: true, checkedAt: '2026-12-04T12:00:00.000Z' },
+          warnings: [],
+        }),
+      }),
+    );
+    await page.route('**/api/config/bandwidth', (route) => {
+      saved = route.request().postDataJSON() as Record<string, unknown>;
+      storedBandwidth = saved as { maxMbPerSecond: number; backgroundPercent: number };
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(storedBandwidth),
+      });
+    });
+    await page.route('**/api/config', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          ...CONFIG_DOC,
+          config: { ...CONFIG_DOC.config, bandwidth: storedBandwidth },
+        }),
+      }),
+    );
+
+    await page.goto('/system/configuration');
+    await expect(page.getByRole('heading', { name: 'Bandwidth' })).toBeVisible();
+    await expect(page.getByLabel('Total from NVR')).toHaveValue('18');
+    await expect(page.getByLabel('Background previews')).toHaveValue('70');
+    await expect(page.getByText('Previews use up to 12.6 MB/s.')).toBeVisible();
+
+    await page.getByLabel('Total from NVR').fill('0');
+    await expect(
+      page.getByText(
+        'Enter a total between 1 and 100 MB/s in half steps and previews between 1% and 100%.',
+      ),
+    ).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Save bandwidth' })).toBeDisabled();
+    await expect(page.getByText(/Previews use up to/)).toHaveCount(0);
+    expect(saved).toBeNull();
+
+    await page.getByLabel('Total from NVR').fill('25.3');
+    await expect(page.getByRole('button', { name: 'Save bandwidth' })).toBeDisabled();
+    await expect(page.getByText(/Previews use up to/)).toHaveCount(0);
+    expect(saved).toBeNull();
+
+    await page.getByLabel('Total from NVR').fill('25');
+    await page.getByLabel('Background previews').fill('40.5');
+    await expect(page.getByRole('button', { name: 'Save bandwidth' })).toBeDisabled();
+    await expect(page.getByText(/Previews use up to/)).toHaveCount(0);
+    expect(saved).toBeNull();
+
+    await page.getByLabel('Background previews').fill('40');
+    await expect(page.getByText('Previews use up to 10.0 MB/s.')).toBeVisible();
+
+    await page.getByRole('button', { name: 'Save bandwidth' }).click();
+    await expect(page.getByText('Saved. Previews use up to 10.0 MB/s.')).toBeVisible();
+    expect(saved).toEqual({ maxMbPerSecond: 25, backgroundPercent: 40 });
+    await expect(page.getByLabel('Total from NVR')).toHaveValue('25');
+    await expect(page.getByLabel('Background previews')).toHaveValue('40');
+  });
+
   test('confirms before restarting the device', async ({ page, context }) => {
     let rebootCalls = 0;
     await context.addCookies([{ name: 'sid', value: 'test-session', url: WEB_URL }]);
+    await mockThroughput(page);
 
     await page.route('**/api/setup', (route) =>
       route.fulfill({ status: 200, contentType: 'application/json', body: '{"required":false}' }),
@@ -256,6 +367,7 @@ test.describe('system configuration', () => {
   }) => {
     let rebooted = false;
     await context.addCookies([{ name: 'sid', value: 'test-session', url: WEB_URL }]);
+    await mockThroughput(page);
 
     await page.route('**/api/setup', (route) =>
       route.fulfill({ status: 200, contentType: 'application/json', body: '{"required":false}' }),
@@ -329,6 +441,7 @@ test.describe('system configuration', () => {
   }) => {
     let rebootCalls = 0;
     await context.addCookies([{ name: 'sid', value: 'test-session', url: WEB_URL }]);
+    await mockThroughput(page);
 
     await page.route('**/api/setup', (route) =>
       route.fulfill({ status: 200, contentType: 'application/json', body: '{"required":false}' }),

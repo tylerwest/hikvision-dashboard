@@ -11,6 +11,7 @@ export interface PublicDeviceConfig {
     hasPassword: true;
   };
   thumbnails: { retentionDays: number };
+  bandwidth?: { maxMbPerSecond: number; backgroundPercent: number };
   updatedAt?: string;
 }
 
@@ -85,6 +86,19 @@ export function saveThumbnailRetention(
   return apiFetch('/api/config/thumbnails', {
     method: 'PUT',
     body: JSON.stringify({ retentionDays }),
+    csrfToken,
+  });
+}
+
+/** Save the NVR download cap shared by preview downloads. */
+export function saveBandwidth(
+  maxMbPerSecond: number,
+  backgroundPercent: number,
+  csrfToken: string,
+): Promise<{ maxMbPerSecond: number; backgroundPercent: number }> {
+  return apiFetch('/api/config/bandwidth', {
+    method: 'PUT',
+    body: JSON.stringify({ maxMbPerSecond, backgroundPercent }),
     csrfToken,
   });
 }

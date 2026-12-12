@@ -267,6 +267,9 @@ async function installEditorMocks(page: Page): Promise<Mocks> {
     }),
   );
   await page.route('**/api/health', (route) => json(route, HEALTH_DOC));
+  await page.route('**/api/system/throughput', (route) =>
+    json(route, { networkRxBytesPerSecond: 12_500_000, sampledAt: new Date().toISOString() }),
+  );
   await page.route('**/api/channels', (route) => json(route, CHANNELS_DOC));
   await page.route('**/api/warnings', (route) => json(route, []));
   await page.route('**/api/audit**', (route) => json(route, AUDIT_DOC));

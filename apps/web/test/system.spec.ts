@@ -214,6 +214,16 @@ async function installSystemMocks(page: Page) {
       body: JSON.stringify(HEALTH_DOC),
     }),
   );
+  await page.route('**/api/system/throughput', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        networkRxBytesPerSecond: 12_500_000,
+        sampledAt: new Date().toISOString(),
+      }),
+    }),
+  );
   await page.route('**/api/channels', (route) =>
     route.fulfill({
       status: 200,
@@ -314,8 +324,7 @@ test.describe('Read-only system pages (mocked device)', () => {
     await expect(page.getByText('02:00:00:00:00:00')).toBeVisible();
     await expect(page.getByText('3%')).toBeVisible();
     await expect(page.getByText('131d 0h').first()).toBeVisible();
-    await expect(page.getByText('Download from NVR')).toBeVisible();
-    await expect(page.getByText('100 Mbit/s')).toBeVisible();
+    await expect(page.locator('footer').getByText('12.5 MB/s')).toBeVisible();
     await expect(page.locator('.warning-item')).toHaveCount(3);
     await expect(page.getByText('UPnP is enabled.')).toBeVisible();
     await expect(page.getByText('2 channels offline.')).toBeVisible();

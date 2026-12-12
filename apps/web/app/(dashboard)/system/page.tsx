@@ -8,7 +8,7 @@ import { WarningBanner } from '@/components/system/warning-banner';
 import { useSystemInfo, useWarnings } from '@/hooks/use-system';
 import { apiFetch } from '@/lib/api';
 import { queryFreshness, useHealth, useSession } from '@/lib/query';
-import { formatFreeSpace, formatThroughput, formatUptime } from '@/lib/system';
+import { formatFreeSpace, formatUptime } from '@/lib/system';
 
 export default function SystemPage() {
   const session = useSession();
@@ -124,15 +124,6 @@ export default function SystemPage() {
               value={`${online} / ${health.data?.channels.length ?? '—'} online`}
               detail={formatFreeSpace(health.data?.storage?.freeMb)}
               tone={online === 0 ? 'warning' : 'ok'}
-            />
-            <StatCard
-              label="Download from NVR"
-              value={formatThroughput(health.data?.networkRxBytesPerSecond)}
-              detail={
-                health.data?.networkRxBytesPerSecond != null
-                  ? 'Everything received by this container'
-                  : 'Unavailable'
-              }
             />
           </div>
         </>

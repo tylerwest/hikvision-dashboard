@@ -8,12 +8,14 @@ import type { HealthDocument } from '@/lib/types';
 import {
   fetchConfiguration,
   rebootDevice,
+  saveBandwidth,
   saveConfiguration,
   saveThumbnailRetention,
   testConfiguration,
   type ConfigurationDocument,
 } from '@/lib/config';
 import { waitForConfigured } from '@/lib/setup';
+import { formatThroughput } from '@/lib/system';
 
 interface FormState {
   host: string;
@@ -62,6 +64,11 @@ export function ConfigurationPanel() {
   const [retentionNotice, setRetentionNotice] = useState<string | null>(null);
   const [retentionError, setRetentionError] = useState<string | null>(null);
   const [retentionBusy, setRetentionBusy] = useState(false);
+  const [bandwidthMax, setBandwidthMax] = useState('18');
+  const [backgroundPercent, setBackgroundPercent] = useState('70');
+  const [bandwidthNotice, setBandwidthNotice] = useState<string | null>(null);
+  const [bandwidthError, setBandwidthError] = useState<string | null>(null);
+  const [bandwidthBusy, setBandwidthBusy] = useState(false);
   const [confirmReboot, setConfirmReboot] = useState(false);
   const [rebootNotice, setRebootNotice] = useState<string | null>(null);
   const [rebootError, setRebootError] = useState<string | null>(null);
@@ -105,6 +112,8 @@ export function ConfigurationPanel() {
     if (configuration.data) {
       setForm(formFrom(configuration.data));
       setRetention(String(configuration.data.config.thumbnails.retentionDays));
+      setBandwidthMax(String(configuration.data.config.bandwidth?.maxMbPerSecond ?? 18));
+      setBackgroundPercent(String(configuration.data.config.bandwidth?.backgroundPercent ?? 70));
     }
   }, [configuration.data]);
 
@@ -218,6 +227,52 @@ export function ConfigurationPanel() {
       setRetentionError(errorText(caught));
     } finally {
       setRetentionBusy(false);
+    }
+  };
+
+  const bandwidthMaxValue = Number(bandwidthMax);
+  const backgroundPercentValue = Number(backgroundPercent);
+  const bandwidthValid =
+    Number.isFinite(bandwidthMaxValue) &&
+    bandwidthMaxValue >= 1 &&
+    bandwidthMaxValue <= 100 &&
+    Number.isInteger(bandwidthMaxValue * 2) &&
+    Number.isInteger(backgroundPercentValue) &&
+    backgroundPercentValue >= 1 &&
+    backgroundPercentValue <= 100;
+  const bandwidthValidationError =
+    'Enter a total between 1 and 100 MB/s in half steps and previews between 1% and 100%.';
+  const previewMbPerSecond = (bandwidthMaxValue * backgroundPercentValue) / 100;
+  const previewHint = bandwidthValid
+    ? `Previews use up to ${formatThroughput(previewMbPerSecond * 1_000_000)}.`
+    : null;
+
+  const saveBandwidthSettings = async () => {
+    if (!csrfToken) {
+      setBandwidthError('Your session has expired. Sign in again.');
+      return;
+    }
+    if (!bandwidthValid) {
+      setBandwidthError(bandwidthValidationError);
+      return;
+    }
+    setBandwidthBusy(true);
+    setBandwidthError(null);
+    setBandwidthNotice(null);
+    try {
+      const saved = await saveBandwidth(bandwidthMaxValue, backgroundPercentValue, csrfToken);
+      setBandwidthMax(String(saved.maxMbPerSecond));
+      setBackgroundPercent(String(saved.backgroundPercent));
+      setBandwidthNotice(
+        `Saved. Previews use up to ${formatThroughput(
+          (saved.maxMbPerSecond * saved.backgroundPercent * 1_000_000) / 100,
+        )}.`,
+      );
+      await configuration.refetch();
+    } catch (caught) {
+      setBandwidthError(errorText(caught));
+    } finally {
+      setBandwidthBusy(false);
     }
   };
 
@@ -491,6 +546,82 @@ export function ConfigurationPanel() {
             </button>
           </div>
         )}
+      </section>
+
+      <section className="panel" aria-labelledby="bandwidth-settings">
+        <div className="panel-heading">
+          <div>
+            <h2 id="bandwidth-settings">Bandwidth</h2>
+            <p className="muted small">
+              Preview downloads run in the background. Cap them so live view and playback keep
+              headroom.
+            </p>
+          </div>
+        </div>
+
+        <div className="setup-grid">
+          <label className="field field-narrow">
+            <span>Total from NVR (MB/s)</span>
+            <input
+              type="number"
+              min={1}
+              max={100}
+              step={0.5}
+              inputMode="decimal"
+              value={bandwidthMax}
+              onChange={(event) => {
+                setBandwidthMax(event.target.value);
+                setBandwidthError(null);
+                setBandwidthNotice(null);
+              }}
+              disabled={bandwidthBusy}
+            />
+          </label>
+          <label className="field field-narrow">
+            <span>Background previews (%)</span>
+            <input
+              type="number"
+              min={1}
+              max={100}
+              step={1}
+              inputMode="numeric"
+              value={backgroundPercent}
+              onChange={(event) => {
+                setBackgroundPercent(event.target.value);
+                setBandwidthError(null);
+                setBandwidthNotice(null);
+              }}
+              disabled={bandwidthBusy}
+            />
+          </label>
+        </div>
+
+        {previewHint ? <p className="muted small">{previewHint}</p> : null}
+
+        {bandwidthError ? (
+          <p className="form-error" role="alert">
+            {bandwidthError}
+          </p>
+        ) : bandwidthNotice ? (
+          <p className="form-status" role="status">
+            {bandwidthNotice}
+          </p>
+        ) : !bandwidthValid ? (
+          <p className="form-error" role="alert">
+            {bandwidthValidationError}
+          </p>
+        ) : null}
+
+        <div className="setup-actions">
+          <button
+            className="button primary"
+            type="button"
+            disabled={!bandwidthValid || bandwidthBusy || !csrfToken}
+            onClick={() => void saveBandwidthSettings()}
+          >
+            {bandwidthBusy ? 'Saving…' : 'Save bandwidth'}
+          </button>
+        </div>
       </section>
 
       <section className="panel" aria-labelledby="device-settings">

@@ -137,6 +137,16 @@ async function installMockBrowserEnvironment(page: Page) {
       body: JSON.stringify(HEALTH_DOC),
     }),
   );
+  await page.route('**/api/system/throughput', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        networkRxBytesPerSecond: 12_500_000,
+        sampledAt: new Date().toISOString(),
+      }),
+    }),
+  );
   await page.route('**/api/channels', (route) =>
     route.fulfill({
       status: 200,

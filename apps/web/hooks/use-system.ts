@@ -6,6 +6,7 @@ import type {
   SystemInfo,
   SystemNetwork,
   SystemStorage,
+  SystemThroughput,
   SystemTime,
   SystemUser,
   SystemWarning,
@@ -13,6 +14,7 @@ import type {
 } from '../lib/system';
 
 export const systemQueryKeys = {
+  throughput: ['system', 'throughput'] as const,
   info: ['system', 'info'] as const,
   time: ['system', 'time'] as const,
   network: ['system', 'network'] as const,
@@ -20,6 +22,18 @@ export const systemQueryKeys = {
   users: ['system', 'users'] as const,
   warnings: ['system', 'warnings'] as const,
 };
+
+export function useSystemThroughput() {
+  return useQuery({
+    queryKey: systemQueryKeys.throughput,
+    queryFn: () => apiFetch<SystemThroughput>('/api/system/throughput'),
+    refetchInterval: 2_000,
+    staleTime: 1_000,
+    retry: 1,
+    refetchOnWindowFocus: true,
+    placeholderData: (previous) => previous,
+  });
+}
 
 export function useSystemInfo() {
   return useQuery({

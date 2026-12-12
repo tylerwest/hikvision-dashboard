@@ -71,6 +71,9 @@ async function installEventsMocks(page: Page) {
     }),
   );
   await page.route('**/api/health', (route) => json(route, HEALTH_DOC));
+  await page.route('**/api/system/throughput', (route) =>
+    json(route, { networkRxBytesPerSecond: 12_500_000, sampledAt: new Date().toISOString() }),
+  );
   await page.route('**/api/channels', (route) => json(route, HEALTH_DOC.channels));
   await page.route('**/api/streams', (route) =>
     json(route, {
