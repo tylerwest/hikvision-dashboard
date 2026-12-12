@@ -4,7 +4,7 @@ import {
   ThumbnailScheduler,
   type ThumbnailSchedulerOptions,
 } from '../src/jobs/thumbnail-scheduler.js';
-import type { Thumbnails } from '../src/jobs/thumbnail-index.js';
+import type { ThumbnailSegment, Thumbnails } from '../src/jobs/thumbnail-index.js';
 import { TEST_CONFIG, buildTestApp, login, loginWithCsrf } from './helpers.js';
 
 const NOW = Date.parse('2026-12-09T12:00:00Z');
@@ -20,6 +20,10 @@ function segment(start: string, end: string, channel = 1): RecordingItem {
     name: null,
     size: null,
   };
+}
+
+function fakeFrames(count: number): Array<{ at: string; bytes: number }> {
+  return Array.from({ length: count }, () => ({ at: '2026-12-09T09:40:00Z', bytes: 1 }));
 }
 
 function stubThumbnails(overrides: Partial<Thumbnails> = {}): Thumbnails {
@@ -370,6 +374,346 @@ describe('ThumbnailScheduler', () => {
     await new Promise((resolve) => setTimeout(resolve, 30));
     expect(thumbnails.index).toHaveBeenCalledTimes(1);
     await expect(task.snapshot()).resolves.toMatchObject({ state: 'retrying' });
+  });
+
+  it('rotates a no-frames head segment and skips it on rediscovery within the failure window', async () => {
+    const badStart = '2026-12-09T09:40:00Z';
+    let nowMs = NOW;
+    const succeeded = new Set<string>();
+    const thumbnails = stubThumbnails({
+      index: vi.fn(async (item: ThumbnailSegment) => {
+        if (item.segmentStart === badStart) {
+          return {
+            outcome: 'no-frames' as const,
+            frames: 0,
+            complete: false,
+            reason: 'thumbnail pass produced no frames',
+          };
+        }
+        succeeded.add(item.segmentStart);
+        return { outcome: 'complete' as const, frames: 2, complete: true, reason: null };
+      }),
+      progress: vi.fn(async (item: ThumbnailSegment) =>
+        succeeded.has(item.segmentStart)
+          ? {
+              state: 'complete' as const,
+              frames: fakeFrames(2),
+              complete: true,
+              manifestEnd: item.segmentEnd,
+            }
+          : { state: 'missing' as const, frames: [], complete: false, manifestEnd: null },
+      ),
+    });
+    const search = vi.fn(async () => ({
+      items: [
+        segment('2026-12-09T09:00:00Z', '2026-12-09T09:10:00Z'),
+        segment('2026-12-09T09:20:00Z', '2026-12-09T09:30:00Z'),
+        segment('2026-12-09T09:40:00Z', '2026-12-09T09:50:00Z'),
+      ],
+    }));
+    const task = scheduler(thumbnails, { now: () => nowMs, recordings: { search } });
+    schedulers.push(task);
+
+    await task.tick();
+    await waitFor(() => vi.mocked(thumbnails.index).mock.calls.length === 1, 'the failed pass');
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(thumbnails.index).toHaveBeenCalledTimes(1);
+    // Rotated behind the good segments; the global pause reads as retrying.
+    const queued = await task.snapshot();
+    expect(queued.queue.map((item) => item.segmentStart)).toEqual([
+      '2026-12-09T09:20:00Z',
+      '2026-12-09T09:00:00Z',
+      badStart,
+    ]);
+    expect(queued.state).toBe('retrying');
+
+    // Past the global pause, still inside the failure window: goods run, bad does not.
+    nowMs += 61_000;
+    task.kick();
+    await waitFor(() => vi.mocked(thumbnails.index).mock.calls.length === 3, 'the good passes');
+    const calls = vi.mocked(thumbnails.index).mock.calls.map(([item]) => item.segmentStart);
+    expect(calls).toEqual([badStart, '2026-12-09T09:20:00Z', '2026-12-09T09:00:00Z']);
+
+    // Rediscovery inside the window excludes bad (goods are complete by progress).
+    await task.tick();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(thumbnails.index).toHaveBeenCalledTimes(3);
+    expect((await task.snapshot()).queueCount).toBe(0);
+    expect(search).toHaveBeenCalledTimes(2);
+  });
+
+  it('retries a failed segment once after its failure window and re-marks on a repeated failure', async () => {
+    const start = '2026-12-09T09:40:00Z';
+    let nowMs = NOW;
+    const thumbnails = stubThumbnails({
+      index: vi.fn(async () => ({
+        outcome: 'no-frames' as const,
+        frames: 0,
+        complete: false,
+        reason: 'thumbnail pass produced no frames',
+      })),
+    });
+    const task = scheduler(thumbnails, {
+      now: () => nowMs,
+      failureRetryMs: 120_000,
+      recordings: {
+        search: async () => ({ items: [segment(start, '2026-12-09T09:50:00Z')] }),
+      },
+    });
+    schedulers.push(task);
+    const starts = () => vi.mocked(thumbnails.index).mock.calls.map(([item]) => item.segmentStart);
+
+    await task.tick();
+    await waitFor(() => vi.mocked(thumbnails.index).mock.calls.length === 1, 'first failure');
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    nowMs += 61_000; // Past the global pause, still inside the failure window.
+    task.kick();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(thumbnails.index).toHaveBeenCalledTimes(1);
+
+    nowMs += 60_000; // Failure window expired: one retry.
+    task.kick();
+    await waitFor(() => vi.mocked(thumbnails.index).mock.calls.length === 2, 'retry after window');
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(starts()).toEqual([start, start]);
+
+    // The repeated failure re-marks from its own time (retry + 120s).
+    nowMs += 61_000; // Past the new global pause, inside the re-marked window.
+    task.kick();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(thumbnails.index).toHaveBeenCalledTimes(2);
+
+    nowMs += 60_000; // Re-marked window expired: one more retry.
+    task.kick();
+    await waitFor(
+      () => vi.mocked(thumbnails.index).mock.calls.length === 3,
+      'retry after re-marked window',
+    );
+    expect(starts()).toEqual([start, start, start]);
+  });
+
+  it('clears failure memory when a previously failed segment later completes', async () => {
+    let nowMs = NOW;
+    let attempts = 0;
+    let succeeded = false;
+    const thumbnails = stubThumbnails({
+      index: vi.fn(async () => {
+        attempts += 1;
+        if (attempts === 1) {
+          return {
+            outcome: 'no-frames' as const,
+            frames: 0,
+            complete: false,
+            reason: 'thumbnail pass produced no frames',
+          };
+        }
+        succeeded = true;
+        return { outcome: 'complete' as const, frames: 2, complete: true, reason: null };
+      }),
+      progress: vi.fn(async (item: ThumbnailSegment) =>
+        succeeded
+          ? {
+              state: 'complete' as const,
+              frames: fakeFrames(2),
+              complete: true,
+              manifestEnd: item.segmentEnd,
+            }
+          : { state: 'missing' as const, frames: [], complete: false, manifestEnd: null },
+      ),
+    });
+    const task = scheduler(thumbnails, {
+      now: () => nowMs,
+      failureRetryMs: 120_000,
+      recordings: {
+        search: async () => ({
+          items: [segment('2026-12-09T09:40:00Z', '2026-12-09T09:50:00Z')],
+        }),
+      },
+    });
+    schedulers.push(task);
+
+    await task.tick();
+    await waitFor(() => vi.mocked(thumbnails.index).mock.calls.length === 1, 'first failure');
+
+    nowMs += 121_000; // Failure window expired: the retry may run and complete.
+    task.kick();
+    await waitFor(() => vi.mocked(thumbnails.index).mock.calls.length === 2, 'successful retry');
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    // Complete by progress and no longer failure-barred: rediscovery drops it.
+    await task.tick();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(thumbnails.index).toHaveBeenCalledTimes(2);
+    await expect(task.snapshot()).resolves.toMatchObject({ queueCount: 0, state: 'idle' });
+  });
+
+  it('does not mark failure memory for a cancelled pass', async () => {
+    const newestStart = '2026-12-09T09:40:00Z';
+    let nowMs = NOW;
+    let cancelledOnce = false;
+    const thumbnails = stubThumbnails({
+      index: vi.fn(async (item: ThumbnailSegment) => {
+        if (item.segmentStart === newestStart && !cancelledOnce) {
+          cancelledOnce = true;
+          return { outcome: 'cancelled' as const, frames: 0, complete: false, reason: null };
+        }
+        return { outcome: 'complete' as const, frames: 2, complete: true, reason: null };
+      }),
+    });
+    const task = scheduler(thumbnails, {
+      now: () => nowMs,
+      recordings: {
+        search: async () => ({
+          items: [
+            segment('2026-12-09T09:20:00Z', '2026-12-09T09:30:00Z'),
+            segment('2026-12-09T09:40:00Z', '2026-12-09T09:50:00Z'),
+          ],
+        }),
+      },
+    });
+    schedulers.push(task);
+
+    await task.tick();
+    await waitFor(() => vi.mocked(thumbnails.index).mock.calls.length === 1, 'the cancelled pass');
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    // Past the short cancelled pause: the same segment runs again at once,
+    // ahead of the older one — no failure window bars it.
+    nowMs += 6_000;
+    task.kick();
+    await waitFor(() => vi.mocked(thumbnails.index).mock.calls.length === 3, 'passes after cancel');
+    const calls = vi.mocked(thumbnails.index).mock.calls.map(([item]) => item.segmentStart);
+    expect(calls).toEqual([newestStart, newestStart, '2026-12-09T09:20:00Z']);
+  });
+
+  it('rotates and bars a partial pass that wrote no new frames', async () => {
+    const stuckStart = '2026-12-09T09:40:00Z';
+    const goodStart = '2026-12-09T09:20:00Z';
+    let nowMs = NOW;
+    const succeeded = new Set<string>();
+    const thumbnails = stubThumbnails({
+      index: vi.fn(async (item: ThumbnailSegment) => {
+        if (item.segmentStart === stuckStart) {
+          // Total manifest count equals the pre-pass baseline: zero new frames.
+          return { outcome: 'partial' as const, frames: 2, complete: false, reason: null };
+        }
+        succeeded.add(item.segmentStart);
+        return { outcome: 'complete' as const, frames: 2, complete: true, reason: null };
+      }),
+      progress: vi.fn(async (item: ThumbnailSegment) => {
+        if (succeeded.has(item.segmentStart)) {
+          return {
+            state: 'complete' as const,
+            frames: fakeFrames(2),
+            complete: true,
+            manifestEnd: item.segmentEnd,
+          };
+        }
+        if (item.segmentStart === stuckStart) {
+          return {
+            state: 'partial' as const,
+            frames: fakeFrames(2),
+            complete: false,
+            manifestEnd: item.segmentEnd,
+          };
+        }
+        return { state: 'missing' as const, frames: [], complete: false, manifestEnd: null };
+      }),
+    });
+    const task = scheduler(thumbnails, {
+      now: () => nowMs,
+      recordings: {
+        search: async () => ({
+          items: [
+            segment(goodStart, '2026-12-09T09:30:00Z'),
+            segment(stuckStart, '2026-12-09T09:50:00Z'),
+          ],
+        }),
+      },
+    });
+    schedulers.push(task);
+
+    await task.tick();
+    await waitFor(() => vi.mocked(thumbnails.index).mock.calls.length === 1, 'the stuck partial');
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(thumbnails.index).toHaveBeenCalledTimes(1);
+    const queued = await task.snapshot();
+    expect(queued.queue.map((item) => item.segmentStart)).toEqual([goodStart, stuckStart]);
+    expect(queued.state).toBe('retrying');
+
+    nowMs += 61_000; // Past the global pause, still inside the failure window.
+    task.kick();
+    await waitFor(() => vi.mocked(thumbnails.index).mock.calls.length === 2, 'the good pass');
+    const calls = vi.mocked(thumbnails.index).mock.calls.map(([item]) => item.segmentStart);
+    expect(calls).toEqual([stuckStart, goodStart]);
+
+    // Rediscovery inside the window still excludes the stuck segment.
+    await task.tick();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(thumbnails.index).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not bar a partial pass that wrote new frames', async () => {
+    const advancingStart = '2026-12-09T09:40:00Z';
+    const goodStart = '2026-12-09T09:20:00Z';
+    const succeeded = new Set<string>();
+    const thumbnails = stubThumbnails({
+      index: vi.fn(async (item: ThumbnailSegment) => {
+        if (item.segmentStart === advancingStart) {
+          // Total (5) exceeds the pre-pass baseline (2): the pass advanced.
+          return { outcome: 'partial' as const, frames: 5, complete: false, reason: null };
+        }
+        succeeded.add(item.segmentStart);
+        return { outcome: 'complete' as const, frames: 2, complete: true, reason: null };
+      }),
+      progress: vi.fn(async (item: ThumbnailSegment) => {
+        if (succeeded.has(item.segmentStart)) {
+          return {
+            state: 'complete' as const,
+            frames: fakeFrames(2),
+            complete: true,
+            manifestEnd: item.segmentEnd,
+          };
+        }
+        if (item.segmentStart === advancingStart) {
+          return {
+            state: 'partial' as const,
+            frames: fakeFrames(2),
+            complete: false,
+            manifestEnd: item.segmentEnd,
+          };
+        }
+        return { state: 'missing' as const, frames: [], complete: false, manifestEnd: null };
+      }),
+    });
+    const task = scheduler(thumbnails, {
+      recordings: {
+        search: async () => ({
+          items: [
+            segment(goodStart, '2026-12-09T09:30:00Z'),
+            segment(advancingStart, '2026-12-09T09:50:00Z'),
+          ],
+        }),
+      },
+    });
+    schedulers.push(task);
+
+    await task.tick();
+    await waitFor(
+      () => vi.mocked(thumbnails.index).mock.calls.length === 2,
+      'advancing partial then good pass',
+    );
+    const starts = () => vi.mocked(thumbnails.index).mock.calls.map(([item]) => item.segmentStart);
+    expect(starts()).toEqual([advancingStart, goodStart]);
+
+    // Not barred: rediscovery at the same time re-offers it and it runs again.
+    await task.tick();
+    await waitFor(
+      () => vi.mocked(thumbnails.index).mock.calls.length === 3,
+      'advancing segment on rediscovery',
+    );
+    expect(starts()).toEqual([advancingStart, goodStart, advancingStart]);
   });
 
   it('does nothing when the device clock is unavailable', async () => {

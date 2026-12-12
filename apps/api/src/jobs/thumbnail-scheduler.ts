@@ -6,6 +6,13 @@ import type { ThumbnailLastPass, ThumbnailSegment, Thumbnails } from './thumbnai
 const FINALIZE_GRACE_MS = 2 * 60_000;
 /** After a device error, wait before trying the queue again. */
 const ERROR_BACKOFF_MS = 60_000;
+/**
+ * How long a segment whose pass failed (error, no frames, or a partial with
+ * no new frames) is skipped before it may be tried once more. One corrupt
+ * segment must not block the rest of the queue, so the retry window is long;
+ * a repeated failure re-marks it from the new failure time.
+ */
+const SEGMENT_FAILURE_RETRY_MS = 10 * 60_000;
 /** How soon to re-check for live consumers after gating a pass start. */
 const LIVE_RETRY_MS = 5_000;
 
@@ -62,6 +69,11 @@ export interface ThumbnailSchedulerOptions {
   liveActive?: () => Promise<boolean>;
   /** Delay before re-checking live consumers after gating a pass. Default 5s. */
   liveRetryMs?: number;
+  /**
+   * How long a segment whose pass failed is skipped (rotated to the back of
+   * the queue and excluded on rediscovery) before one retry. Default 10 min.
+   */
+  failureRetryMs?: number;
   /** Device clock, not the server clock. */
   deviceTime: () => Promise<string | null>;
   logger?: ThumbnailSchedulerLogger;
@@ -92,6 +104,7 @@ export class ThumbnailScheduler {
   private readonly recordedBusy: () => boolean;
   private readonly liveActive: ThumbnailSchedulerOptions['liveActive'];
   private readonly liveRetryMs: number;
+  private readonly failureRetryMs: number;
   private readonly deviceTime: () => Promise<string | null>;
   private readonly logger: ThumbnailSchedulerLogger | undefined;
   private readonly now: () => number;
@@ -109,6 +122,8 @@ export class ThumbnailScheduler {
   private pumpRequested = false;
   private pauseUntilMs = 0;
   private held = false;
+  /** Segment key -> retry-at (scheduler clock) for passes that failed. */
+  private readonly failures = new Map<string, number>();
 
   constructor(options: ThumbnailSchedulerOptions) {
     this.thumbnails = options.thumbnails;
@@ -117,6 +132,7 @@ export class ThumbnailScheduler {
     this.recordedBusy = options.recordedBusy;
     this.liveActive = options.liveActive;
     this.liveRetryMs = options.liveRetryMs ?? LIVE_RETRY_MS;
+    this.failureRetryMs = options.failureRetryMs ?? SEGMENT_FAILURE_RETRY_MS;
     this.deviceTime = options.deviceTime;
     this.logger = options.logger;
     this.now = options.now ?? Date.now;
@@ -214,7 +230,7 @@ export class ThumbnailScheduler {
           ? 'paused'
           : base.active
             ? 'working'
-            : this.pauseUntilMs > this.now()
+            : this.pauseUntilMs > this.now() || this.hasPendingFailureRetry()
               ? 'retrying'
               : 'idle';
     return {
@@ -349,12 +365,16 @@ export class ThumbnailScheduler {
     }
 
     candidates.sort((left, right) => Date.parse(right.segmentEnd) - Date.parse(left.segmentEnd));
+    // Expired failure windows open their segment again; live ones stay out
+    // of this rebuild so rediscovery cannot put a failed segment back at
+    // the head. They are reconsidered once the window passes.
+    this.pruneExpiredFailures();
     const seen = new Set<string>();
     this.queue = candidates.filter((segment) => {
-      const key = `${segment.channel}/${segment.segmentStart}`;
+      const key = segmentKey(segment);
       if (seen.has(key)) return false;
       seen.add(key);
-      return true;
+      return this.failures.get(key) === undefined;
     });
     void this.pump();
   }
@@ -390,8 +410,18 @@ export class ThumbnailScheduler {
         return;
       }
       if (this.recordedBusy()) return;
-      const next = this.queue.shift();
-      if (!next) return;
+      const next = this.takeNextRunnable();
+      if (!next) {
+        // Every queued segment is inside its failure window. Wake for the
+        // earliest retry, but no later than the next poll, so discovery of
+        // new segments keeps its cadence.
+        const retryAt = this.earliestFailureRetryAt();
+        if (retryAt !== undefined) {
+          const waitMs = Math.max(1_000, retryAt - this.now());
+          this.schedule(Math.min(waitMs, this.pollMs));
+        }
+        return;
+      }
       this.clearLiveRetry();
       this.passActive = true;
       void this.runPass(next);
@@ -435,13 +465,31 @@ export class ThumbnailScheduler {
       end: segment.segmentEnd,
       queued: this.queue.length,
     });
+    // ThumbnailPassResult.frames is the total manifest count after the pass,
+    // so the manifest count before it separates a partial that advanced from
+    // one stuck at a corrupt point with zero new frames. An unreadable
+    // baseline fails open: only a known zero-progress partial is marked.
+    let baselineFrames: number | null;
+    try {
+      baselineFrames = (await this.thumbnails.progress(segment)).frames.length;
+    } catch {
+      baselineFrames = null;
+    }
     try {
       const result = await this.thumbnails.index(segment);
+      const stuckPartial =
+        result.outcome === 'partial' && baselineFrames !== null && result.frames <= baselineFrames;
       if (result.outcome === 'busy') {
         this.queue.unshift(segment);
         this.pauseUntilMs = this.now() + 5_000;
-      } else if (result.outcome === 'error' || result.outcome === 'no-frames') {
-        this.pauseUntilMs = this.now() + ERROR_BACKOFF_MS;
+      } else if (result.outcome === 'error' || result.outcome === 'no-frames' || stuckPartial) {
+        // Rotate to the back and skip on rediscovery for the failure window:
+        // one bad segment must not head-of-line block the queue. The global
+        // pause still applies to whatever runs next.
+        const failedAt = this.markSegmentFailed(segment);
+        this.pauseUntilMs = failedAt + ERROR_BACKOFF_MS;
+      } else if (result.outcome === 'complete') {
+        this.failures.delete(segmentKey(segment));
       } else if (result.outcome === 'cancelled' && !result.complete) {
         // The pass was cancelled (e.g. a user action preempted it); requeue
         // and resume once idle. The short pause keeps a cancellation from
@@ -457,7 +505,8 @@ export class ThumbnailScheduler {
         complete: result.complete,
       });
     } catch (error) {
-      this.pauseUntilMs = this.now() + ERROR_BACKOFF_MS;
+      const failedAt = this.markSegmentFailed(segment);
+      this.pauseUntilMs = failedAt + ERROR_BACKOFF_MS;
       this.logger?.warn({
         channel: segment.channel,
         reason: error instanceof Error ? error.message : String(error),
@@ -467,6 +516,78 @@ export class ThumbnailScheduler {
       void this.pump();
     }
   }
+
+  /** Rotate a failed segment to the back and bar its retry for the window. */
+  private markSegmentFailed(segment: ThumbnailSegment): number {
+    const failedAt = this.now();
+    const key = segmentKey(segment);
+    this.failures.set(key, failedAt + this.failureRetryMs);
+    if (!this.queue.some((queued) => segmentKey(queued) === key)) {
+      this.queue.push(segment);
+    }
+    return failedAt;
+  }
+
+  /**
+   * Shift the head segment that may run now, rotating segments still inside
+   * their failure window to the back. Undefined when every queued segment
+   * is blocked (queue order is then unchanged) or the queue is empty.
+   */
+  private takeNextRunnable(): ThumbnailSegment | undefined {
+    let rotations = this.queue.length;
+    while (rotations > 0) {
+      const candidate = this.queue.shift();
+      if (!candidate) return undefined;
+      if (this.isFailureBlocked(candidate)) {
+        this.queue.push(candidate);
+        rotations -= 1;
+        continue;
+      }
+      return candidate;
+    }
+    return undefined;
+  }
+
+  /** True inside the failure window; an expired entry is pruned on encounter. */
+  private isFailureBlocked(segment: ThumbnailSegment): boolean {
+    const key = segmentKey(segment);
+    const retryAt = this.failures.get(key);
+    if (retryAt === undefined) return false;
+    if (retryAt > this.now()) return true;
+    this.failures.delete(key);
+    return false;
+  }
+
+  private earliestFailureRetryAt(): number | undefined {
+    let earliest: number | undefined;
+    for (const segment of this.queue) {
+      const retryAt = this.failures.get(segmentKey(segment));
+      if (retryAt !== undefined && retryAt > this.now()) {
+        earliest = earliest === undefined ? retryAt : Math.min(earliest, retryAt);
+      }
+    }
+    return earliest;
+  }
+
+  private pruneExpiredFailures(): void {
+    const nowMs = this.now();
+    for (const [key, retryAt] of this.failures) {
+      if (retryAt <= nowMs) this.failures.delete(key);
+    }
+  }
+
+  private hasPendingFailureRetry(): boolean {
+    this.pruneExpiredFailures();
+    return this.failures.size > 0;
+  }
+}
+
+/**
+ * Same key shape as thumbnail-index's (unexported) keyFor: channel plus the
+ * parsed segment start, so equivalent timestamp spellings share one entry.
+ */
+function segmentKey(segment: ThumbnailSegment): string {
+  return `${segment.channel}/${Date.parse(segment.segmentStart)}`;
 }
 
 /**
