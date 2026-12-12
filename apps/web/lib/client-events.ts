@@ -11,6 +11,7 @@ export type ClientEventType =
   | 'network'
   | 'visibility'
   | 'page.view'
+  | 'page.leave'
   | 'playback.select'
   | 'playback.seek'
   | 'playback.download'
@@ -119,6 +120,9 @@ async function csrfToken(): Promise<string | undefined> {
   try {
     const session = await apiFetch<SessionDocument>('/api/session', {
       allowUnauthorized: true,
+      // A cold token fetch must survive pagehide too: keepalive keeps the
+      // request (and the flush it unblocks) alive while the tab unloads.
+      keepalive: true,
     });
     cachedToken = { token: session.csrfToken, expiresAtMs: Date.parse(session.expiresAt) };
     return session.csrfToken;
@@ -129,32 +133,48 @@ async function csrfToken(): Promise<string | undefined> {
 
 async function flushClientEvents(): Promise<void> {
   clearFlushTimers();
-  firstQueuedAt = null;
-  if (flushing || queue.length === 0) return;
+  if (flushing || queue.length === 0) {
+    if (!flushing) firstQueuedAt = null;
+    return;
+  }
   flushing = true;
-  const pending = queue;
-  queue = [];
+  firstQueuedAt = null;
   try {
     const token = await csrfToken();
-    // Sequential batches of at most 20, oldest first, matching the API cap.
-    for (let offset = 0; offset < pending.length; offset += FLUSH_BATCH_SIZE) {
-      await apiFetch('/api/client-events', {
-        method: 'POST',
-        body: JSON.stringify({ events: pending.slice(offset, offset + FLUSH_BATCH_SIZE) }),
-        ...(token ? { csrfToken: token } : {}),
-        keepalive: true,
-        // Telemetry is best-effort: a 401 here must not dispatch the global
-        // unauthorized redirect and tear down the page mid-playback.
-        allowUnauthorized: true,
-      });
+    // Drain loop: events queued while a batch is in flight (e.g. a
+    // page.leave from pagehide mid-flush) are picked up by this same flush
+    // invocation instead of waiting for a debounce timer that may never
+    // fire on an unloading tab.
+    while (queue.length > 0) {
+      const pending = queue;
+      queue = [];
+      // Sequential batches of at most 20, oldest first, matching the API cap.
+      for (let offset = 0; offset < pending.length; offset += FLUSH_BATCH_SIZE) {
+        await apiFetch('/api/client-events', {
+          method: 'POST',
+          body: JSON.stringify({ events: pending.slice(offset, offset + FLUSH_BATCH_SIZE) }),
+          ...(token ? { csrfToken: token } : {}),
+          keepalive: true,
+          // Telemetry is best-effort: a 401 here must not dispatch the global
+          // unauthorized redirect and tear down the page mid-playback.
+          allowUnauthorized: true,
+        });
+      }
     }
   } catch {
-    // Telemetry must never break the dashboard. The failed remainder is
-    // dropped rather than retried in a loop against a dead API.
+    // Telemetry must never break the dashboard. Breaking out of the drain
+    // loop drops the failed batch's unsent remainder rather than spinning
+    // against a dead API; anything queued during the failed flush is
+    // rescheduled once by the finally below.
     cachedToken = undefined;
   } finally {
     flushing = false;
-    if (queue.length > 0) scheduleFlush();
+    if (queue.length > 0) {
+      scheduleFlush();
+    } else {
+      firstQueuedAt = null;
+      clearFlushTimers();
+    }
   }
 }
 
@@ -184,6 +204,25 @@ export function installClientErrorReporting(): () => void {
       type: 'visibility',
       message: document.visibilityState,
     });
+  const onPageLeave = () => {
+    reportClientEvent({ type: 'page.leave' });
+    // Flush now instead of waiting out the debounce: on a real tab close
+    // the 500ms timer never fires and keepalive is inert until a fetch
+    // starts. If a flush is already in flight, its drain loop picks this
+    // event up; otherwise this call starts the token fetch → POST with
+    // keepalive immediately.
+    void flushClientEvents();
+  };
+  const onPageShow = (event: PageTransitionEvent) => {
+    // A bfcache restore re-emits nothing on its own: the page.view from the
+    // original load is the only navigation evidence, so re-report it.
+    if (event.persisted === true) {
+      reportClientEvent({
+        type: 'page.view',
+        data: { path: window.location.pathname },
+      });
+    }
+  };
   // Generic button-click path (which control, on which page). Capture phase
   // so the click is recorded even if a handler stops propagation; the
   // explicit playback.* events carry the structured playback context.
@@ -215,7 +254,13 @@ export function installClientErrorReporting(): () => void {
   window.addEventListener('online', onOnline);
   window.addEventListener('offline', onOffline);
   document.addEventListener('visibilitychange', onVisibility);
+  window.addEventListener('pagehide', onPageLeave);
+  window.addEventListener('pageshow', onPageShow);
   document.addEventListener('click', onClick, true);
+  // Visibility is otherwise assumed until the first visibilitychange: a
+  // tab restored hidden (or opened in the background) would read as live
+  // until something changes. Report the current state once at install.
+  reportClientEvent({ type: 'visibility', message: document.visibilityState });
 
   return () => {
     installed = false;
@@ -224,6 +269,8 @@ export function installClientErrorReporting(): () => void {
     window.removeEventListener('online', onOnline);
     window.removeEventListener('offline', onOffline);
     document.removeEventListener('visibilitychange', onVisibility);
+    window.removeEventListener('pagehide', onPageLeave);
+    window.removeEventListener('pageshow', onPageShow);
     document.removeEventListener('click', onClick, true);
   };
 }

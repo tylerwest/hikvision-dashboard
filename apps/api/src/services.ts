@@ -304,35 +304,23 @@ export function createServices(
       recordings: { search: (channel, start, end) => recordings.search(channel, start, end) },
       recordedBusy: backgroundBusy,
       // A viewer counts as live-active when (a) go2rtc has a consumer, OR
-      // (b) the browser viewed the live grid ('/') within the last 120s, OR
-      // (c) player.transport activity within the last 60s. Consumer count
-      // alone cannot see a waiting viewer: while a thumbnail download is
-      // open the device fast-rejects a tile's RTSP SETUP, so the tile never
-      // becomes a go2rtc consumer — the recent page.view / player.transport
-      // events are the waiting signal. (c) matters because a page.view ages
-      // out after 120s while the tab stays open, whereas tile retries keep
-      // refreshing player.transport while the viewer waits (bounded by the
-      // tile's retry budget, ~61s; a manual retry re-emits). The playback
-      // player shares the transport hook, so (c) also fires during playback
-      // — harmless, playback already gates passes. The events are
-      // always stored in the ring first (store.add runs before the
-      // log-level branch in the client-events route; page.view is only
-      // debug-logged), so this read works at any log level. probeStreams
-      // never throws (it returns
-      // reachable:false without streams when go2rtc is down).
+      // (b) the client-events store's incrementally held wanted state says
+      // the viewer is still on the live page: navigation, visibility, and
+      // page leave are applied in order as events arrive, with no recency
+      // windows, and the held state survives eviction of the page.view that
+      // set it from the bounded ring. Consumer count alone cannot see a
+      // waiting viewer: while a thumbnail download is open the device
+      // fast-rejects a tile's RTSP SETUP, so the tile never becomes a
+      // consumer — (b) is the waiting signal, and a blocked-SETUP tile still
+      // counts because the view+visible state alone says wanted. Events are
+      // always stored in the ring first (store.add runs before the log-level
+      // branch in the client-events route; page.view is only debug-logged),
+      // so this read works at any log level. probeStreams never throws (it
+      // returns reachable:false without streams when go2rtc is down).
       liveActive: async () => {
         const streams = (await go2rtc.probeStreams(1_500)).streams;
         if (streams?.some((s) => s.consumers > 0)) return true;
-        const nowMs = Date.now();
-        return clientEvents.list(200).some((event) => {
-          const receivedMs = Date.parse(event.receivedAt);
-          if (!Number.isFinite(receivedMs)) return false;
-          const ageMs = nowMs - receivedMs;
-          if (event.type === 'page.view' && event.data?.path === '/' && ageMs < 120_000) {
-            return true;
-          }
-          return event.type === 'player.transport' && ageMs < 60_000;
-        });
+        return clientEvents.liveWanted();
       },
       // Start paused: a fresh container stays quiet at boot instead of
       // immediately adding preview download load on top of live view. The
