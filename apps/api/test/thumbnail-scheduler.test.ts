@@ -84,6 +84,18 @@ function scheduler(
   });
 }
 
+/** A manually settled index() result, for passes held in flight by a test. */
+function deferredResult(): {
+  promise: Promise<Awaited<ReturnType<Thumbnails['index']>>>;
+  resolve: (result: Awaited<ReturnType<Thumbnails['index']>>) => void;
+} {
+  let resolve!: (result: Awaited<ReturnType<Thumbnails['index']>>) => void;
+  const promise = new Promise<Awaited<ReturnType<Thumbnails['index']>>>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
+
 async function waitFor(predicate: () => boolean, label: string): Promise<void> {
   for (let attempt = 0; attempt < 100; attempt += 1) {
     if (predicate()) return;
@@ -781,6 +793,175 @@ describe('ThumbnailScheduler', () => {
       'advancing segment on rediscovery',
     );
     expect(starts()).toEqual([advancingStart, goodStart, advancingStart]);
+  });
+
+  it('starts the next pass immediately after a complete pass when live is inactive', async () => {
+    const thumbnails = stubThumbnails();
+    const task = scheduler(thumbnails, { liveActive: async () => false });
+    schedulers.push(task);
+
+    await task.tick();
+    // The scheduler clock never advances and no kick is issued: the second
+    // pass starts back to back after the first completes.
+    await waitFor(
+      () => vi.mocked(thumbnails.index).mock.calls.length === 2,
+      'both passes back to back',
+    );
+
+    const calls = vi.mocked(thumbnails.index).mock.calls.map(([item]) => item.segmentStart);
+    expect(calls).toEqual(['2026-12-09T10:20:00Z', '2026-12-09T10:00:00Z']);
+    await expect(task.snapshot()).resolves.toMatchObject({ queueCount: 0, state: 'idle' });
+  });
+
+  it('cancels a running pass when a live viewer arrives mid-pass', async () => {
+    const start = '2026-12-09T09:40:00Z';
+    let nowMs = NOW;
+    let live = false;
+    let attempts = 0;
+    const pending = deferredResult();
+    const thumbnails = stubThumbnails({
+      index: vi.fn(() => {
+        attempts += 1;
+        if (attempts === 1) return pending.promise;
+        return Promise.resolve({
+          outcome: 'complete' as const,
+          frames: 2,
+          complete: true,
+          reason: null,
+        });
+      }),
+    });
+    const cancel = vi.mocked(thumbnails.cancel);
+    const task = scheduler(thumbnails, {
+      now: () => nowMs,
+      liveActive: async () => live,
+      liveRetryMs: 10,
+      liveWatchMs: 10,
+      recordings: {
+        search: async () => ({ items: [segment(start, '2026-12-09T09:50:00Z')] }),
+      },
+    });
+    schedulers.push(task);
+
+    await task.tick();
+    await waitFor(() => vi.mocked(thumbnails.index).mock.calls.length === 1, 'pass in flight');
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(cancel).not.toHaveBeenCalled();
+
+    live = true;
+    await waitFor(() => cancel.mock.calls.length >= 1, 'the mid-pass cancel');
+    pending.resolve({ outcome: 'cancelled', frames: 0, complete: false, reason: null });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    // The cancelled outcome requeued the segment at the front, marked no
+    // failure, and the watcher did not cancel again after the pass settled.
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(thumbnails.index).toHaveBeenCalledTimes(1);
+    const queued = await task.snapshot();
+    expect(queued.queue.map((item) => item.segmentStart)).toEqual([start]);
+
+    // Past the 5s cancelled pause the same segment may run again at once (a
+    // failure mark would bar it for the failure window); the live gate
+    // still holds it while the viewer is here, then it runs when they leave.
+    nowMs += 6_000;
+    task.kick();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(thumbnails.index).toHaveBeenCalledTimes(1);
+    live = false;
+    task.kick();
+    await waitFor(
+      () => vi.mocked(thumbnails.index).mock.calls.length === 2,
+      'rerun after the cancelled pass',
+    );
+    const starts = vi.mocked(thumbnails.index).mock.calls.map(([item]) => item.segmentStart);
+    expect(starts).toEqual([start, start]);
+  });
+
+  it('does not cancel a running pass while no live viewer arrives', async () => {
+    const start = '2026-12-09T09:40:00Z';
+    const pending = deferredResult();
+    const thumbnails = stubThumbnails({
+      index: vi.fn(() => pending.promise),
+    });
+    const task = scheduler(thumbnails, {
+      liveActive: async () => false,
+      liveWatchMs: 10,
+      recordings: {
+        search: async () => ({ items: [segment(start, '2026-12-09T09:50:00Z')] }),
+      },
+    });
+    schedulers.push(task);
+
+    await task.tick();
+    await waitFor(() => vi.mocked(thumbnails.index).mock.calls.length === 1, 'pass in flight');
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(thumbnails.cancel).not.toHaveBeenCalled();
+
+    pending.resolve({ outcome: 'complete', frames: 2, complete: true, reason: null });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(thumbnails.cancel).not.toHaveBeenCalled();
+    await expect(task.snapshot()).resolves.toMatchObject({ queueCount: 0, state: 'idle' });
+  });
+
+  it('fails open in the live watcher when the probe throws', async () => {
+    const start = '2026-12-09T09:40:00Z';
+    const pending = deferredResult();
+    const thumbnails = stubThumbnails({
+      index: vi.fn(() => pending.promise),
+    });
+    const task = scheduler(thumbnails, {
+      liveActive: async () => {
+        throw new Error('probe down');
+      },
+      liveWatchMs: 10,
+      recordings: {
+        search: async () => ({ items: [segment(start, '2026-12-09T09:50:00Z')] }),
+      },
+    });
+    schedulers.push(task);
+
+    await task.tick();
+    await waitFor(() => vi.mocked(thumbnails.index).mock.calls.length === 1, 'pass in flight');
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(thumbnails.cancel).not.toHaveBeenCalled();
+
+    pending.resolve({ outcome: 'complete', frames: 2, complete: true, reason: null });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(thumbnails.cancel).not.toHaveBeenCalled();
+  });
+
+  it('stops the live watcher on stop so no cancel follows', async () => {
+    const start = '2026-12-09T09:40:00Z';
+    let live = false;
+    const pending = deferredResult();
+    const thumbnails = stubThumbnails({
+      index: vi.fn(() => pending.promise),
+    });
+    const cancel = vi.mocked(thumbnails.cancel);
+    const task = scheduler(thumbnails, {
+      liveActive: async () => live,
+      liveWatchMs: 10,
+      recordings: {
+        search: async () => ({ items: [segment(start, '2026-12-09T09:50:00Z')] }),
+      },
+    });
+    schedulers.push(task);
+
+    await task.tick();
+    await waitFor(() => vi.mocked(thumbnails.index).mock.calls.length === 1, 'pass in flight');
+
+    task.stop();
+    // stop() itself cancels the in-flight pass exactly once.
+    expect(cancel).toHaveBeenCalledTimes(1);
+    cancel.mockClear();
+
+    live = true;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(cancel).not.toHaveBeenCalled();
+
+    pending.resolve({ outcome: 'complete', frames: 2, complete: true, reason: null });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(cancel).not.toHaveBeenCalled();
   });
 
   it('does nothing when the device clock is unavailable', async () => {

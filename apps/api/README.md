@@ -586,8 +586,10 @@ Health carries no capability flags; snapshots are always available.
   neighbouring frame. Downloads do not use the recorded slot, so passes are
   gated as resource policy instead: one pass at a time, started only when the
   device is idle for background work (no playback, no live consumers, no
-  running export, no snapshot), and cancelled when playback or an export
-  starts. A cancelled pass resumes from its partial manifest. Preview
+  running export, no snapshot), and cancelled when playback, an export,
+  or a live viewer appears (a new live setup is rejected while a download
+  is open, so a waiting tile also pauses previews). A cancelled pass
+  resumes from its partial manifest. Preview
   downloads are paced to at most `backgroundPercent`% of
   `maxMbPerSecond` MB/s total bandwidth (defaults: 70% of 18 MB/s, the
   measured NVR egress ceiling), saved as `bandwidth` in

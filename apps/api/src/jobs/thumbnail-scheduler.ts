@@ -15,6 +15,8 @@ const ERROR_BACKOFF_MS = 60_000;
 const SEGMENT_FAILURE_RETRY_MS = 10 * 60_000;
 /** How soon to re-check for live consumers after gating a pass start. */
 const LIVE_RETRY_MS = 5_000;
+/** How often to probe for live consumers while a pass is running. */
+const LIVE_WATCH_MS = 5_000;
 
 export type ScheduledTaskState = 'idle' | 'working' | 'paused' | 'held' | 'retrying' | 'stalled';
 
@@ -62,13 +64,16 @@ export interface ThumbnailSchedulerOptions {
    */
   recordedBusy: () => boolean;
   /**
-   * True while any live consumer is attached. Gates pass starts only: a
-   * pass already running when a viewer arrives is allowed to finish.
-   * Absent means no live gating.
+   * True while any live consumer is attached (or a live viewer is waiting).
+   * Gates pass starts and cancels a pass already running when a viewer
+   * arrives mid-pass: the device rejects new live setups while a thumbnail
+   * download is open, so the pass yields. Absent means no live gating.
    */
   liveActive?: () => Promise<boolean>;
   /** Delay before re-checking live consumers after gating a pass. Default 5s. */
   liveRetryMs?: number;
+  /** Interval for probing live consumers during a running pass. Default 5s; 0 disables the watcher. */
+  liveWatchMs?: number;
   /**
    * How long a segment whose pass failed is skipped (rotated to the back of
    * the queue and excluded on rediscovery) before one retry. Default 10 min.
@@ -95,7 +100,8 @@ export interface ThumbnailSchedulerOptions {
  * background task. Nothing else may start an index pass. A pass starts only
  * when the device is idle for background work: no recorded-slot holder and
  * no live consumers. A pass already running when a live viewer arrives is
- * allowed to finish.
+ * cancelled, so live view pauses preview work like playback, exports, and
+ * snapshots do.
  */
 export class ThumbnailScheduler {
   private readonly thumbnails: Thumbnails;
@@ -104,6 +110,7 @@ export class ThumbnailScheduler {
   private readonly recordedBusy: () => boolean;
   private readonly liveActive: ThumbnailSchedulerOptions['liveActive'];
   private readonly liveRetryMs: number;
+  private readonly liveWatchMs: number;
   private readonly failureRetryMs: number;
   private readonly deviceTime: () => Promise<string | null>;
   private readonly logger: ThumbnailSchedulerLogger | undefined;
@@ -114,6 +121,10 @@ export class ThumbnailScheduler {
   private queue: ThumbnailSegment[] = [];
   private timer: NodeJS.Timeout | undefined;
   private liveRetryTimer: NodeJS.Timeout | undefined;
+  private liveWatchTimer: NodeJS.Timeout | undefined;
+  /** Bumped on every watcher start/clear so a probe in flight at clear cannot cancel. */
+  private liveWatchGeneration = 0;
+  private liveWatchPolling = false;
   private discovering = false;
   private running = false;
   private stopped = false;
@@ -132,6 +143,7 @@ export class ThumbnailScheduler {
     this.recordedBusy = options.recordedBusy;
     this.liveActive = options.liveActive;
     this.liveRetryMs = options.liveRetryMs ?? LIVE_RETRY_MS;
+    this.liveWatchMs = options.liveWatchMs ?? LIVE_WATCH_MS;
     this.failureRetryMs = options.failureRetryMs ?? SEGMENT_FAILURE_RETRY_MS;
     this.deviceTime = options.deviceTime;
     this.logger = options.logger;
@@ -157,6 +169,7 @@ export class ThumbnailScheduler {
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
     this.clearLiveRetry();
+    this.clearLiveWatch();
     this.pumpRequested = false;
     this.queue = [];
     void this.thumbnails.cancel();
@@ -175,6 +188,7 @@ export class ThumbnailScheduler {
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
     this.clearLiveRetry();
+    this.clearLiveWatch();
     this.pumpRequested = false;
     if (this.passActive) void this.thumbnails.cancel();
   }
@@ -282,6 +296,64 @@ export class ThumbnailScheduler {
   private clearLiveRetry(): void {
     if (this.liveRetryTimer) clearTimeout(this.liveRetryTimer);
     this.liveRetryTimer = undefined;
+  }
+
+  /**
+   * While a pass runs, probe for live viewers on an interval and cancel the
+   * pass when one shows up: the device rejects new live setups while a
+   * thumbnail download is open, so a pass that started just before a viewer
+   * arrived must yield instead of finishing. One watcher at a time; the
+   * generation bump on clear invalidates a probe still in flight, so a pass
+   * that already settled is never cancelled after the fact.
+   */
+  private startLiveWatch(): void {
+    if (!this.liveActive || this.liveWatchTimer || this.liveWatchMs <= 0) return;
+    const generation = ++this.liveWatchGeneration;
+    this.liveWatchPolling = false;
+    this.liveWatchTimer = setInterval(() => {
+      void this.pollLiveWatch(generation);
+    }, this.liveWatchMs);
+    this.liveWatchTimer.unref?.();
+  }
+
+  private clearLiveWatch(): void {
+    if (this.liveWatchTimer) clearInterval(this.liveWatchTimer);
+    this.liveWatchTimer = undefined;
+    this.liveWatchGeneration += 1;
+    this.liveWatchPolling = false;
+  }
+
+  private async pollLiveWatch(generation: number): Promise<void> {
+    if (
+      generation !== this.liveWatchGeneration ||
+      !this.passActive ||
+      this.liveWatchPolling ||
+      this.stopped ||
+      this.held
+    ) {
+      return;
+    }
+    this.liveWatchPolling = true;
+    try {
+      // Fail-open and silent: a broken probe reads as "not active" and must
+      // neither cancel the pass nor warn on every watcher tick.
+      const active = await this.readLiveActive(false);
+      if (
+        generation !== this.liveWatchGeneration ||
+        !this.passActive ||
+        this.stopped ||
+        this.held ||
+        !active
+      ) {
+        return;
+      }
+      // Clear before cancelling so the winding-down pass cannot be cancelled
+      // again on the next tick; the 'cancelled' outcome requeues the segment.
+      this.clearLiveWatch();
+      void this.thumbnails.cancel();
+    } finally {
+      if (generation === this.liveWatchGeneration) this.liveWatchPolling = false;
+    }
   }
 
   private async readDeviceNow(): Promise<number | null> {
@@ -399,8 +471,9 @@ export class ThumbnailScheduler {
       }
       if (this.recordedBusy()) return;
       if (await this.readLiveActive(true)) {
-        // Gate at pass start only (D1): leave the queue untouched and
-        // re-check shortly; a running pass is never cancelled for live.
+        // Gate at pass start: leave the queue untouched and re-check
+        // shortly. A viewer arriving mid-pass is handled by the live
+        // watcher in runPass, which cancels that pass.
         // Pump-only retry: arming the discovery timer here would re-run a
         // full discovery tick on every retry while a viewer watches.
         this.scheduleLiveRetry();
@@ -443,9 +516,8 @@ export class ThumbnailScheduler {
 
   /**
    * Live-consumer probe. Fail-open: a broken probe must not starve previews
-   * forever, and a pass running alongside live view is tolerable (D1), so a
-   * throw reads as "not active". Snapshot reads stay silent to avoid
-   * warning on every poll of the Tasks page.
+   * forever, so a throw reads as "not active". Snapshot and watcher reads
+   * stay silent to avoid warning on every poll.
    */
   private async readLiveActive(reportErrors: boolean): Promise<boolean> {
     if (!this.liveActive) return false;
@@ -478,8 +550,15 @@ export class ThumbnailScheduler {
     } catch {
       baselineFrames = null;
     }
+    // Start watching only when the pass itself is about to run: index()
+    // captures its cancelled-at-entry state before this point, so a watcher
+    // cancel landing during the baseline read would be silently dropped.
+    this.startLiveWatch();
     try {
       const result = await this.thumbnails.index(segment);
+      // The pass has settled: stop the watcher before outcome handling so a
+      // probe resolving now cannot cancel an already-finished pass.
+      this.clearLiveWatch();
       const stuckPartial =
         result.outcome === 'partial' && baselineFrames !== null && result.frames <= baselineFrames;
       if (result.outcome === 'busy') {
@@ -515,6 +594,7 @@ export class ThumbnailScheduler {
         reason: error instanceof Error ? error.message : String(error),
       });
     } finally {
+      this.clearLiveWatch();
       this.passActive = false;
       void this.pump();
     }
