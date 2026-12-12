@@ -184,6 +184,10 @@ async function installMockEnvironment(
   const playbackRequests: string[] = [];
   const playbackStops: string[] = [];
   const exportRequests: string[] = [];
+  const clientEvents: Array<{
+    type: string;
+    data?: Record<string, string | number | boolean>;
+  }> = [];
   // Interleaved stop/export markers so a test can assert their order.
   const downloadEvents: string[] = [];
   let mediaAttempts = 0;
@@ -422,12 +426,25 @@ async function installMockEnvironment(
       body: MP4,
     }),
   );
+  await page.route('**/api/client-events', (route) => {
+    const body = route.request().postDataJSON() as {
+      events?: Array<{ type: string; data?: Record<string, string | number | boolean> }>;
+    };
+    const events = Array.isArray(body.events) ? body.events : [];
+    clientEvents.push(...events);
+    return route.fulfill({
+      status: 202,
+      contentType: 'application/json',
+      body: JSON.stringify({ accepted: events.length }),
+    });
+  });
 
   return {
     playbackRequests,
     playbackStops,
     exportRequests,
     downloadEvents,
+    clientEvents,
     mediaAttempts: () => mediaAttempts,
   };
 }
@@ -607,11 +624,13 @@ test.describe('Playback UI (mocked device)', () => {
   });
 
   test('keeps an established player running during a segment download', async ({ page }) => {
-    const { playbackStops, exportRequests, downloadEvents } = await installMockEnvironment(page);
+    const { playbackStops, exportRequests, downloadEvents, clientEvents } =
+      await installMockEnvironment(page);
 
     await page.goto('/playback');
     await waitForDeviceDay(page);
-    await page.locator('.transport-play').click();
+    // Clicking the segment row (rather than Play) emits the select click-path event.
+    await page.locator('.recording-item').first().click();
     await expect(page.locator('.transport-play')).toHaveAttribute('aria-label', 'Pause');
     // First frame reached and the connecting overlay gone: the session is
     // established, so the download must not stop it.
@@ -642,6 +661,35 @@ test.describe('Playback UI (mocked device)', () => {
     expect(downloadEvents.slice(eventsBefore)).toEqual(['export']);
     await expect(page.locator('.transport-play')).toHaveAttribute('aria-label', 'Pause');
     await expect(page.locator('.transport-clock')).not.toHaveText('--:--:--');
+
+    // Click-path events flush in batches; poll until the download event lands.
+    await expect
+      .poll(
+        () => clientEvents.find((event) => event.type === 'playback.download')?.data?.keptPlaying,
+      )
+      .toBe(true);
+    // The generic button-click event for the download control lands too.
+    await expect
+      .poll(() =>
+        clientEvents.some(
+          (event) =>
+            event.type === 'ui.click' && String(event.data?.label ?? '').includes('Download'),
+        ),
+      )
+      .toBe(true);
+    const pageViewIndex = clientEvents.findIndex(
+      (event) =>
+        event.type === 'page.view' &&
+        typeof event.data?.path === 'string' &&
+        event.data.path.includes('/playback'),
+    );
+    const selectIndex = clientEvents.findIndex((event) => event.type === 'playback.select');
+    expect(pageViewIndex).toBeGreaterThanOrEqual(0);
+    expect(selectIndex).toBeGreaterThan(pageViewIndex);
+    expect(clientEvents[selectIndex]?.data).toMatchObject({
+      channel: SEGMENT.channel,
+      startMs: Date.parse(SEGMENT.start),
+    });
   });
 
   test('keeps a paused but open player during a segment download', async ({ page }) => {
@@ -683,13 +731,10 @@ test.describe('Playback UI (mocked device)', () => {
     const gate = new Promise<void>((resolve) => {
       releaseMedia = resolve;
     });
-    const { playbackStops, exportRequests, downloadEvents } = await installMockEnvironment(
-      page,
-      undefined,
-      {
+    const { playbackStops, exportRequests, downloadEvents, clientEvents } =
+      await installMockEnvironment(page, undefined, {
         mediaGate: () => gate,
-      },
-    );
+      });
 
     await page.goto('/playback');
     await waitForDeviceDay(page);
@@ -726,6 +771,11 @@ test.describe('Playback UI (mocked device)', () => {
     expect(exportRequests).toHaveLength(1);
     await expect(page.locator('.transport-play')).toHaveAttribute('aria-label', 'Play');
     await expect(page.locator('.transport-clock')).toHaveText('--:--:--');
+    await expect
+      .poll(
+        () => clientEvents.find((event) => event.type === 'playback.download')?.data?.keptPlaying,
+      )
+      .toBe(false);
     releaseMedia();
   });
 
@@ -734,13 +784,10 @@ test.describe('Playback UI (mocked device)', () => {
     const gate = new Promise<void>((resolve) => {
       releaseRegistration = resolve;
     });
-    const { playbackRequests, exportRequests, mediaAttempts } = await installMockEnvironment(
-      page,
-      undefined,
-      {
+    const { playbackRequests, exportRequests, mediaAttempts, clientEvents } =
+      await installMockEnvironment(page, undefined, {
         playbackPostGate: () => gate,
-      },
-    );
+      });
 
     await page.goto('/playback');
     await waitForDeviceDay(page);
@@ -758,6 +805,12 @@ test.describe('Playback UI (mocked device)', () => {
     const video = await exportDownload;
     expect(video.suggestedFilename()).toMatch(/\.mp4$/);
     expect(exportRequests).toHaveLength(1);
+
+    await expect
+      .poll(
+        () => clientEvents.find((event) => event.type === 'playback.download')?.data?.keptPlaying,
+      )
+      .toBe(false);
 
     // Releasing the held registration must not open the cancelled session:
     // the download's stop bumped the generation, so no media is fetched.

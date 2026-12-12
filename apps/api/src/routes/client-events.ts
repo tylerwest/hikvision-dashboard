@@ -13,6 +13,13 @@ const eventSchema = z.object({
     'web.unhandledrejection',
     'network',
     'visibility',
+    'page.view',
+    'playback.select',
+    'playback.seek',
+    'playback.download',
+    'playback.stop',
+    'playback.snapshot',
+    'ui.click',
   ]),
   transport: z.enum(['webrtc', 'mse', 'hls']).optional(),
   message: z.string().max(300).optional(),
@@ -33,10 +40,12 @@ const RATE_WINDOW_MS = 60_000;
 
 /**
  * Browser-reported events the server cannot observe itself (WebRTC/ICE
- * outcomes, stall-watchdog fires, page errors). Session + CSRF required like
- * every other mutation; payloads are schema-bounded, URL/credential-scrubbed,
+ * outcomes, stall-watchdog fires, page errors, page views, playback clicks).
+ * Session + CSRF required like every other mutation; payloads are schema-bounded, URL/credential-scrubbed,
  * rate-limited, logged through Pino, and kept in a bounded ring for the
- * diagnostics bundle. This endpoint changes no device or app state.
+ * diagnostics bundle. Page-view, playback-click, and ui.click events are
+ * debug-level diagnostics, so the click path shows under LOG_LEVEL=debug
+ * only. This endpoint changes no device or app state.
  */
 export function registerClientEventRoutes(
   app: FastifyInstance,
@@ -90,6 +99,13 @@ export function registerClientEventRoutes(
         scrubbed.type === 'web.unhandledrejection'
       ) {
         request.log.warn(fields, 'client event');
+      } else if (
+        scrubbed.type === 'page.view' ||
+        scrubbed.type === 'ui.click' ||
+        scrubbed.type.startsWith('playback.')
+      ) {
+        // Click-path diagnostics only: visible when LOG_LEVEL=debug.
+        request.log.debug(fields, 'client event');
       } else {
         request.log.info(fields, 'client event');
       }

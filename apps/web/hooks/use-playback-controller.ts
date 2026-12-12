@@ -7,6 +7,7 @@ import { useToast } from '@/components/shell/toast-provider';
 import { useExportJob, usePlayback } from '@/hooks/use-playback';
 import { recordingQueryKeys, useRecordingDays, useRecordings } from '@/hooks/use-recordings';
 import { apiFetch } from '@/lib/api';
+import { reportClientEvent } from '@/lib/client-events';
 import { clamp, dayWindow, formatDate, formatClock, monthLabel } from '@/lib/dates';
 import {
   isTerminalExport,
@@ -257,6 +258,10 @@ export function usePlaybackController() {
   };
 
   const handleSelectRecording = (recording: RecordingItem) => {
+    reportClientEvent({
+      type: 'playback.select',
+      data: { channel: recording.channel, startMs: Date.parse(recording.start) },
+    });
     void startAt(recording, Date.parse(recording.start), true);
   };
 
@@ -301,11 +306,10 @@ export function usePlaybackController() {
     // recording that covers the released time (or the nearest earlier one).
     const target = segmentAt(recordingList, atMs);
     if (!target) return;
-    if (
-      tryLocalSeek(target, clamp(atMs, Date.parse(target.start), Date.parse(target.end) - FRAME_MS))
-    ) {
-      return;
-    }
+    const targetMs = clamp(atMs, Date.parse(target.start), Date.parse(target.end) - FRAME_MS);
+    const local = tryLocalSeek(target, targetMs);
+    reportClientEvent({ type: 'playback.seek', data: { targetMs, local } });
+    if (local) return;
     void startAt(target, atMs, playing);
   };
 
@@ -349,6 +353,7 @@ export function usePlaybackController() {
 
   /** Cancel a connecting attempt: the player aborts its fetch, this stops the session. */
   const handleCancelPlayback = () => {
+    reportClientEvent({ type: 'playback.stop', data: { reason: 'cancel' } });
     setPlaying(false);
     void playback.stop();
   };
@@ -375,6 +380,10 @@ export function usePlaybackController() {
 
   const handleSnapshot = async () => {
     if (!selected || positionMs === null) return;
+    reportClientEvent({
+      type: 'playback.snapshot',
+      data: { channel: selected.channel, atMs: positionMs },
+    });
     setSnapshotBusy(true);
     try {
       const at = new Date(positionMs).toISOString();
@@ -430,6 +439,14 @@ export function usePlaybackController() {
         !playerConnecting &&
         video !== null &&
         video.readyState >= 2;
+      reportClientEvent({
+        type: 'playback.download',
+        data: {
+          channel: recording.channel,
+          startMs: Date.parse(recording.start),
+          keptPlaying: established,
+        },
+      });
       if ((playback.session || playback.busy) && !established) {
         await playback.stop();
         setPlaying(false);

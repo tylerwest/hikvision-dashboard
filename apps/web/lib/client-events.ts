@@ -9,7 +9,14 @@ export type ClientEventType =
   | 'web.error'
   | 'web.unhandledrejection'
   | 'network'
-  | 'visibility';
+  | 'visibility'
+  | 'page.view'
+  | 'playback.select'
+  | 'playback.seek'
+  | 'playback.download'
+  | 'playback.stop'
+  | 'playback.snapshot'
+  | 'ui.click';
 
 export interface ClientEventInput {
   type: ClientEventType;
@@ -151,7 +158,7 @@ async function flushClientEvents(): Promise<void> {
   }
 }
 
-/** Report page errors, rejected promises, and connectivity changes. Idempotent. */
+/** Report page errors, rejected promises, connectivity changes, and button clicks. Idempotent. */
 export function installClientErrorReporting(): () => void {
   if (installed || typeof window === 'undefined') return () => undefined;
   installed = true;
@@ -177,12 +184,38 @@ export function installClientErrorReporting(): () => void {
       type: 'visibility',
       message: document.visibilityState,
     });
+  // Generic button-click path (which control, on which page). Capture phase
+  // so the click is recorded even if a handler stops propagation; the
+  // explicit playback.* events carry the structured playback context.
+  const onClick = (event: MouseEvent) => {
+    try {
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      const button = target.closest('button');
+      if (!button) return;
+      const label = (
+        button.getAttribute('aria-label') ||
+        button.getAttribute('data-testid') ||
+        button.textContent ||
+        ''
+      )
+        .trim()
+        .slice(0, 40);
+      reportClientEvent({
+        type: 'ui.click',
+        data: { path: window.location.pathname, ...(label ? { label } : {}) },
+      });
+    } catch {
+      // Telemetry must never break a click.
+    }
+  };
 
   window.addEventListener('error', onError);
   window.addEventListener('unhandledrejection', onUnhandledRejection);
   window.addEventListener('online', onOnline);
   window.addEventListener('offline', onOffline);
   document.addEventListener('visibilitychange', onVisibility);
+  document.addEventListener('click', onClick, true);
 
   return () => {
     installed = false;
@@ -191,5 +224,6 @@ export function installClientErrorReporting(): () => void {
     window.removeEventListener('online', onOnline);
     window.removeEventListener('offline', onOffline);
     document.removeEventListener('visibilitychange', onVisibility);
+    document.removeEventListener('click', onClick, true);
   };
 }
