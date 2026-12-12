@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { access, mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { access, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -80,6 +80,11 @@ async function writeFrame(child: ReturnType<typeof fakeChild>, marker: number, p
   child.stdout.write(JPEG(marker));
   child.stderr.write(`Parsed_showinfo_5 @ 0000] n:0 pts:${pts} pts_time:${pts / 25}\n`);
   await new Promise((resolve) => setImmediate(resolve));
+}
+
+async function readManifestFile(dir: string, segment: ThumbnailSegment) {
+  const path = join(dir, String(segment.channel), String(Date.parse(segment.segmentStart)));
+  return JSON.parse(await readFile(join(path, 'manifest.json'), 'utf8'));
 }
 
 const dirs: string[] = [];
@@ -581,6 +586,349 @@ describe('ThumbnailIndexService', () => {
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(spawnImpl).toHaveBeenCalledTimes(1);
     expect(download.postBinary).toHaveBeenCalledTimes(1);
+  });
+
+  it('marks a zero-frame IMKH pass corrupt when demux goes invalid on a large body', async () => {
+    const dir = await tempDir();
+    dirs.push(dir);
+    const child = fakeChild();
+    const download = fakeDownloadClient();
+    const warn = vi.fn((_fields: object | string, _message?: string) => undefined);
+    const spawnImpl = vi.fn(() => child) as unknown as typeof spawn;
+    const service = new ThumbnailIndexService({
+      config: TEST_CONFIG,
+      client: download.client,
+      ffmpegPath: 'ffmpeg',
+      dir,
+      spawnImpl,
+      logger: {
+        warn,
+        debug: vi.fn((_fields: object | string, _message?: string) => undefined),
+      },
+    });
+
+    const running = service.index(SEGMENT);
+    await waitForSpawn(spawnImpl);
+    download.streams[0]?.write(Buffer.concat([Buffer.from('IMKH'), Buffer.alloc(70_000, 1)]));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    child.stderr.write('Invalid data found when processing input\n');
+    await new Promise((resolve) => setImmediate(resolve));
+    child.emit('close', 1);
+
+    await expect(running).resolves.toMatchObject({
+      outcome: 'partial',
+      frames: 0,
+      complete: false,
+    });
+    await expect(service.progress(SEGMENT)).resolves.toMatchObject({
+      state: 'corrupt',
+      corrupt: true,
+      frames: [],
+      complete: false,
+    });
+    await expect(service.isCorruptSegment(SEGMENT)).resolves.toBe(true);
+    await expect(
+      service.isCorruptSegment({ channel: 1, start: SEGMENT.segmentStart }),
+    ).resolves.toBe(true);
+    const manifest = await readManifestFile(dir, SEGMENT);
+    expect(manifest).toMatchObject({ corrupt: true, complete: false, frames: [] });
+    expect(warn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        reason: 'thumbnail segment corrupt',
+        channel: 1,
+        start: SEGMENT.segmentStart,
+      }),
+    );
+  });
+
+  it('marks a pass corrupt when frames precede a demux failure, preserving them', async () => {
+    const dir = await tempDir();
+    dirs.push(dir);
+    const child = fakeChild();
+    const download = fakeDownloadClient();
+    const spawnImpl = vi.fn(() => child) as unknown as typeof spawn;
+    const service = new ThumbnailIndexService({
+      config: TEST_CONFIG,
+      client: download.client,
+      ffmpegPath: 'ffmpeg',
+      dir,
+      spawnImpl,
+    });
+
+    const running = service.index(SEGMENT);
+    await waitForSpawn(spawnImpl);
+    download.streams[0]?.write(Buffer.from('IMKH-bytes'));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await writeFrame(child, 1, 0);
+    child.stderr.write('[mpeg @ 0000] Error during demuxing\n');
+    await new Promise((resolve) => setImmediate(resolve));
+    child.emit('close', 1);
+
+    await expect(running).resolves.toMatchObject({
+      outcome: 'partial',
+      frames: 1,
+      complete: false,
+    });
+    await expect(service.progress(SEGMENT)).resolves.toMatchObject({
+      state: 'corrupt',
+      corrupt: true,
+      complete: false,
+      frames: [{ at: SEGMENT.segmentStart }],
+    });
+    const manifest = await readManifestFile(dir, SEGMENT);
+    expect(manifest).toMatchObject({ corrupt: true, complete: false });
+    expect(manifest.frames).toHaveLength(1);
+    const hit = await service.nearest(SEGMENT, Date.parse(SEGMENT.segmentStart));
+    expect(hit?.at).toBe(SEGMENT.segmentStart);
+  });
+
+  it('does not mark a non-IMKH invalid body corrupt even when it is large', async () => {
+    const dir = await tempDir();
+    dirs.push(dir);
+    const child = fakeChild();
+    const download = fakeDownloadClient();
+    const spawnImpl = vi.fn(() => child) as unknown as typeof spawn;
+    const service = new ThumbnailIndexService({
+      config: TEST_CONFIG,
+      client: download.client,
+      ffmpegPath: 'ffmpeg',
+      dir,
+      spawnImpl,
+    });
+
+    const running = service.index(SEGMENT);
+    await waitForSpawn(spawnImpl);
+    download.streams[0]?.write(Buffer.alloc(70_000, 0x58));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    child.stderr.write('Invalid data found when processing input\n');
+    await new Promise((resolve) => setImmediate(resolve));
+    child.emit('close', 1);
+
+    await expect(running).resolves.toMatchObject({ outcome: 'no-frames', frames: 0 });
+    await expect(service.progress(SEGMENT)).resolves.toMatchObject({
+      state: 'missing',
+      corrupt: false,
+    });
+    await expect(
+      service.isCorruptSegment({ channel: 1, start: SEGMENT.segmentStart }),
+    ).resolves.toBe(false);
+    const path = join(dir, '1', String(Date.parse(SEGMENT.segmentStart)), 'manifest.json');
+    await expect(access(path)).rejects.toBeTruthy();
+  });
+
+  it('does not mark a segment corrupt when the download itself fails', async () => {
+    const dir = await tempDir();
+    dirs.push(dir);
+    const child = fakeChild();
+    child.stdin.on('finish', () => child.emit('close', 0));
+    const download = fakeDownloadClient();
+    const spawnImpl = vi.fn(() => child) as unknown as typeof spawn;
+    const service = new ThumbnailIndexService({
+      config: TEST_CONFIG,
+      client: download.client,
+      ffmpegPath: 'ffmpeg',
+      dir,
+      spawnImpl,
+    });
+
+    const longSegment: ThumbnailSegment = { ...SEGMENT, segmentEnd: '1970-06-03T02:04:55Z' };
+    const running = service.index(longSegment);
+    await waitForSpawn(spawnImpl);
+    download.streams[0]?.write(Buffer.from('IMKH-bytes'));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await writeFrame(child, 1, 0);
+    child.stderr.write('Invalid data found when processing input\n');
+    await new Promise((resolve) => setImmediate(resolve));
+    download.streams[0]?.destroy(new Error('device dropped'));
+
+    await expect(running).resolves.toMatchObject({
+      outcome: 'partial',
+      frames: 1,
+      complete: false,
+    });
+    await expect(service.progress(longSegment)).resolves.toMatchObject({
+      state: 'partial',
+      corrupt: false,
+    });
+    const manifest = await readManifestFile(dir, longSegment);
+    expect(manifest.corrupt).toBeUndefined();
+    await expect(service.isCorruptSegment(longSegment)).resolves.toBe(false);
+  });
+
+  it('detects corruption on the paced download path', async () => {
+    const dir = await tempDir();
+    dirs.push(dir);
+    const child = fakeChild();
+    const download = fakeDownloadClient();
+    const spawnImpl = vi.fn(() => child) as unknown as typeof spawn;
+    const service = new ThumbnailIndexService({
+      config: TEST_CONFIG,
+      client: download.client,
+      ffmpegPath: 'ffmpeg',
+      dir,
+      spawnImpl,
+      downloadBytesPerSecond: () => 10_000_000,
+    });
+
+    const running = service.index(SEGMENT);
+    await waitForSpawn(spawnImpl);
+    download.streams[0]?.write(Buffer.concat([Buffer.from('IMKH'), Buffer.alloc(70_000, 2)]));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    child.stderr.write('Error during demuxing\n');
+    await new Promise((resolve) => setImmediate(resolve));
+    child.emit('close', 1);
+
+    await expect(running).resolves.toMatchObject({
+      outcome: 'partial',
+      frames: 0,
+      complete: false,
+    });
+    await expect(service.progress(SEGMENT)).resolves.toMatchObject({
+      state: 'corrupt',
+      corrupt: true,
+    });
+  });
+
+  it('does not mark a complete-coverage pass corrupt for a demux blip when ffmpeg exits 0', async () => {
+    const dir = await tempDir();
+    dirs.push(dir);
+    const child = fakeChild();
+    const download = fakeDownloadClient();
+    const spawnImpl = vi.fn(() => child) as unknown as typeof spawn;
+    const service = new ThumbnailIndexService({
+      config: TEST_CONFIG,
+      client: download.client,
+      ffmpegPath: 'ffmpeg',
+      dir,
+      spawnImpl,
+    });
+
+    const running = service.index(SEGMENT);
+    await waitForSpawn(spawnImpl);
+    download.streams[0]?.write(Buffer.from('IMKH-bytes'));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await writeFrame(child, 1, 0);
+    await writeFrame(child, 2, 250);
+    child.stderr.write('[mpeg @ 0000] Error during demuxing\n');
+    await new Promise((resolve) => setImmediate(resolve));
+    child.emit('close', 0);
+
+    await expect(running).resolves.toEqual({
+      outcome: 'complete',
+      frames: 2,
+      complete: true,
+      reason: null,
+    });
+    await expect(service.progress(SEGMENT)).resolves.toMatchObject({
+      state: 'complete',
+      corrupt: false,
+      complete: true,
+    });
+    const manifest = await readManifestFile(dir, SEGMENT);
+    expect(manifest).toMatchObject({ complete: true });
+    expect(manifest.corrupt).toBeUndefined();
+    expect(manifest).not.toHaveProperty('corrupt');
+    await expect(
+      service.isCorruptSegment({ channel: 1, start: SEGMENT.segmentStart }),
+    ).resolves.toBe(false);
+  });
+
+  it('keeps an early demux-invalid signal latched after more than 20KB of later stderr', async () => {
+    const dir = await tempDir();
+    dirs.push(dir);
+    const child = fakeChild();
+    const download = fakeDownloadClient();
+    const spawnImpl = vi.fn(() => child) as unknown as typeof spawn;
+    const service = new ThumbnailIndexService({
+      config: TEST_CONFIG,
+      client: download.client,
+      ffmpegPath: 'ffmpeg',
+      dir,
+      spawnImpl,
+    });
+
+    const running = service.index(SEGMENT);
+    await waitForSpawn(spawnImpl);
+    child.stderr.write('Invalid data found when processing input\n');
+    await new Promise((resolve) => setImmediate(resolve));
+    download.streams[0]?.write(Buffer.concat([Buffer.from('IMKH'), Buffer.alloc(70_000, 1)]));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    child.stderr.write('x'.repeat(25_000));
+    await new Promise((resolve) => setImmediate(resolve));
+    child.emit('close', 1);
+
+    await expect(running).resolves.toMatchObject({
+      outcome: 'partial',
+      frames: 0,
+      complete: false,
+    });
+    await expect(service.progress(SEGMENT)).resolves.toMatchObject({
+      state: 'corrupt',
+      corrupt: true,
+      frames: [],
+      complete: false,
+    });
+    const manifest = await readManifestFile(dir, SEGMENT);
+    expect(manifest).toMatchObject({ corrupt: true, complete: false, frames: [] });
+  });
+
+  it('heals a corrupt manifest on a clean complete pass that exits 0', async () => {
+    const dir = await tempDir();
+    dirs.push(dir);
+    const child = fakeChild();
+    const download = fakeDownloadClient();
+    const spawnImpl = vi.fn(() => child) as unknown as typeof spawn;
+    const service = new ThumbnailIndexService({
+      config: TEST_CONFIG,
+      client: download.client,
+      ffmpegPath: 'ffmpeg',
+      dir,
+      spawnImpl,
+    });
+    const path = join(dir, '1', String(Date.parse(SEGMENT.segmentStart)));
+    await mkdir(path, { recursive: true });
+    await writeFile(
+      join(path, 'manifest.json'),
+      JSON.stringify({
+        version: 1,
+        channel: 1,
+        segmentStart: SEGMENT.segmentStart,
+        segmentEnd: SEGMENT.segmentEnd,
+        intervalSeconds: 10,
+        complete: false,
+        corrupt: true,
+        bytes: 0,
+        updatedAt: SEGMENT.segmentStart,
+        frames: [],
+      }),
+    );
+
+    const running = service.index(SEGMENT);
+    await waitForSpawn(spawnImpl);
+    download.streams[0]?.write(Buffer.from('IMKH-bytes'));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await writeFrame(child, 1, 0);
+    await writeFrame(child, 2, 250);
+    child.emit('close', 0);
+
+    await expect(running).resolves.toEqual({
+      outcome: 'complete',
+      frames: 2,
+      complete: true,
+      reason: null,
+    });
+    await expect(service.progress(SEGMENT)).resolves.toMatchObject({
+      state: 'complete',
+      corrupt: false,
+      complete: true,
+    });
+    const manifest = await readManifestFile(dir, SEGMENT);
+    expect(manifest).toMatchObject({ complete: true });
+    expect(manifest.corrupt).toBeUndefined();
+    expect(manifest).not.toHaveProperty('corrupt');
+    await expect(
+      service.isCorruptSegment({ channel: 1, start: SEGMENT.segmentStart }),
+    ).resolves.toBe(false);
   });
 
   it('a late download from a cancelled pass cannot disturb the restarted pass', async () => {
@@ -1161,8 +1509,10 @@ describe('thumbnail routes', () => {
         state: 'missing' as const,
         frames: [],
         complete: false,
+        corrupt: false,
         manifestEnd: null,
       })),
+      isCorruptSegment: vi.fn(async () => false),
       queue: vi.fn(async () => ({
         active: null,
         lastPass: null,

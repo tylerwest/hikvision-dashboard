@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { Readable } from 'node:stream';
+import { Transform, type Readable } from 'node:stream';
 import type { AppConfig } from '../config.js';
 import { ENDPOINTS } from '../isapi/endpoints.js';
 import { devicePlaybackUriFor, redactRtsp } from '../lib/playback.js';
@@ -44,17 +44,20 @@ export interface ThumbnailManifest {
   segmentEnd: string;
   intervalSeconds: number;
   complete: boolean;
+  /** True when the segment's recording is corrupt (demux went invalid mid-file). */
+  corrupt?: boolean;
   bytes: number;
   updatedAt: string;
   frames: ThumbnailFrame[];
 }
 
-export type ThumbnailState = 'missing' | 'indexing' | 'partial' | 'complete' | 'error';
+export type ThumbnailState = 'missing' | 'indexing' | 'partial' | 'complete' | 'error' | 'corrupt';
 
 export interface ThumbnailProgress {
   state: ThumbnailState;
   frames: ThumbnailFrame[];
   complete: boolean;
+  corrupt: boolean;
   /** End the stored manifest covers, when one exists. */
   manifestEnd: string | null;
 }
@@ -282,7 +285,11 @@ export class ThumbnailIndexService {
     // reports the still-recording segment clipped at its current end, so an
     // earlier pass can mark a partial range complete; re-indexing extends it to
     // the real end instead of leaving the newest minutes without previews.
-    if (manifest?.complete && Date.parse(manifest.segmentEnd) === Date.parse(segment.segmentEnd)) {
+    if (
+      manifest?.complete &&
+      manifest.corrupt !== true &&
+      Date.parse(manifest.segmentEnd) === Date.parse(segment.segmentEnd)
+    ) {
       return {
         outcome: 'complete',
         frames: manifest.frames.length,
@@ -346,6 +353,25 @@ export class ThumbnailIndexService {
     const active = this.activeKey === keyFor(segment);
     if (active) return progressOf(manifest, 'indexing');
     return progressOf(manifest, manifest?.complete ? 'complete' : manifest ? 'partial' : 'missing');
+  }
+
+  /**
+   * True when this segment's stored manifest marks it corrupt. Accepts either
+   * a `ThumbnailSegment` or the `{ channel, start }` shape recording search
+   * uses; only the channel and segment start identify the manifest.
+   */
+  async isCorruptSegment(
+    segment: { channel: number; start: string } | ThumbnailSegment,
+  ): Promise<boolean> {
+    const normalized: ThumbnailSegment =
+      'segmentStart' in segment
+        ? segment
+        : {
+            channel: segment.channel,
+            segmentStart: segment.start,
+            segmentEnd: segment.start,
+          };
+    return (await this.progress(normalized)).corrupt;
   }
 
   /** Segment count and stored bytes for the Scheduled tasks page. */
@@ -682,6 +708,23 @@ export class ThumbnailIndexService {
       this.activeLastDataAtMs = this.now();
       lastDataAtMs = this.activeLastDataAtMs;
     };
+    // First bytes of the delivered download, kept for the IMKH check at pass
+    // end. The paced path's `onChunk` reports lengths only, so the prefix is
+    // captured from a tap on the pipe into ffmpeg below, which sees the same
+    // delivered bytes in both paths.
+    let firstBytes: Buffer = Buffer.alloc(0);
+    const capturePrefix = (chunk: Buffer) => {
+      if (firstBytes.length >= 4) return;
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+      firstBytes = Buffer.concat([firstBytes, buffer.subarray(0, 4 - firstBytes.length)]);
+    };
+    const prefixTap = new Transform({
+      transform(chunk: Buffer, _encoding, callback) {
+        capturePrefix(chunk);
+        callback(null, chunk);
+      },
+    });
+    prefixTap.on('error', () => undefined);
     const paced = Number.isFinite(downloadRate) && downloadRate > 0;
     if (paced) {
       stream = pacedReadable(stream, downloadRate, { onChunk: countDownloadBytes });
@@ -729,6 +772,7 @@ export class ThumbnailIndexService {
     let jpegBuffer: Buffer = Buffer.alloc(0);
     let stderr = '';
     let stderrLine = '';
+    let demuxInvalidSeen = false;
     const spawnFailure: { error: Error | null } = { error: null };
     let writeQueue: Promise<void> = Promise.resolve();
     const frames: ThumbnailFrame[] = existing?.frames.slice() ?? [];
@@ -764,6 +808,7 @@ export class ThumbnailIndexService {
             frames,
             totalBytes,
             false,
+            existing?.corrupt === true,
             () => this.lastStartedGeneration === passGeneration,
           );
         })
@@ -807,6 +852,12 @@ export class ThumbnailIndexService {
 
     child.stderr?.setEncoding('utf8');
     child.stderr?.on('data', (chunk: string) => {
+      if (
+        !demuxInvalidSeen &&
+        /Invalid data found when processing input|Error during demuxing/.test(chunk)
+      ) {
+        demuxInvalidSeen = true;
+      }
       stderr = `${stderr}${chunk}`.slice(-20_000);
       stderrLine += chunk;
       const lines = stderrLine.split(/\r?\n/);
@@ -824,13 +875,20 @@ export class ThumbnailIndexService {
       spawnFailure.error = error;
     });
 
+    let exitCode: number | null = null;
     const finished = new Promise<void>((resolve) => {
       const done = () => {
         resolve();
         resolveClosed();
       };
-      child.on('close', done);
-      child.on('error', done);
+      child.on('close', (code) => {
+        exitCode = typeof code === 'number' ? code : null;
+        done();
+      });
+      child.on('error', () => {
+        exitCode = null;
+        done();
+      });
     });
 
     // Bytes-read/last-data tracking follows the download, not ffmpeg's
@@ -847,7 +905,9 @@ export class ThumbnailIndexService {
       child.stdin.on('error', () => undefined);
       // `endInput` owns ending stdin: a destroyed download emits `close`
       // without `end`, which `pipe` would never forward as an end anyway.
-      stream.pipe(child.stdin, { end: false });
+      // The tap only observes the first delivered bytes for the IMKH check.
+      stream.pipe(prefixTap);
+      prefixTap.pipe(child.stdin, { end: false });
     }
     // A destroyed download emits `close` without `end`, which never reaches
     // `pipe`. Without this, ffmpeg waits on stdin forever.
@@ -895,14 +955,39 @@ export class ThumbnailIndexService {
     drainFrames(true);
     // ffmpeg is done (or dead); stop reading the download so a failed pass
     // does not keep draining the segment into a broken pipe.
-    if (child.stdin) stream.unpipe(child.stdin);
+    if (child.stdin) {
+      stream.unpipe(prefixTap);
+      prefixTap.unpipe(child.stdin);
+    }
     stream.destroy();
+    prefixTap.destroy();
     if (spawnFailure.error) {
       throw new Error(
         `thumbnail pass could not start ffmpeg: ${redactRtsp(spawnFailure.error.message)}`,
       );
     }
-    if (frames.length === 0) {
+    // Corrupt evidence: a real IMKH body whose demux went invalid (latched
+    // per stderr chunk, so an early event survives the retained tail), with
+    // either frames produced or a body too large to be a device error
+    // response. A download failure is a network problem, not corruption.
+    // A pass that demuxes to EOF with full coverage and exit 0 heals: a
+    // recoverable demux blip must not mark the segment corrupt forever.
+    const isImkh = firstBytes.length >= 4 && firstBytes.equals(Buffer.from('IMKH'));
+    const coverageComplete =
+      frames.length > 0 &&
+      Date.parse(frames[frames.length - 1]!.at) >=
+        Date.parse(segment.segmentEnd) - THUMBNAIL_INTERVAL_SECONDS * 2 * 1_000 &&
+      Date.parse(frames[0]!.at) - Date.parse(segment.segmentStart) <=
+        THUMBNAIL_INTERVAL_SECONDS * 1.5 * 1_000;
+    const effectiveCorrupt =
+      isImkh &&
+      demuxInvalidSeen &&
+      (frames.length > 0 || this.activeBytesRead > 65_536) &&
+      !downloadFailure.error &&
+      !(coverageComplete && exitCode === 0);
+    const healed = coverageComplete && exitCode === 0;
+    const corrupt = healed ? false : effectiveCorrupt || existing?.corrupt === true;
+    if (frames.length === 0 && !effectiveCorrupt) {
       const tail = redactRtsp(stderr.trim().split(/\r?\n/).slice(-2).join(' '));
       const detail = downloadFailure.error ? redactRtsp(downloadFailure.error.message) : tail;
       throw new Error(`thumbnail pass produced no frames${detail ? `: ${detail}` : ''}`);
@@ -915,21 +1000,19 @@ export class ThumbnailIndexService {
       });
     }
     // A cancelled pass ends early; only a pass that reached the end of the
-    // segment is complete, and only when it also covers the start.
-    const lastAt = Date.parse(frames[frames.length - 1]!.at);
-    const firstAt = Date.parse(frames[0]!.at);
-    const startAt = Date.parse(segment.segmentStart);
-    const complete =
-      lastAt >= Date.parse(segment.segmentEnd) - THUMBNAIL_INTERVAL_SECONDS * 2 * 1_000 &&
-      firstAt - startAt <= THUMBNAIL_INTERVAL_SECONDS * 1.5 * 1_000;
+    // segment is complete, and only when it also covers the start. A corrupt
+    // segment is never complete.
+    const complete = coverageComplete && !corrupt;
     // Chain the final manifest onto the same write queue `cancel()` awaits,
     // and recheck the watermark at execution: superseded → write nothing;
     // cancelled but still the latest started pass → write it partial.
     let effectiveComplete = false;
+    let corruptWritten = false;
     if (this.lastStartedGeneration === passGeneration) {
       const finalFrames = frames.slice();
       const finalBytes = totalBytes;
       const finalComplete = complete;
+      const finalCorrupt = corrupt;
       writeQueue = writeQueue.then(async () => {
         if (this.lastStartedGeneration !== passGeneration) return;
         const stillCurrent = this.generation === passGeneration && !this.cancelled;
@@ -941,12 +1024,14 @@ export class ThumbnailIndexService {
             finalFrames,
             finalBytes,
             toWrite,
+            finalCorrupt,
             // Abort the rename when superseded, or when a cancel landed
             // after `toWrite` was computed and would land `complete: true`.
             // A cancelled latest pass writing `complete: false` may proceed.
             () => this.lastStartedGeneration === passGeneration && !(toWrite && this.cancelled),
           );
           effectiveComplete = written ? toWrite : false;
+          corruptWritten = written && finalCorrupt;
         } catch (error) {
           effectiveComplete = false;
           this.logger?.warn({
@@ -957,6 +1042,13 @@ export class ThumbnailIndexService {
       });
       this.activeWriteQueue = writeQueue;
       await writeQueue;
+    }
+    if (effectiveCorrupt && corruptWritten) {
+      this.logger?.warn({
+        reason: 'thumbnail segment corrupt',
+        channel: segment.channel,
+        start: segment.segmentStart,
+      });
     }
     // Superseded by a restarted pass: it owns the manifest; nothing written.
     this.logger?.debug({
@@ -979,6 +1071,7 @@ export class ThumbnailIndexService {
     frames: ThumbnailFrame[],
     bytes: number,
     complete: boolean,
+    corrupt: boolean,
     shouldContinue?: () => boolean,
   ): Promise<boolean> {
     const manifest: ThumbnailManifest = {
@@ -988,6 +1081,7 @@ export class ThumbnailIndexService {
       segmentEnd: segment.segmentEnd,
       intervalSeconds: THUMBNAIL_INTERVAL_SECONDS,
       complete,
+      ...(corrupt ? { corrupt: true } : {}),
       bytes,
       updatedAt: new Date(this.now()).toISOString(),
       frames,
@@ -1096,6 +1190,9 @@ export class ThumbnailIndexService {
 export interface Thumbnails {
   index(segment: ThumbnailSegment): Promise<ThumbnailPassResult>;
   progress(segment: ThumbnailSegment): Promise<ThumbnailProgress>;
+  isCorruptSegment(
+    segment: { channel: number; start: string } | ThumbnailSegment,
+  ): Promise<boolean>;
   queue(): Promise<ThumbnailQueueSnapshot>;
   nearest(segment: ThumbnailSegment, atMs: number): Promise<ThumbnailHit | null>;
   cancel(): Promise<void>;
@@ -1184,10 +1281,12 @@ function diagnose(input: {
 }
 
 function progressOf(manifest: ThumbnailManifest | null, state: ThumbnailState): ThumbnailProgress {
+  const corrupt = manifest?.corrupt === true;
   return {
-    state,
+    state: corrupt ? 'corrupt' : state,
     frames: manifest?.frames ?? [],
     complete: Boolean(manifest?.complete),
+    corrupt,
     manifestEnd: manifest?.segmentEnd ?? null,
   };
 }

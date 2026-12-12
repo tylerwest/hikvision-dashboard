@@ -224,6 +224,62 @@ describe('recording search contracts', () => {
     expect(client.posts).toHaveLength(MAX_SEARCH_RESULTS / 40);
   });
 
+  it('annotates items corrupt from the checker: true stays true, false stays false', async () => {
+    const second = {
+      ...ITEM_A,
+      uri: 'rtsp://192.0.2.10/Streaming/tracks/101/?starttime=19700512T010000Z&endtime=19700512T020000Z&name=2&size=3',
+      start: '1970-05-12T01:00:00Z',
+      end: '1970-05-12T02:00:00Z',
+    };
+    const client = new StubRecordingClient();
+    client.responses.push(searchDocument('OK', [ITEM_A, second]));
+    const corruptChecker = vi.fn(async ({ start }: { channel: number; start: string }) =>
+      start === ITEM_A.start ? true : false,
+    );
+    const service = new RecordingsService({ client, corruptChecker });
+
+    const result = await service.search(1, '1970-05-11T00:00:00Z', '1970-05-11T23:59:59Z');
+
+    expect(result.items[0]?.corrupt).toBe(true);
+    expect(result.items[1]?.corrupt).toBe(false);
+    expect(corruptChecker).toHaveBeenCalledWith({ channel: 1, start: ITEM_A.start });
+    expect(corruptChecker).toHaveBeenCalledWith({ channel: 1, start: second.start });
+  });
+
+  it('leaves corrupt absent for an item whose checker rejects and still annotates others', async () => {
+    const second = {
+      ...ITEM_A,
+      uri: 'rtsp://192.0.2.10/Streaming/tracks/101/?starttime=19700512T010000Z&endtime=19700512T020000Z&name=2&size=3',
+      start: '1970-05-12T01:00:00Z',
+      end: '1970-05-12T02:00:00Z',
+    };
+    const client = new StubRecordingClient();
+    client.responses.push(searchDocument('OK', [ITEM_A, second]));
+    const corruptChecker = vi.fn(async ({ start }: { channel: number; start: string }) => {
+      if (start === ITEM_A.start) throw new Error('checker failed');
+      return true;
+    });
+    const service = new RecordingsService({ client, corruptChecker });
+
+    const result = await service.search(1, '1970-05-11T00:00:00Z', '1970-05-11T23:59:59Z');
+
+    expect(result.items).toHaveLength(2);
+    expect(result.items[0]?.corrupt).toBeUndefined();
+    expect(result.items[0]).not.toHaveProperty('corrupt');
+    expect(result.items[1]?.corrupt).toBe(true);
+  });
+
+  it('leaves corrupt absent when no checker is wired', async () => {
+    const client = new StubRecordingClient();
+    client.responses.push(searchDocument('OK', [ITEM_A]));
+    const service = new RecordingsService({ client });
+
+    const result = await service.search(1, '1970-05-11T00:00:00Z', '1970-05-11T23:59:59Z');
+
+    expect(result.items[0]?.corrupt).toBeUndefined();
+    expect(result.items[0]).not.toHaveProperty('corrupt');
+  });
+
   it('returns typed parse failures for device error documents', () => {
     expect(() => parseDailyDistribution({ ResponseStatus: { statusCode: '4' } })).toThrow();
     expect(() => parseSearchResult({ ResponseStatus: { statusCode: '4' } }, 1)).toThrow();

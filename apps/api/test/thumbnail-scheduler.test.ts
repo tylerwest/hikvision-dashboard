@@ -19,6 +19,7 @@ function segment(start: string, end: string, channel = 1): RecordingItem {
     playbackUri: `rtsp://192.0.2.10/Streaming/tracks/${channel}01/?starttime=${start}`,
     name: null,
     size: null,
+    metadata: null,
   };
 }
 
@@ -38,8 +39,10 @@ function stubThumbnails(overrides: Partial<Thumbnails> = {}): Thumbnails {
       state: 'missing' as const,
       frames: [],
       complete: false,
+      corrupt: false,
       manifestEnd: null,
     })),
+    isCorruptSegment: vi.fn(async () => false),
     queue: vi.fn(async () => ({
       active: null,
       lastPass: null,
@@ -123,6 +126,40 @@ describe('ThumbnailScheduler', () => {
 
     const calls = vi.mocked(thumbnails.index).mock.calls.map(([item]) => item.segmentStart);
     expect(calls).toEqual(['2026-12-09T10:20:00Z', '2026-12-09T10:00:00Z']);
+    await expect(task.snapshot()).resolves.toMatchObject({ queueCount: 0, state: 'idle' });
+  });
+
+  it('excludes corrupt segments from discovery', async () => {
+    const corruptStart = '2026-12-09T10:20:00Z';
+    const goodStart = '2026-12-09T10:00:00Z';
+    const thumbnails = stubThumbnails({
+      progress: vi.fn(async (item: ThumbnailSegment) =>
+        item.segmentStart === corruptStart
+          ? {
+              state: 'corrupt' as const,
+              frames: fakeFrames(1),
+              complete: false,
+              corrupt: true,
+              manifestEnd: item.segmentEnd,
+            }
+          : {
+              state: 'missing' as const,
+              frames: [],
+              complete: false,
+              corrupt: false,
+              manifestEnd: null,
+            },
+      ),
+    });
+    const task = scheduler(thumbnails);
+    schedulers.push(task);
+
+    await task.tick();
+    await waitFor(() => vi.mocked(thumbnails.index).mock.calls.length === 1, 'the good segment');
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    const calls = vi.mocked(thumbnails.index).mock.calls.map(([item]) => item.segmentStart);
+    expect(calls).toEqual([goodStart]);
     await expect(task.snapshot()).resolves.toMatchObject({ queueCount: 0, state: 'idle' });
   });
 
@@ -399,9 +436,16 @@ describe('ThumbnailScheduler', () => {
               state: 'complete' as const,
               frames: fakeFrames(2),
               complete: true,
+              corrupt: false,
               manifestEnd: item.segmentEnd,
             }
-          : { state: 'missing' as const, frames: [], complete: false, manifestEnd: null },
+          : {
+              state: 'missing' as const,
+              frames: [],
+              complete: false,
+              corrupt: false,
+              manifestEnd: null,
+            },
       ),
     });
     const search = vi.fn(async () => ({
@@ -517,9 +561,16 @@ describe('ThumbnailScheduler', () => {
               state: 'complete' as const,
               frames: fakeFrames(2),
               complete: true,
+              corrupt: false,
               manifestEnd: item.segmentEnd,
             }
-          : { state: 'missing' as const, frames: [], complete: false, manifestEnd: null },
+          : {
+              state: 'missing' as const,
+              frames: [],
+              complete: false,
+              corrupt: false,
+              manifestEnd: null,
+            },
       ),
     });
     const task = scheduler(thumbnails, {
@@ -607,6 +658,7 @@ describe('ThumbnailScheduler', () => {
             state: 'complete' as const,
             frames: fakeFrames(2),
             complete: true,
+            corrupt: false,
             manifestEnd: item.segmentEnd,
           };
         }
@@ -615,10 +667,17 @@ describe('ThumbnailScheduler', () => {
             state: 'partial' as const,
             frames: fakeFrames(2),
             complete: false,
+            corrupt: false,
             manifestEnd: item.segmentEnd,
           };
         }
-        return { state: 'missing' as const, frames: [], complete: false, manifestEnd: null };
+        return {
+          state: 'missing' as const,
+          frames: [],
+          complete: false,
+          corrupt: false,
+          manifestEnd: null,
+        };
       }),
     });
     const task = scheduler(thumbnails, {
@@ -673,6 +732,7 @@ describe('ThumbnailScheduler', () => {
             state: 'complete' as const,
             frames: fakeFrames(2),
             complete: true,
+            corrupt: false,
             manifestEnd: item.segmentEnd,
           };
         }
@@ -681,10 +741,17 @@ describe('ThumbnailScheduler', () => {
             state: 'partial' as const,
             frames: fakeFrames(2),
             complete: false,
+            corrupt: false,
             manifestEnd: item.segmentEnd,
           };
         }
-        return { state: 'missing' as const, frames: [], complete: false, manifestEnd: null };
+        return {
+          state: 'missing' as const,
+          frames: [],
+          complete: false,
+          corrupt: false,
+          manifestEnd: null,
+        };
       }),
     });
     const task = scheduler(thumbnails, {

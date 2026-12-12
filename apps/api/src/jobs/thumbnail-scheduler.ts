@@ -349,6 +349,9 @@ export class ThumbnailScheduler {
         };
         try {
           const progress = await this.thumbnails.progress(segment);
+          // Corrupt segments are never retried; the manifest marking wins
+          // over any completeness it also carries.
+          if (progress.corrupt || progress.state === 'corrupt') continue;
           // A manifest built while the device was still recording covers a
           // clipped end; treat it as unfinished so it is extended to the real
           // end instead of leaving the newest minutes without previews.

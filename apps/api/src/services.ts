@@ -181,6 +181,9 @@ export function createServices(
     options.recordings ??
     new RecordingsService({
       client: client as unknown as RecordingClient,
+      // Late binding: recordings is built before playbackThumbnails below,
+      // but the checker runs only at search time, after both exist.
+      corruptChecker: (segment) => playbackThumbnails.isCorruptSegment(segment),
     });
   const playback =
     options.playbackService ??
