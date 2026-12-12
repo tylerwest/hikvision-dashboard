@@ -587,7 +587,15 @@ Health carries no capability flags; snapshots are always available.
   gated as resource policy instead: one pass at a time, started only when the
   device is idle for background work (no playback, no live consumers, no
   running export, no snapshot), and cancelled when playback or an export
-  starts. A cancelled pass resumes from its partial manifest.
+  starts. A cancelled pass resumes from its partial manifest. Preview
+  downloads are paced to at most `backgroundPercent`% of
+  `maxMbPerSecond` MB/s total bandwidth (defaults: 70% of 18 MB/s, the
+  measured NVR egress ceiling), saved as `bandwidth` in
+  `/data/config.json`; `PUT /api/config/bandwidth` changes both in place,
+  applying from the next pass. The dashboard's inbound rate is sampled
+  from container network counters only (`GET /api/system/throughput`,
+  pollable every 2 s without contacting the NVR) and shown in the footer
+  status bar.
   `GET /api/scheduled-tasks` exposes the active pass, waiting queue, last
   result, `recordedActive` (device busy for background work: playback,
   snapshot, export, or live consumers), retention, and stored bytes for the

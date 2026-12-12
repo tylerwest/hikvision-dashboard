@@ -56,25 +56,25 @@ the Fastify service so cookies and CSRF stay same-origin:
 
 ## Routes
 
-| Route                   | Purpose                                                           |
-| ----------------------- | ----------------------------------------------------------------- |
-| `/login`                | Credential form; generic failure message; returns to `?next=`.    |
-| `/setup`                | First-run NVR connection wizard; public only while unconfigured.  |
-| `/`                     | Authenticated dashboard with the live grid and health strip.      |
-| `/playback`             | Calendar, newest-first segments, timeline player, download.       |
-| `/events`               | Polled recent recordings with the documented delay.               |
-| `/channels`             | All channels plus admin-only name/stream/plan/geometry editing.   |
-| `/system`               | Device identity, CPU/memory, uptime, warnings.                    |
-| `/system/configuration` | Stored NVR connection, preview retention, deployment facts.       |
-| `/system/time`          | Device local time, time-zone editor, and NTP server config.       |
-| `/system/network`       | IP/mask/gateway, DNS servers, MAC address, and an UPnP toggle.    |
-| `/system/storage`       | Disk health, capacity, free space, rolling work mode.             |
-| `/system/users`         | Admin-only device account list.                                   |
-| `/system/audit`         | Admin-only write audit log with a change summary.                 |
-| `/system/logs`          | Device log search by major/minor type and time range, CSV export. |
-| `/system/tasks`         | Background timeline-preview task, queue, and storage summary.     |
-| `/offline`              | Cached PWA shell shown when the network is unavailable.           |
-| `/logout`               | Client-side logout action; also available from the user menu.     |
+| Route                   | Purpose                                                               |
+| ----------------------- | --------------------------------------------------------------------- |
+| `/login`                | Credential form; generic failure message; returns to `?next=`.        |
+| `/setup`                | First-run NVR connection wizard; public only while unconfigured.      |
+| `/`                     | Authenticated dashboard with the live grid and health strip.          |
+| `/playback`             | Calendar, newest-first segments, timeline player, download.           |
+| `/events`               | Polled recent recordings with the documented delay.                   |
+| `/channels`             | All channels plus admin-only name/stream/plan/geometry editing.       |
+| `/system`               | Device identity, CPU/memory, uptime, warnings.                        |
+| `/system/configuration` | Stored NVR connection, preview retention/bandwidth, deployment facts. |
+| `/system/time`          | Device local time, time-zone editor, and NTP server config.           |
+| `/system/network`       | IP/mask/gateway, DNS servers, MAC address, and an UPnP toggle.        |
+| `/system/storage`       | Disk health, capacity, free space, rolling work mode.                 |
+| `/system/users`         | Admin-only device account list.                                       |
+| `/system/audit`         | Admin-only write audit log with a change summary.                     |
+| `/system/logs`          | Device log search by major/minor type and time range, CSV export.     |
+| `/system/tasks`         | Background timeline-preview task, queue, and storage summary.         |
+| `/offline`              | Cached PWA shell shown when the network is unavailable.               |
+| `/logout`               | Client-side logout action; also available from the user menu.         |
 
 ## Live view
 
@@ -137,6 +137,9 @@ second timer.
   blank password keeps the saved one; a save restarts the API and signs the
   operator out. It also sets preview retention (`1`–`30` days, default `1`):
   saving asks for confirmation because the scheduler deletes older previews.
+  A Bandwidth section caps background preview downloads (default: 70% of
+  18 MB/s total from the NVR); the footer status bar shows the live
+  inbound rate, polled every 2 s from container counters only.
   A Device section restarts the NVR (confirmed, audited); live view and
   playback recover on their own when it returns. NTP is configured on the
   Time page.
