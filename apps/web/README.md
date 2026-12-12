@@ -7,9 +7,10 @@ download), the read-only system pages (system, time, network, storage, channels,
 users), the editors and audit log, and the Events page. Live
 video uses WebRTC/WHEP first, then MSE, then HLS (`hls.js`), with snapshots,
 fullscreen, reconnect, and idle teardown. Recorded playback uses the API's
-MSE bridge over recorded RTSP; exports use the same RTSP source first, with
-the device download as fallback. System pages render live device data behind a shared warning
-banner, and the app ships a PWA manifest plus an offline shell.
+MSE bridge over recorded RTSP; exports download the segment over
+`ContentMgmt/download` and remux it server-side. System pages render live
+device data behind a shared warning banner, and the app ships a PWA manifest
+plus an offline shell.
 
 ## Deployment model
 
@@ -224,11 +225,10 @@ second timer.
   `channel`, `start`, `end`, and `autoplay=1` and open the exact segment. The
   Latest jump searches back up to 12 months and shows an explicit empty-archive
   action when nothing is found. Segments are filtered to the selected day and
-  listed newest first; each row can
-  save the whole segment, which stops the player first because the device allows
-  one recorded stream at a time. Clicking the timeline seeks
-  to that time; a seek landing inside the already-buffered range moves
-  locally without reopening the recording. Recorded opening gets one long
+  listed newest first; each row can save the whole segment, which stops the
+  player first. Clicking the timeline seeks to that time; a seek landing inside
+  the already-buffered range moves locally without reopening the recording.
+  Recorded opening gets one long
   attempt with an elapsed timer and Cancel; failure shows a manual Retry.
   Dragging shows the playhead timestamp so the user can release at
   the time they want. Hovering or dragging also shows a preview card from the
@@ -239,7 +239,7 @@ second timer.
   buffer so a long segment does not restart the player when the browser quota is
   reached.
 - `/system/tasks` shows the **Timeline previews** background task: the active
-  segment and progress, waiting queue, last result, recorded-consumer pause,
+  segment and progress, waiting queue, last result, device-busy pause,
   and retention/storage summary. It polls while open and can pause or
   resume the task. Previews start paused; **Resume** on this page starts
   them.
