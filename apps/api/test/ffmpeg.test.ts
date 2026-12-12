@@ -7,7 +7,6 @@ import { PassThrough } from 'node:stream';
 import { describe, expect, it, vi } from 'vitest';
 import {
   ExportCanceledError,
-  ExportSlotBusyError,
   FfmpegExportRunner,
   FfmpegFrameExtractor,
 } from '../src/jobs/ffmpeg.js';
@@ -56,93 +55,38 @@ function stubbornChild() {
 }
 
 describe('FfmpegExportRunner', () => {
-  it('throws ExportSlotBusyError when the recorded slot never clears', async () => {
-    const children: ReturnType<typeof fakeChild>[] = [];
-    const spawnImpl = vi.fn(() => {
-      const child = fakeChild();
-      children.push(child);
-      return child;
-    }) as unknown as typeof spawn;
-    const runner = new FfmpegExportRunner({
-      ffmpegPath: 'ffmpeg',
-      spawnImpl,
-      slotWaitMs: 60,
-      slotRetryMs: 10,
-      killGraceMs: 10,
-    });
-
-    const running = runner.run({
-      source: 'rtsp://192.0.2.10/Streaming/tracks/101/',
-      durationSeconds: 60,
-      outputPath: '/unused/export.mp4',
-      input: 'rtsp',
-    });
-    const assertion = expect(running).rejects.toBeInstanceOf(ExportSlotBusyError);
-
-    const closedChildren = new Set<unknown>();
-    const deadlineMs = Date.now() + 3_000;
-    while (Date.now() < deadlineMs) {
-      const child = children[children.length - 1];
-      if (child && !closedChildren.has(child)) {
-        closedChildren.add(child);
-        child.stderr.write('method DESCRIBE failed: 453 Not Enough Bandwidth\n');
-        await new Promise((resolve) => setImmediate(resolve));
-        child.emit('close', 1);
-      }
-      await new Promise((resolve) => setTimeout(resolve, 5));
-    }
-
-    await assertion;
-    expect(spawnImpl.mock.calls.length).toBeGreaterThan(1);
-  });
-
-  it('retries a pre-output timeout-kill shape inside the slot window, then succeeds as copy', async () => {
+  it('copies a downloaded segment in a single attempt', async () => {
     const { dir, path } = await tempOutputPath();
     try {
-      const failA = fakeChild();
-      const failB = fakeChild();
       const good = fakeChild();
-      const children = [failA, failB, good];
-      const spawnImpl = vi.fn(() => children.shift()!) as unknown as typeof spawn;
+      const spawnImpl = vi.fn(() => good) as unknown as typeof spawn;
       const runner = new FfmpegExportRunner({
         ffmpegPath: 'ffmpeg',
         spawnImpl,
-        slotWaitMs: 5_000,
-        slotRetryMs: 10,
         killGraceMs: 10,
       });
 
       const running = runner.run({
-        source: 'rtsp://192.0.2.10/Streaming/tracks/101/',
+        source: '/unused/segment.imkh',
         durationSeconds: 60,
         outputPath: path,
-        input: 'rtsp',
+        input: 'file',
       });
       await waitForSpawns(spawnImpl, 1);
-      failA.stderr.write(TIMEOUT_KILL_STDERR);
-      await new Promise((resolve) => setImmediate(resolve));
-      failA.emit('close', 234);
-
-      await waitForSpawns(spawnImpl, 2);
-      failB.stderr.write(TIMEOUT_KILL_STDERR);
-      await new Promise((resolve) => setImmediate(resolve));
-      failB.emit('close', 234);
-
-      await waitForSpawns(spawnImpl, 3);
       good.emit('close', 0);
       await expect(running).resolves.toEqual({ bytes: 4 });
 
-      expect(spawnImpl).toHaveBeenCalledTimes(3);
-      for (const call of spawnImpl.mock.calls) {
-        const args = call[1] as string[];
-        expect(args[args.indexOf('-c') + 1]).toBe('copy');
-      }
+      expect(spawnImpl).toHaveBeenCalledTimes(1);
+      const args = spawnImpl.mock.calls[0]?.[1] as string[];
+      expect(args[args.indexOf('-c') + 1]).toBe('copy');
+      expect(args).toContain('/unused/segment.imkh');
+      expect(args).not.toContain('-rtsp_transport');
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
   });
 
-  it('falls through to transcode on an auth failure instead of slot-retrying', async () => {
+  it('falls through to transcode on an auth failure', async () => {
     const { dir, path } = await tempOutputPath();
     try {
       const rejected = fakeChild();
@@ -152,16 +96,14 @@ describe('FfmpegExportRunner', () => {
       const runner = new FfmpegExportRunner({
         ffmpegPath: 'ffmpeg',
         spawnImpl,
-        slotWaitMs: 5_000,
-        slotRetryMs: 10,
         killGraceMs: 10,
       });
 
       const running = runner.run({
-        source: 'rtsp://192.0.2.10/Streaming/tracks/101/',
+        source: '/unused/segment.imkh',
         durationSeconds: 60,
         outputPath: path,
-        input: 'rtsp',
+        input: 'file',
       });
       await waitForSpawns(spawnImpl, 1);
       rejected.stderr.write('Server returned 401 Unauthorized\n');
@@ -182,7 +124,7 @@ describe('FfmpegExportRunner', () => {
     }
   });
 
-  it('falls through to transcode after progress instead of slot-retrying the copy', async () => {
+  it('falls through to transcode after progress on a copy failure', async () => {
     const { dir, path } = await tempOutputPath();
     try {
       const midStream = fakeChild();
@@ -192,16 +134,14 @@ describe('FfmpegExportRunner', () => {
       const runner = new FfmpegExportRunner({
         ffmpegPath: 'ffmpeg',
         spawnImpl,
-        slotWaitMs: 5_000,
-        slotRetryMs: 10,
         killGraceMs: 10,
       });
 
       const running = runner.run({
-        source: 'rtsp://192.0.2.10/Streaming/tracks/101/',
+        source: '/unused/segment.imkh',
         durationSeconds: 60,
         outputPath: path,
-        input: 'rtsp',
+        input: 'file',
       });
       await waitForSpawns(spawnImpl, 1);
       midStream.stdout.write('out_time_ms=5000000\n');
@@ -232,10 +172,10 @@ describe('FfmpegExportRunner', () => {
     });
 
     const running = runner.run({
-      source: 'rtsp://192.0.2.10/Streaming/tracks/101/',
+      source: '/unused/segment.imkh',
       durationSeconds: 60,
       outputPath: '/unused/export.mp4',
-      input: 'rtsp',
+      input: 'file',
     });
     let settled = false;
     const tracked = running.then(
@@ -290,7 +230,6 @@ describe('FfmpegFrameExtractor', () => {
     const extractor = new FfmpegFrameExtractor({
       ffmpegPath: 'ffmpeg',
       spawnImpl,
-      slotRetryMs: 10,
       killGraceMs: 10,
     });
 
@@ -318,7 +257,6 @@ describe('FfmpegFrameExtractor', () => {
     const extractor = new FfmpegFrameExtractor({
       ffmpegPath: 'ffmpeg',
       spawnImpl,
-      slotRetryMs: 10,
       killGraceMs: 10,
     });
 

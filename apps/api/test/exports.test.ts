@@ -5,7 +5,6 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { SegmentDownloadOptions, SegmentDownloader } from '../src/jobs/download.js';
 import {
   ExportCanceledError,
-  ExportSlotBusyError,
   type ExportRunOptions,
   type ExportRunner,
 } from '../src/jobs/ffmpeg.js';
@@ -22,7 +21,6 @@ class FakeRunner implements ExportRunner {
   maxActive = 0;
   mode: RunnerMode = 'success';
   failRtsp = false;
-  failSlotBusy = false;
   bytes = MP4.length;
   delayMs = 0;
   onProgressHook: (() => void) | undefined;
@@ -34,9 +32,6 @@ class FakeRunner implements ExportRunner {
     try {
       options.onProgress?.({ percent: 50, outTimeSeconds: 1 });
       this.onProgressHook?.();
-      if (this.failSlotBusy && options.input !== 'file') {
-        throw new ExportSlotBusyError('recorded slot stayed busy: 453 Not Enough Bandwidth');
-      }
       if (this.failRtsp && options.input !== 'file') {
         throw new Error('ffmpeg 401 for rtsp://admin:test-password@nvr/Streaming/tracks/101/');
       }
@@ -216,30 +211,6 @@ describe('ExportQueue', () => {
     expect(runner.calls[0]?.input).toBe('file');
     expect(runner.calls[0]?.source).toBe(downloader.calls[0]?.outputPath);
     await expect(stat(join(dir, `${created.id}.mp4.imkh`))).rejects.toThrow();
-    queue.cancelAll();
-  });
-
-  it('succeeds via IMKH while the recorded slot stays busy', async () => {
-    const runner = new FakeRunner();
-    // Throws ExportSlotBusyError for any RTSP input; the download path must
-    // never surface it because no recorded RTSP session is opened.
-    runner.failSlotBusy = true;
-    const downloader = new FakeDownloader();
-    const queue = queueWith(runner, { downloader });
-
-    const created = queue.create({
-      channel: 1,
-      start: '1970-06-03T01:53:29Z',
-      end: '1970-06-03T02:23:28Z',
-      playbackUri:
-        'rtsp://192.0.2.10/Streaming/tracks/101/?starttime=19700603T015329Z&endtime=19700603T022328Z&name=00000000020000000&size=816918136',
-    });
-
-    const done = await waitFor(queue, created.id, 'succeeded');
-    expect(done.error).toBeNull();
-    expect(downloader.calls).toHaveLength(1);
-    expect(runner.calls).toHaveLength(1);
-    expect(runner.calls[0]?.input).toBe('file');
     queue.cancelAll();
   });
 

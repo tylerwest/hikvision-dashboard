@@ -251,7 +251,9 @@ export class ExportQueue {
   /**
    * Cancel the running job, if any, and resolve only after its runner has
    * settled (ffmpeg exited, escalating to SIGKILL if needed). Queued jobs
-   * are untouched.
+   * are untouched. Retained queue operation (tests drive cancellation
+   * through it); no HTTP route exposes per-job cancel — shutdown uses
+   * `cancelAll`.
    */
   async cancelCurrent(): Promise<void> {
     const run = this.activeRun;

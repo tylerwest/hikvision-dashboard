@@ -2,16 +2,6 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { stat, unlink } from 'node:fs/promises';
 import { isRecordedAuthFailure, isRecordedOpenRetryable, redactRtsp } from '../lib/playback.js';
 
-/**
- * Longest to keep retrying a recorded `tracks` open while the slot clears.
- * Exports are asynchronous, so they can wait out the device's zombie
- * sessions (minutes, observed live 2026-12-10) instead of falling back to
- * the ISAPI download, which consumes the same slot.
- */
-const SLOT_WAIT_MS = 180_000;
-/** Gap between slot-retry attempts. */
-const SLOT_RETRY_MS = 1_000;
-
 const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 function messageOf(error: unknown): string {
@@ -42,11 +32,11 @@ function recordedMeta(error: unknown): RecordedFailureMeta {
 const KILL_GRACE_MS = 5_000;
 
 /**
- * Escalate a child kill: SIGTERM first (ffmpeg runs RTSP TEARDOWN and frees
- * the device slot on a clean exit), then SIGKILL after the grace window.
- * Resolves once the child has closed — or the second grace expires, which
- * cannot happen for a real SIGKILLed process and only bounds fake/hung
- * children — so callers never settle while ffmpeg may still hold the slot.
+ * Escalate a child kill: SIGTERM first (ffmpeg can exit cleanly), then
+ * SIGKILL after the grace window. Resolves once the child has closed — or
+ * the second grace expires, which cannot happen for a real SIGKILLed
+ * process and only bounds fake/hung children — so callers never settle
+ * while ffmpeg may still be running.
  */
 async function terminateChild(
   child: ChildProcess,
@@ -115,18 +105,6 @@ export class ExportCanceledError extends Error {
   }
 }
 
-/**
- * The single recorded slot stayed busy for the whole retry window. Distinct
- * from a media/codec failure: callers must not fall back to the ISAPI
- * download for it, because the download consumes the same slot.
- */
-export class ExportSlotBusyError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'ExportSlotBusyError';
-  }
-}
-
 export interface FfmpegLogger {
   debug: (fields: object, message?: string) => void;
   info: (fields: object, message?: string) => void;
@@ -138,10 +116,6 @@ export interface FfmpegExportRunnerOptions {
   logger?: FfmpegLogger;
   /** Grace between SIGTERM and SIGKILL on cancel/timeout. Test seam. */
   killGraceMs?: number;
-  /** How long to retry opening while the recorded slot clears. Test seam. */
-  slotWaitMs?: number;
-  /** Gap between slot-open retries. Test seam. */
-  slotRetryMs?: number;
   /** Test seam; defaults to `child_process.spawn`. */
   spawnImpl?: typeof spawn;
 }
@@ -154,8 +128,6 @@ export class FfmpegExportRunner implements ExportRunner {
   private readonly ffmpegPath: string;
   private readonly logger: FfmpegLogger | undefined;
   private readonly killGraceMs: number;
-  private readonly slotWaitMs: number;
-  private readonly slotRetryMs: number;
   private readonly spawnImpl: typeof spawn;
   private active: ChildProcess | null = null;
   /** Escalating cancel for the in-flight attempt; settled runs clear it. */
@@ -165,8 +137,6 @@ export class FfmpegExportRunner implements ExportRunner {
     this.ffmpegPath = options.ffmpegPath;
     this.logger = options.logger;
     this.killGraceMs = options.killGraceMs ?? KILL_GRACE_MS;
-    this.slotWaitMs = options.slotWaitMs ?? SLOT_WAIT_MS;
-    this.slotRetryMs = options.slotRetryMs ?? SLOT_RETRY_MS;
     this.spawnImpl = options.spawnImpl ?? spawn;
   }
 
@@ -175,20 +145,17 @@ export class FfmpegExportRunner implements ExportRunner {
   }
 
   async run(options: ExportRunOptions): Promise<{ bytes: number }> {
-    // One slot deadline shared by both attempts: a slot held by playback
-    // must not burn a full window on copy and another on transcode.
-    const slotDeadline = Date.now() + this.slotWaitMs;
     const startedAt = Date.now();
     try {
-      await this.runAttemptWithSlotRetry(options, 'copy', slotDeadline);
+      await this.runAttempt(options, 'copy');
     } catch (error) {
-      if (error instanceof ExportCanceledError || error instanceof ExportSlotBusyError) throw error;
+      if (error instanceof ExportCanceledError) throw error;
       this.logger?.warn(
         { mode: 'copy', reason: redactRtsp(messageOf(error)) },
         'ffmpeg copy failed; trying transcode',
       );
       await safeUnlink(options.outputPath);
-      await this.runAttemptWithSlotRetry(options, 'transcode', slotDeadline);
+      await this.runAttempt(options, 'transcode');
     }
     this.logger?.debug(
       { input: options.input ?? 'rtsp', durationMs: Date.now() - startedAt },
@@ -202,72 +169,6 @@ export class FfmpegExportRunner implements ExportRunner {
     }
     options.onProgress?.({ percent: 100, outTimeSeconds: options.durationSeconds });
     return { bytes: info.size };
-  }
-
-  /**
-   * Retry only while the single recorded `tracks` slot is still clearing after
-   * a preempted pass. Any other failure returns immediately so the real
-   * copy-to-transcode fallback still runs.
-   */
-  private async runAttemptWithSlotRetry(
-    options: ExportRunOptions,
-    mode: 'copy' | 'transcode',
-    deadline: number,
-  ): Promise<void> {
-    const startedAt = Date.now();
-    let attempts = 0;
-    let lastSlotError = '';
-    for (;;) {
-      // Never start a retry attempt past the shared slot deadline.
-      if (attempts > 0 && Date.now() >= deadline) {
-        this.logger?.warn(
-          { mode, attempts, waitedMs: Date.now() - startedAt },
-          'ffmpeg recorded slot stayed busy',
-        );
-        throw new ExportSlotBusyError(`recorded slot stayed busy: ${redactRtsp(lastSlotError)}`);
-      }
-      attempts += 1;
-      try {
-        await this.runAttempt(options, mode);
-        if (attempts > 1) {
-          this.logger?.info(
-            { mode, attempts, waitedMs: Date.now() - startedAt },
-            'ffmpeg recorded slot acquired after retries',
-          );
-        }
-        return;
-      } catch (error) {
-        // File inputs never touch the recorded slot; a `453`-looking string
-        // in a local-file error is not contention. Pre-output failures
-        // retry by default (a DESCRIBE hang surfaces only as a downstream
-        // header error); spawn failures, auth verdicts, and failures after
-        // progress do not — those keep the copy-to-transcode fallback.
-        const meta = recordedMeta(error);
-        const slotBusy =
-          options.input !== 'file' &&
-          !(error instanceof ExportCanceledError) &&
-          !options.signal?.aborted &&
-          meta.recordedSpawnFailure !== true &&
-          meta.recordedAuthFailure !== true &&
-          meta.recordedPreOutput !== false &&
-          isRecordedOpenRetryable(messageOf(error));
-        if (!slotBusy) throw error;
-        lastSlotError = messageOf(error);
-        if (Date.now() >= deadline) {
-          this.logger?.warn(
-            { mode, attempts, waitedMs: Date.now() - startedAt },
-            'ffmpeg recorded slot stayed busy',
-          );
-          throw new ExportSlotBusyError(
-            `recorded slot stayed busy: ${redactRtsp(messageOf(error))}`,
-          );
-        }
-        if (attempts === 1) {
-          this.logger?.debug({ mode, attempts }, 'ffmpeg recorded slot busy; retrying');
-        }
-        await delay(Math.min(this.slotRetryMs, Math.max(0, deadline - Date.now())));
-      }
-    }
   }
 
   private runAttempt(options: ExportRunOptions, mode: 'copy' | 'transcode'): Promise<void> {
@@ -307,8 +208,6 @@ export class FfmpegExportRunner implements ExportRunner {
       });
       this.active = child;
       let stderr = '';
-      let sawProgress = false;
-      let authFailureSeen = false;
       let settled = false;
       let terminating = false;
       let resolveClosed!: () => void;
@@ -327,8 +226,8 @@ export class FfmpegExportRunner implements ExportRunner {
       };
 
       // Cancel escalates SIGTERM -> SIGKILL and settles only after the
-      // child has closed, so the queue never pumps the next job (or a
-      // playback preempts) while this ffmpeg still holds the device slot.
+      // child has closed, so the queue never pumps the next job while this
+      // ffmpeg is still running.
       const requestCancel = () => {
         if (settled || terminating) return;
         terminating = true;
@@ -347,7 +246,6 @@ export class FfmpegExportRunner implements ExportRunner {
         for (const line of chunk.split(/\r?\n/)) {
           const seconds = progressSeconds(line);
           if (seconds !== undefined) {
-            sawProgress = true;
             options.onProgress?.({
               percent: Math.min(99, Math.max(0, Math.floor((seconds / duration) * 100))),
               outTimeSeconds: seconds,
@@ -358,7 +256,6 @@ export class FfmpegExportRunner implements ExportRunner {
 
       child.stderr?.setEncoding('utf8');
       child.stderr?.on('data', (chunk: string) => {
-        if (!authFailureSeen && isRecordedAuthFailure(chunk)) authFailureSeen = true;
         stderr = `${stderr}${chunk}`.slice(-4_000);
       });
 
@@ -366,10 +263,7 @@ export class FfmpegExportRunner implements ExportRunner {
         resolveClosed();
         if (terminating) return;
         finish(
-          tagRecordedFailure(
-            new Error(`ffmpeg could not start (${this.ffmpegPath}): ${redactRtsp(error.message)}`),
-            { recordedSpawnFailure: true, recordedPreOutput: false },
-          ),
+          new Error(`ffmpeg could not start (${this.ffmpegPath}): ${redactRtsp(error.message)}`),
         );
       });
 
@@ -381,13 +275,10 @@ export class FfmpegExportRunner implements ExportRunner {
           return;
         }
         finish(
-          tagRecordedFailure(
-            new Error(
-              `ffmpeg ${mode} exited with code ${code ?? 'unknown'}: ${redactRtsp(
-                stderr.trim().split(/\r?\n/).slice(-3).join(' '),
-              )}`,
-            ),
-            { recordedPreOutput: !sawProgress, recordedAuthFailure: authFailureSeen },
+          new Error(
+            `ffmpeg ${mode} exited with code ${code ?? 'unknown'}: ${redactRtsp(
+              stderr.trim().split(/\r?\n/).slice(-3).join(' '),
+            )}`,
           ),
         );
       });
@@ -395,18 +286,19 @@ export class FfmpegExportRunner implements ExportRunner {
   }
 }
 
+/** Gap between snapshot open retries. */
+const FRAME_RETRY_MS = 1_000;
+
 export class FfmpegFrameExtractor implements FrameExtractor {
   private readonly ffmpegPath: string;
   private readonly logger: FfmpegLogger | undefined;
   private readonly killGraceMs: number;
-  private readonly slotRetryMs: number;
   private readonly spawnImpl: typeof spawn;
 
   constructor(options: FfmpegExportRunnerOptions) {
     this.ffmpegPath = options.ffmpegPath;
     this.logger = options.logger;
     this.killGraceMs = options.killGraceMs ?? KILL_GRACE_MS;
-    this.slotRetryMs = options.slotRetryMs ?? SLOT_RETRY_MS;
     this.spawnImpl = options.spawnImpl ?? spawn;
   }
 
@@ -444,7 +336,7 @@ export class FfmpegFrameExtractor implements FrameExtractor {
         if (attempts === 1) {
           this.logger?.debug({ attempts }, 'ffmpeg snapshot open failed; retrying');
         }
-        await delay(this.slotRetryMs);
+        await delay(FRAME_RETRY_MS);
       }
     }
   }
