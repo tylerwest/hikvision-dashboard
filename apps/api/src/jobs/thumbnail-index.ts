@@ -5,7 +5,7 @@ import type { Readable } from 'node:stream';
 import type { AppConfig } from '../config.js';
 import { ENDPOINTS } from '../isapi/endpoints.js';
 import { devicePlaybackUriFor, redactRtsp } from '../lib/playback.js';
-import { segmentDownloadBody, type SegmentDownloadClient } from './download.js';
+import { pacedReadable, segmentDownloadBody, type SegmentDownloadClient } from './download.js';
 
 /** Seconds between preview frames. One frame per 10 s keeps a segment small. */
 const THUMBNAIL_INTERVAL_SECONDS = 10;
@@ -150,6 +150,11 @@ export interface ThumbnailIndexOptions {
   cacheBytes?: number;
   /** Days of previews kept, when a device clock is available. */
   retentionDays?: number | (() => number);
+  /**
+   * Background download cap in bytes per second, read once at the start
+   * of each pass. Undefined or non-positive means unpaced, as before.
+   */
+  downloadBytesPerSecond?: () => number;
   logger?: ThumbnailLogger;
   /** True while a recorded-playback stream is open. */
   isDeviceBusy?: () => boolean;
@@ -179,6 +184,7 @@ export class ThumbnailIndexService {
   private readonly dir: string;
   private readonly cacheBytes: number;
   private readonly retentionDaysOf: () => number;
+  private readonly downloadBytesPerSecond: (() => number) | undefined;
   private readonly logger: ThumbnailIndexOptions['logger'];
   private readonly isDeviceBusy: () => boolean;
   private readonly spawnImpl: typeof spawn;
@@ -233,6 +239,7 @@ export class ThumbnailIndexService {
     this.cacheBytes = options.cacheBytes ?? 0;
     const retention = options.retentionDays ?? 5;
     this.retentionDaysOf = typeof retention === 'function' ? retention : () => retention;
+    this.downloadBytesPerSecond = options.downloadBytesPerSecond;
     this.logger = options.logger;
     this.isDeviceBusy = options.isDeviceBusy ?? (() => false);
     this.spawnImpl = options.spawnImpl ?? spawn;
@@ -585,6 +592,9 @@ export class ThumbnailIndexService {
     // response is discarded even if a new pass for this segment has started.
     passGeneration: number,
   ): Promise<{ frames: number; complete: boolean }> {
+    // Read once per pass: a policy change applies from the next pass, and
+    // the pacing rate cannot drift mid-download.
+    const downloadRate = this.downloadBytesPerSecond?.() ?? 0;
     const dir = this.segmentDir(segment);
     await mkdir(dir, { recursive: true });
     const existing = await this.readManifest(segment);
@@ -659,7 +669,23 @@ export class ThumbnailIndexService {
       stream.destroy();
       return { frames: existing?.frames.length ?? 0, complete: false };
     }
+    // Headers arrived, so the pass is no longer opening — regardless of
+    // when the first paced byte is delivered.
     this.activeOpening = false;
+    // Bytes-read/last-data tracking follows what is delivered to ffmpeg:
+    // paced bytes count in `onChunk` at yield time, unpaced bytes count
+    // on the raw stream below. Counting both would double-count.
+    let lastDataAtMs = this.now();
+    const countDownloadBytes = (bytes: number) => {
+      if (this.generation !== passGeneration || this.activeKey !== keyFor(segment)) return;
+      this.activeBytesRead += bytes;
+      this.activeLastDataAtMs = this.now();
+      lastDataAtMs = this.activeLastDataAtMs;
+    };
+    const paced = Number.isFinite(downloadRate) && downloadRate > 0;
+    if (paced) {
+      stream = pacedReadable(stream, downloadRate, { onChunk: countDownloadBytes });
+    }
     this.activeStream = stream;
 
     let child: ReturnType<typeof spawn>;
@@ -808,15 +834,12 @@ export class ThumbnailIndexService {
     });
 
     // Bytes-read/last-data tracking follows the download, not ffmpeg's
-    // frame output, so the stall diagnosis measures device silence.
+    // frame output, so the stall diagnosis measures device silence. In
+    // the paced path that counting already happened in `onChunk`.
     const downloadFailure: { error: Error | null } = { error: null };
-    let lastDataAtMs = this.now();
-    stream.on('data', (chunk: Buffer) => {
-      if (this.generation !== passGeneration || this.activeKey !== keyFor(segment)) return;
-      this.activeBytesRead += chunk.length;
-      this.activeLastDataAtMs = this.now();
-      lastDataAtMs = this.activeLastDataAtMs;
-    });
+    if (!paced) {
+      stream.on('data', (chunk: Buffer) => countDownloadBytes(chunk.length));
+    }
     stream.on('error', (error: Error) => {
       downloadFailure.error = error;
     });

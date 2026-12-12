@@ -180,6 +180,14 @@ export class HealthService {
     return Object.fromEntries(this.failureCounts);
   }
 
+  /**
+   * Sample the throughput counter without building health or contacting the
+   * device, so the footer poll costs no ISAPI requests.
+   */
+  sampleThroughput(): number | null {
+    return this.throughput.update(this.now());
+  }
+
   async get(): Promise<HealthDocument> {
     const now = this.now();
     if (this.cached && now - this.cachedAt < this.ttlMs) {

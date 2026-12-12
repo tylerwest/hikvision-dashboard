@@ -108,6 +108,9 @@ const baseEnvSchema = z.object({
   LOG_DIR: z.string().min(1).default('./.data/logs'),
 });
 
+/** Default aggregate device egress cap and background share. */
+export const DEFAULT_BANDWIDTH = { maxMbPerSecond: 18, backgroundPercent: 70 } as const;
+
 /** Operator-owned settings stored in `/data/config.json`. */
 export const deviceConfigSchema = z.object({
   version: z.literal(1).default(1),
@@ -124,6 +127,17 @@ export const deviceConfigSchema = z.object({
       retentionDays: z.coerce.number().int().min(1).max(30).default(1),
     })
     .default({ retentionDays: 1 }),
+  /**
+   * Aggregate device egress cap and the share background downloads may use.
+   * The measured device ceiling is about 18 MB/s, so the defaults keep
+   * background thumbnail downloads near 12.6 MB/s (70% of 18 MB/s).
+   */
+  bandwidth: z
+    .object({
+      maxMbPerSecond: z.coerce.number().min(1).max(100).default(18),
+      backgroundPercent: z.coerce.number().int().min(1).max(100).default(70),
+    })
+    .default({ ...DEFAULT_BANDWIDTH }),
   updatedAt: z.string().optional(),
 });
 
@@ -139,6 +153,10 @@ export type AppConfig = BaseConfig & {
   NTP_PORT: number;
   /** Derived from the stored operator settings, not the environment. */
   THUMBNAIL_RETENTION_DAYS: number;
+  /** Derived from the stored operator settings, not the environment. */
+  BANDWIDTH_MAX_MB_PER_SECOND: number;
+  /** Derived from the stored operator settings, not the environment. */
+  BANDWIDTH_BACKGROUND_PERCENT: number;
 };
 
 /**
@@ -179,6 +197,8 @@ export function toAppConfig(base: BaseConfig, device: DeviceConfig): AppConfig {
     NVR_HTTP_PORT: device.nvr.httpPort,
     NVR_RTSP_PORT: device.nvr.rtspPort,
     THUMBNAIL_RETENTION_DAYS: device.thumbnails.retentionDays,
+    BANDWIDTH_MAX_MB_PER_SECOND: device.bandwidth.maxMbPerSecond,
+    BANDWIDTH_BACKGROUND_PERCENT: device.bandwidth.backgroundPercent,
   };
 }
 
@@ -229,5 +249,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     NVR_HTTP_PORT,
     NVR_RTSP_PORT,
     THUMBNAIL_RETENTION_DAYS: 1,
+    BANDWIDTH_MAX_MB_PER_SECOND: DEFAULT_BANDWIDTH.maxMbPerSecond,
+    BANDWIDTH_BACKGROUND_PERCENT: DEFAULT_BANDWIDTH.backgroundPercent,
   };
 }

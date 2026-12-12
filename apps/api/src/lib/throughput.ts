@@ -7,7 +7,7 @@ import { readFileSync } from 'node:fs';
  * that one interface, so its receive rate is the rate the dashboard is
  * downloading from the NVR; browser uploads are request-sized by
  * comparison. Returns null where the counters are unavailable (host dev
- * on non-Linux), and the UI then shows Unknown.
+ * on non-Linux), and the UI then shows no value.
  */
 export type RxBytesReader = () => number | null;
 

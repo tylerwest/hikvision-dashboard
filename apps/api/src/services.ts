@@ -68,6 +68,12 @@ export interface AppServices {
   thumbnailScheduler: ThumbnailScheduler;
   /** Live preview retention; the Configuration pane updates it in place. */
   thumbnailPolicy: { retentionDays: number };
+  /**
+   * Live download bandwidth policy (total cap and background share); the
+   * Configuration pane updates this same object in place, and thumbnail
+   * downloads read it through a getter at the start of each pass.
+   */
+  bandwidthPolicy: { maxMbPerSecond: number; backgroundPercent: number };
   exportQueue: ExportQueue;
   frameExtractor: FrameExtractor;
   /**
@@ -184,6 +190,12 @@ export function createServices(
     });
   // Operator-owned preview policy; System → Configuration can change it at runtime.
   const thumbnailPolicy = { retentionDays: config.THUMBNAIL_RETENTION_DAYS };
+  // Operator-owned bandwidth policy; mutated in place by the config route so
+  // the thumbnail download getter below sees new values without a restart.
+  const bandwidthPolicy = {
+    maxMbPerSecond: config.BANDWIDTH_MAX_MB_PER_SECOND,
+    backgroundPercent: config.BANDWIDTH_BACKGROUND_PERCENT,
+  };
   // Snapshots in flight right now; they hold the recorded slot.
   let snapshotsActive = 0;
   // Recorded slot busy: playback or a snapshot holds the device's single
@@ -207,6 +219,10 @@ export function createServices(
       dir: config.THUMBNAIL_DIR,
       cacheBytes: config.THUMBNAIL_CACHE_BYTES,
       retentionDays: () => thumbnailPolicy.retentionDays,
+      downloadBytesPerSecond: () =>
+        Math.round(
+          ((bandwidthPolicy.maxMbPerSecond * bandwidthPolicy.backgroundPercent) / 100) * 1_000_000,
+        ),
       logger: app.log.child({ component: 'thumbnails' }),
       isDeviceBusy: backgroundBusy,
     });
@@ -343,6 +359,7 @@ export function createServices(
     playbackThumbnails,
     thumbnailScheduler,
     thumbnailPolicy,
+    bandwidthPolicy,
     exportQueue,
     frameExtractor,
     recordedBusy,

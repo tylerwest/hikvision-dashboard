@@ -294,6 +294,49 @@ describe('system routes', () => {
     await app.close();
   });
 
+  it('returns a throughput sample without contacting the device', async () => {
+    const client = new StubClient(documents());
+    let now = 1_000_000;
+    const rx = [1_000_000_000, 1_125_000_000];
+    let index = 0;
+    const health = new HealthService(client, {
+      now: () => now,
+      readRxBytes: () => rx[Math.min(index++, rx.length - 1)] ?? null,
+    });
+    const built = buildTestApp({
+      client,
+      systemService: new SystemService(client),
+      healthService: health,
+      authenticate: async () => true,
+    });
+    const { app } = built;
+
+    const unauthenticated = await app.inject({ method: 'GET', url: '/api/system/throughput' });
+    expect(unauthenticated.statusCode).toBe(401);
+
+    const { sid } = await login(app);
+    if (!sid) throw new Error('login failed');
+
+    // Prime the sampler baseline; sampling itself must not fetch.
+    expect(health.sampleThroughput()).toBeNull();
+    now += 10_000;
+    const callsBefore = client.calls.length;
+
+    const response = await app.inject({
+      method: 'GET',
+      url: '/api/system/throughput',
+      cookies: { sid },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as { networkRxBytesPerSecond: unknown; sampledAt: unknown };
+    expect(body.networkRxBytesPerSecond).toBe(12_500_000);
+    expect(typeof body.sampledAt).toBe('string');
+    expect(Number.isNaN(Date.parse(body.sampledAt as string))).toBe(false);
+    expect(client.calls.length).toBe(callsBefore);
+    await app.close();
+  });
+
   it('derives NTP, clock, UPnP, and offline warnings', async () => {
     const { app, sid } = await appWithSystem();
 

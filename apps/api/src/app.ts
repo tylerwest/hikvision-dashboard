@@ -97,6 +97,7 @@ export function buildApp(config: AppConfig, options: BuildAppOptions = {}): Buil
     playbackThumbnails,
     thumbnailScheduler,
     thumbnailPolicy,
+    bandwidthPolicy,
     exportQueue,
     frameExtractor,
     recordedBusy,
@@ -134,6 +135,7 @@ export function buildApp(config: AppConfig, options: BuildAppOptions = {}): Buil
         logger: app.log,
       }),
     thumbnailPolicy,
+    bandwidthPolicy,
     onThumbnailRetention: () => thumbnailScheduler.retentionChanged(),
   });
   registerHealthRoutes(app, health);

@@ -144,6 +144,24 @@ describe('HealthService', () => {
     expect(index).toBe(2);
   });
 
+  it('samples throughput without building health or contacting the device', () => {
+    const client = new StubClient(documents());
+    let now = 1_000_000;
+    const rx = [1_000_000_000, 1_125_000_000];
+    let index = 0;
+    const service = new HealthService(client, {
+      now: () => now,
+      readRxBytes: () => rx[Math.min(index++, rx.length - 1)] ?? null,
+    });
+
+    expect(service.sampleThroughput()).toBeNull();
+    expect(client.calls).toEqual([]);
+
+    now += 10_000;
+    expect(service.sampleThroughput()).toBe(12_500_000);
+    expect(client.calls).toEqual([]);
+  });
+
   it('caches the document for 10 seconds and coalesces concurrent calls', async () => {
     const client = new StubClient(documents());
     let now = 1_000_000;

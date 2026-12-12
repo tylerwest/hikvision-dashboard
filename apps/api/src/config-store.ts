@@ -24,6 +24,7 @@ export interface PublicDeviceConfig {
     hasPassword: true;
   };
   thumbnails: { retentionDays: number };
+  bandwidth: { maxMbPerSecond: number; backgroundPercent: number };
   updatedAt?: string;
 }
 
@@ -132,6 +133,10 @@ export function publicDeviceConfig(config: DeviceConfig): PublicDeviceConfig {
       hasPassword: true,
     },
     thumbnails: { retentionDays: config.thumbnails.retentionDays },
+    bandwidth: {
+      maxMbPerSecond: config.bandwidth.maxMbPerSecond,
+      backgroundPercent: config.bandwidth.backgroundPercent,
+    },
     ...(config.updatedAt ? { updatedAt: config.updatedAt } : {}),
   };
 }

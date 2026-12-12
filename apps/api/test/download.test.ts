@@ -4,7 +4,11 @@ import { join } from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { BinaryResponse } from '../src/isapi/client.js';
-import { IsapiSegmentDownloader, type SegmentDownloadClient } from '../src/jobs/download.js';
+import {
+  IsapiSegmentDownloader,
+  pacedReadable,
+  type SegmentDownloadClient,
+} from '../src/jobs/download.js';
 
 const PAYLOAD = Buffer.from('IMKH\x01\x01\x00\x00fake-segment');
 
@@ -144,5 +148,148 @@ describe('IsapiSegmentDownloader', () => {
       downloader.download({ playbackUri: 'rtsp://192.0.2.10/Streaming/tracks/101/', outputPath }),
     ).rejects.toThrow(/segment download failed/);
     await expect(stat(outputPath)).rejects.toThrow();
+  });
+});
+
+async function collect(stream: Readable): Promise<Buffer[]> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of stream) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as string));
+  }
+  return chunks;
+}
+
+describe('pacedReadable', () => {
+  it('delays later chunks to the rate without a trailing sleep', async () => {
+    const chunks = [Buffer.alloc(1000, 1), Buffer.alloc(1000, 2), Buffer.alloc(1000, 3)];
+    let nowMs = 0;
+    const sleeps: number[] = [];
+    const onChunk = vi.fn();
+
+    const received = await collect(
+      pacedReadable(Readable.from(chunks), 1000, {
+        now: () => nowMs,
+        sleep: async (ms) => {
+          sleeps.push(ms);
+          nowMs += ms;
+        },
+        onChunk,
+      }),
+    );
+
+    expect(Buffer.concat(received)).toEqual(Buffer.concat(chunks));
+    expect(sleeps).toEqual([1000, 1000]);
+    expect(onChunk.mock.calls.map((call) => call[0])).toEqual([1000, 1000, 1000]);
+  });
+
+  it('anchors pacing at the first chunk, not when the generator starts', async () => {
+    let nowMs = 0;
+    const sleeps: number[] = [];
+    async function* lagged() {
+      // Device lag before the first byte: the fake clock reaches t=5000
+      // while the source is still producing its first chunk.
+      nowMs = 5000;
+      yield Buffer.alloc(1000, 1);
+      yield Buffer.alloc(1000, 2);
+    }
+
+    const received = await collect(
+      pacedReadable(Readable.from(lagged()), 1000, {
+        now: () => nowMs,
+        sleep: async (ms) => {
+          sleeps.push(ms);
+          nowMs += ms;
+        },
+      }),
+    );
+
+    expect(Buffer.concat(received).length).toBe(2000);
+    // No credit for the pre-first-byte lag: the second chunk still waits
+    // the full 1000 ms its predecessor's bytes require at 1000 B/s.
+    expect(sleeps).toEqual([1000]);
+  });
+
+  it('returns the source unchanged for a non-positive or non-finite rate', () => {
+    const source = Readable.from([Buffer.from('x')]);
+    expect(pacedReadable(source, 0)).toBe(source);
+    expect(pacedReadable(source, -1)).toBe(source);
+    expect(pacedReadable(source, Number.NaN)).toBe(source);
+    expect(pacedReadable(source, Number.POSITIVE_INFINITY)).toBe(source);
+  });
+
+  it('propagates a source error', async () => {
+    async function* failing() {
+      yield Buffer.from('part');
+      throw new Error('source blew up');
+    }
+    await expect(collect(pacedReadable(Readable.from(failing()), 1000))).rejects.toThrow(
+      /source blew up/,
+    );
+  });
+
+  it('destroys the source when the paced stream is destroyed', async () => {
+    const source = new PassThrough();
+    const paced = pacedReadable(source, 1000);
+    const seen: Buffer[] = [];
+    paced.on('data', (chunk: Buffer) => seen.push(chunk));
+
+    source.write(Buffer.from('first'));
+    for (let attempt = 0; attempt < 100 && seen.length === 0; attempt += 1) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    expect(Buffer.concat(seen).toString()).toBe('first');
+
+    paced.destroy();
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(source.destroyed).toBe(true);
+  });
+
+  it('closes promptly when destroyed during a pacing sleep', async () => {
+    const source = new PassThrough();
+    const seen: Buffer[] = [];
+    const sleeps: number[] = [];
+    let releaseSleep: (() => void) | undefined;
+    const paced = pacedReadable(source, 1000, {
+      now: () => 0,
+      sleep: (ms) => {
+        sleeps.push(ms);
+        // Never resolves on its own; only the test can release it.
+        return new Promise<void>((resolve) => {
+          releaseSleep = resolve;
+        });
+      },
+    });
+    paced.on('data', (chunk: Buffer) => seen.push(chunk));
+    let closed = false;
+    paced.on('close', () => {
+      closed = true;
+    });
+
+    try {
+      source.write(Buffer.alloc(1000, 1));
+      for (let attempt = 0; attempt < 200 && Buffer.concat(seen).length === 0; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      expect(Buffer.concat(seen).length).toBe(1000);
+
+      source.write(Buffer.alloc(1000, 2));
+      for (let attempt = 0; attempt < 200 && sleeps.length === 0; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      expect(sleeps).toEqual([1000]);
+
+      paced.destroy();
+      // Close must arrive via the destroy race, while the sleep is still
+      // pending — releasing it below is only test cleanup.
+      for (let attempt = 0; attempt < 200 && !closed; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      expect(closed).toBe(true);
+      expect(source.destroyed).toBe(true);
+      expect(Buffer.concat(seen).length).toBe(1000);
+    } finally {
+      releaseSleep?.();
+    }
   });
 });

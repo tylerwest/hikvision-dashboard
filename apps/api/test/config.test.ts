@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { loadConfig } from '../src/config.js';
+import {
+  deviceConfigFromEnv,
+  deviceConfigSchema,
+  loadBaseConfig,
+  loadConfig,
+  toAppConfig,
+} from '../src/config.js';
 
 const VALID_ENV = {
   NVR_HOST: '192.0.2.10',
@@ -18,6 +24,8 @@ describe('loadConfig', () => {
     expect(config.LOG_LEVEL).toBe('info');
     expect(config.NODE_ENV).toBe('development');
     expect(config.LOGIN_IP_LIMIT).toBe(5);
+    expect(config.BANDWIDTH_MAX_MB_PER_SECOND).toBe(18);
+    expect(config.BANDWIDTH_BACKGROUND_PERCENT).toBe(70);
   });
 
   it('accepts a health poll of 0 or at least 10 seconds, rejecting in between', () => {
@@ -70,5 +78,64 @@ describe('loadConfig', () => {
     }
     expect(message).toContain('SESSION_SECRET');
     expect(message).not.toContain(secret);
+  });
+});
+
+describe('device bandwidth settings', () => {
+  const baseDevice = {
+    version: 1,
+    nvr: {
+      host: '192.0.2.10',
+      user: 'admin',
+      password: 'test-password',
+      httpPort: 80,
+      rtspPort: 554,
+    },
+    thumbnails: { retentionDays: 2 },
+  };
+
+  it('defaults bandwidth for an older config without the field', () => {
+    const parsed = deviceConfigSchema.safeParse(baseDevice);
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.bandwidth).toEqual({ maxMbPerSecond: 18, backgroundPercent: 70 });
+
+    const base = loadBaseConfig({ SESSION_SECRET: 'a'.repeat(64) } as NodeJS.ProcessEnv);
+    const app = toAppConfig(base, parsed.data);
+    expect(app.BANDWIDTH_MAX_MB_PER_SECOND).toBe(18);
+    expect(app.BANDWIDTH_BACKGROUND_PERCENT).toBe(70);
+  });
+
+  it('maps stored bandwidth into the app config', () => {
+    const parsed = deviceConfigSchema.safeParse({
+      ...baseDevice,
+      bandwidth: { maxMbPerSecond: 25, backgroundPercent: 40 },
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    const base = loadBaseConfig({ SESSION_SECRET: 'a'.repeat(64) } as NodeJS.ProcessEnv);
+    const app = toAppConfig(base, parsed.data);
+    expect(app.BANDWIDTH_MAX_MB_PER_SECOND).toBe(25);
+    expect(app.BANDWIDTH_BACKGROUND_PERCENT).toBe(40);
+  });
+
+  it('rejects out-of-range bandwidth values', () => {
+    for (const bandwidth of [
+      { maxMbPerSecond: 18, backgroundPercent: 0 },
+      { maxMbPerSecond: 18, backgroundPercent: 101 },
+      { maxMbPerSecond: 0, backgroundPercent: 70 },
+      { maxMbPerSecond: 101, backgroundPercent: 70 },
+    ]) {
+      expect(deviceConfigSchema.safeParse({ ...baseDevice, bandwidth }).success).toBe(false);
+    }
+  });
+
+  it('seeds bandwidth defaults from legacy environment values', () => {
+    const seeded = deviceConfigFromEnv({
+      NVR_HOST: '192.0.2.10',
+      NVR_USER: 'admin',
+      NVR_PASS: 'test-password',
+    } as NodeJS.ProcessEnv);
+    expect(seeded?.bandwidth).toEqual({ maxMbPerSecond: 18, backgroundPercent: 70 });
   });
 });

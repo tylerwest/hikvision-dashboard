@@ -159,6 +159,72 @@ describe('ThumbnailIndexService', () => {
     await expect(service.nearest(SEGMENT, Date.parse('1970-06-03T01:00:00Z'))).resolves.toBeNull();
   });
 
+  it('paces the download at the configured byte rate', async () => {
+    const dir = await tempDir();
+    dirs.push(dir);
+    const child = fakeChild();
+    child.stdin.on('finish', () => child.emit('close', 0));
+    const download = fakeDownloadClient();
+    const spawnImpl = vi.fn(() => child) as unknown as typeof spawn;
+    const rate = vi.fn(() => 1000);
+    const service = new ThumbnailIndexService({
+      config: TEST_CONFIG,
+      client: download.client,
+      ffmpegPath: 'ffmpeg',
+      dir,
+      spawnImpl,
+      downloadBytesPerSecond: rate,
+    });
+
+    const running = service.index(SEGMENT);
+    await waitForSpawn(spawnImpl);
+
+    const stdinBytes: Buffer[] = [];
+    child.stdin.on('data', (chunk: Buffer) => stdinBytes.push(chunk));
+    const received = () => Buffer.concat(stdinBytes).length;
+    const waitForBytes = async (target: number) => {
+      for (let attempt = 0; attempt < 200 && received() < target; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    };
+    // A 1000-byte first chunk at 1000 B/s holds the second chunk for
+    // ~1 s, so asserting at 200 ms leaves ~800 ms of slack rather than
+    // racing a 100 ms gap. The later 100-byte chunks follow ~100 ms
+    // apart, keeping the added pacing time near 1.1 s. Each chunk is
+    // written only after the previous one lands, so the source stream
+    // keeps the chunk boundaries pacing relies on.
+    download.streams[0]?.write(Buffer.alloc(1000, 1));
+    await waitForBytes(1000);
+    expect(received()).toBe(1000);
+
+    download.streams[0]?.write(Buffer.alloc(100, 2));
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(received()).toBe(1000);
+    await waitForBytes(1100);
+
+    download.streams[0]?.write(Buffer.alloc(100, 3));
+    await waitForBytes(1200);
+    expect(Buffer.concat(stdinBytes)).toEqual(
+      Buffer.concat([Buffer.alloc(1000, 1), Buffer.alloc(100, 2), Buffer.alloc(100, 3)]),
+    );
+    expect(rate).toHaveBeenCalledTimes(1);
+
+    await writeFrame(child, 1, 0);
+    await writeFrame(child, 2, 250);
+    download.streams[0]?.end();
+
+    await expect(running).resolves.toEqual({
+      outcome: 'complete',
+      frames: 2,
+      complete: true,
+      reason: null,
+    });
+    expect((await service.queue()).lastPass).toMatchObject({
+      outcome: 'complete',
+      bytesRead: 1200,
+    });
+  });
+
   it('cancel escalates to SIGKILL and resolves only after ffmpeg exits', async () => {
     const dir = await tempDir();
     dirs.push(dir);

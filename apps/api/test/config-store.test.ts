@@ -29,6 +29,7 @@ const DEVICE: DeviceConfig = {
     rtspPort: 554,
   },
   thumbnails: { retentionDays: 3 },
+  bandwidth: { maxMbPerSecond: 12, backgroundPercent: 55 },
 };
 
 afterEach(async () => {
@@ -59,7 +60,40 @@ describe('config store', () => {
   it('never exposes the password in the public shape', async () => {
     const publicConfig = publicDeviceConfig(DEVICE);
     expect(publicConfig.nvr).toMatchObject({ host: '192.0.2.10', hasPassword: true });
+    expect(publicConfig.bandwidth).toEqual({ maxMbPerSecond: 12, backgroundPercent: 55 });
     expect(JSON.stringify(publicConfig)).not.toContain(DEVICE.nvr.password);
+  });
+
+  it('defaults bandwidth when reading an older config without the field', async () => {
+    const path = join(await directory(), 'config.json');
+    await writeFile(
+      path,
+      JSON.stringify({
+        version: 1,
+        nvr: {
+          host: '192.0.2.10',
+          user: 'admin',
+          password: 'secret-password',
+          httpPort: 80,
+          rtspPort: 554,
+        },
+        thumbnails: { retentionDays: 2 },
+      }),
+      'utf8',
+    );
+
+    const stored = await readDeviceConfig(path);
+    expect(stored.status).toBe('ok');
+    if (stored.status === 'ok') {
+      expect(stored.config.bandwidth).toEqual({ maxMbPerSecond: 18, backgroundPercent: 70 });
+    }
+
+    const resolved = await resolveRuntimeConfig(base, path, {} as NodeJS.ProcessEnv);
+    expect(resolved.mode).toBe('ready');
+    if (resolved.mode === 'ready') {
+      expect(resolved.config.BANDWIDTH_MAX_MB_PER_SECOND).toBe(18);
+      expect(resolved.config.BANDWIDTH_BACKGROUND_PERCENT).toBe(70);
+    }
   });
 
   it('reports invalid JSON and backs it up before replacing it', async () => {
