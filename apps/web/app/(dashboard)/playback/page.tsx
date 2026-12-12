@@ -150,8 +150,13 @@ function PlaybackPageInner() {
                         onClick={() => playback.handleSelectRecording(item)}
                       >
                         <span className="recording-time">{recordingLabel(item)}</span>
-                        <span className="muted small">
-                          {durationLabel(recordingDurationSeconds(item))} · {item.codec}
+                        <span className="recording-meta">
+                          <span className="muted small">
+                            {durationLabel(recordingDurationSeconds(item))} · {item.codec}
+                          </span>
+                          {item.corrupt ? (
+                            <span className="pill pill-warning recording-corrupt">Corrupt</span>
+                          ) : null}
                         </span>
                       </button>
                       <button

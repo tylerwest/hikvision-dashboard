@@ -1486,6 +1486,17 @@ h2 {
   font-weight: 600;
 }
 
+.recording-meta {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.recording-corrupt {
+  padding: 0.1rem 0.45rem;
+}
+
 .playback-panel {
   display: flex;
   flex-direction: column;

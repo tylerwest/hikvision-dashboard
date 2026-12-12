@@ -1357,4 +1357,36 @@ test.describe('Playback UI (mocked device)', () => {
     await expect.poll(() => mediaAttempts()).toBe(1);
     releaseMedia();
   });
+
+  test('flags a corrupt segment in its row without blocking playback', async ({ page }) => {
+    const { playbackRequests } = await installMockEnvironment(page, [
+      SEGMENT,
+      { ...SECOND_SEGMENT, corrupt: true },
+      { ...FORWARD_SEGMENT, corrupt: false },
+    ]);
+
+    await page.goto('/playback');
+    await waitForDeviceDay(page);
+    await page.getByRole('gridcell', { name: /11.*has recordings/ }).click();
+    await expect(page.locator('.recording-item')).toHaveCount(3);
+
+    // The corrupt:true row shows the badge inside the row; rows with corrupt
+    // absent (SEGMENT) or false (FORWARD_SEGMENT) do not.
+    const corruptRow = page.locator('.recording-row', { hasText: '22:00:00–22:30:00' });
+    await expect(corruptRow.getByText('Corrupt', { exact: true })).toBeVisible();
+    await expect(
+      page.locator('.recording-row', { hasText: '23:44:22' }).getByText('Corrupt'),
+    ).toHaveCount(0);
+    await expect(
+      page.locator('.recording-row', { hasText: '22:00:10–23:00:00' }).getByText('Corrupt'),
+    ).toHaveCount(0);
+    await expect(page.getByRole('button', { name: /^CH 1 · 22:00:00–22:30:00/ })).toBeVisible();
+
+    // Marking is informational: clicking the row still attempts playback.
+    await corruptRow.locator('.recording-item').click();
+    await expect.poll(() => playbackRequests.length).toBe(1);
+    expect(JSON.parse(playbackRequests[0] ?? '{}')).toMatchObject({
+      playbackUri: SECOND_SEGMENT.playbackUri,
+    });
+  });
 });

@@ -15,6 +15,8 @@ export interface RecordingItem {
   playbackUri: string;
   name: string | null;
   size: number | null;
+  /** Known-corrupt on the device. Informational only; playback is still offered. */
+  corrupt?: boolean;
 }
 
 export interface RecordingsDocument {
