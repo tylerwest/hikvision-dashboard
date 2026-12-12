@@ -13,7 +13,7 @@ import { RecordingsService } from './isapi/recordings.js';
 import type { SegmentDownloadClient, SegmentDownloader } from './jobs/download.js';
 import { IsapiSegmentDownloader } from './jobs/download.js';
 import type { FrameExtractor, ExportRunner } from './jobs/ffmpeg.js';
-import { ExportCanceledError, FfmpegExportRunner, FfmpegFrameExtractor } from './jobs/ffmpeg.js';
+import { FfmpegExportRunner, FfmpegFrameExtractor } from './jobs/ffmpeg.js';
 import { ExportQueue } from './jobs/export-queue.js';
 import { PlaybackMediaService, type PlaybackMedia } from './jobs/playback-media.js';
 import { ThumbnailIndexService, type Thumbnails } from './jobs/thumbnail-index.js';
@@ -71,8 +71,9 @@ export interface AppServices {
   exportQueue: ExportQueue;
   frameExtractor: FrameExtractor;
   /**
-   * True while playback, an export, or a snapshot holds the device's single
-   * recorded slot. Thumbnail passes yield to all three; live view never does.
+   * True while the device is busy for background work: a recorded-slot
+   * holder (playback or snapshot) or a running export. Live consumers are
+   * probed separately by the thumbnail scheduler.
    */
   recordedBusy: () => boolean;
   /** Snapshots in flight right now (diagnostics slot view). */
@@ -183,28 +184,31 @@ export function createServices(
     });
   // Operator-owned preview policy; System → Configuration can change it at runtime.
   const thumbnailPolicy = { retentionDays: config.THUMBNAIL_RETENTION_DAYS };
-  // Snapshots in flight right now; thumbnail passes yield the recorded slot to them.
+  // Snapshots in flight right now; they hold the recorded slot.
   let snapshotsActive = 0;
+  // Recorded slot busy: playback or a snapshot holds the device's single
+  // recorded RTSP slot. Exports (IMKH) and live view do not use this slot.
   // Playback counts from the moment it opens until it stops — a paused
   // player still holds the device session, so frame activity alone must
-  // not free the slot for a preview pass.
-  const recordedBusy = () =>
-    (playbackMedia.isBusy?.() ?? false) || exportQueue.isRunning() || snapshotsActive > 0;
-  const waitForSlot = async (signal?: AbortSignal): Promise<void> => {
-    while (!signal?.aborted && ((playbackMedia.isBusy?.() ?? false) || snapshotsActive > 0)) {
-      await new Promise((resolve) => setTimeout(resolve, 250));
-    }
-  };
+  // not free the slot.
+  // Late binding: these closures run after construction; constructors must not call them synchronously.
+  const slotBusy = () => (playbackMedia.isBusy?.() ?? false) || snapshotsActive > 0;
+  // Device busy for background work (sync part): slot holders plus a
+  // running export. Live consumers are probed separately by the scheduler.
+  const backgroundBusy = () => slotBusy() || exportQueue.isRunning();
+  /** Compat name for `backgroundBusy`; see {@link AppServices.recordedBusy}. */
+  const recordedBusy = backgroundBusy;
   const playbackThumbnails =
     options.playbackThumbnails ??
     new ThumbnailIndexService({
       config,
+      client: downloadClient as unknown as SegmentDownloadClient,
       ffmpegPath: config.FFMPEG_PATH,
       dir: config.THUMBNAIL_DIR,
       cacheBytes: config.THUMBNAIL_CACHE_BYTES,
       retentionDays: () => thumbnailPolicy.retentionDays,
       logger: app.log.child({ component: 'thumbnails' }),
-      isDeviceBusy: recordedBusy,
+      isDeviceBusy: backgroundBusy,
     });
   const playbackMedia =
     options.playbackMedia ??
@@ -212,14 +216,11 @@ export function createServices(
       config,
       ffmpegPath: config.FFMPEG_PATH,
       logger: app.log.child({ component: 'playback-media' }),
-      // A preview pass must not sit in front of the player's stream, and a
-      // running export (same single recorded slot) is cancelled first and
-      // awaited, so playback never opens a second recorded stream while
-      // the cancelled export is still shutting down. `exportQueue` is
-      // constructed below; this closure only runs after construction.
+      // Resource policy only: a preview pass must not sit in front of the
+      // player's stream. Exports are IMKH and do not use the recorded slot,
+      // so playback never cancels a running export.
       beforeOpen: async () => {
         await playbackThumbnails.cancel();
-        await exportQueue.cancelCurrent();
       },
       onIdle: () => {
         thumbnailScheduler.kick();
@@ -239,14 +240,11 @@ export function createServices(
       config,
       runner: exportRunner,
       downloader: segmentDownloader,
-      beforeRun: async (signal) => {
+      // Exports no longer use the recorded slot, so there is no slot wait;
+      // cancelling an in-flight thumbnail pass is resource priority only
+      // (user export > background previews).
+      beforeRun: async () => {
         await playbackThumbnails.cancel();
-        // Playback (tier 1) and an in-flight snapshot (tier 2) outrank the
-        // export. Wait for them rather than spending the slot-retry window
-        // against a held slot and then falling back to the ISAPI download,
-        // which would consume the slot and block new live streams.
-        await waitForSlot(signal);
-        if (signal.aborted) throw new ExportCanceledError();
       },
       onIdle: () => {
         thumbnailScheduler.kick();
@@ -261,10 +259,11 @@ export function createServices(
     new FfmpegFrameExtractor({ ffmpegPath: config.FFMPEG_PATH, logger: ffmpegLog });
   const frameExtractor: FrameExtractor = {
     extract: async (extractionOptions) => {
-      // Tier 2 serializes: a snapshot never opens a recorded stream while
-      // playback, an export, or another snapshot holds the slot. Failing
-      // fast keeps the route's honest `502` instead of a long hang.
-      if ((playbackMedia.isBusy?.() ?? false) || exportQueue.isRunning() || snapshotsActive > 0) {
+      // Tier 2 serializes on the recorded slot only: a snapshot (RTSP)
+      // contends with playback and other snapshots, but a running IMKH
+      // export does not use the slot and does not block it. Failing fast
+      // keeps the route's honest `502` instead of a long hang.
+      if (slotBusy()) {
         throw new Error('recorded slot busy');
       }
       snapshotsActive += 1;
@@ -283,10 +282,14 @@ export function createServices(
       thumbnails: playbackThumbnails,
       channels: { list: () => channels.list() },
       recordings: { search: (channel, start, end) => recordings.search(channel, start, end) },
-      recordedBusy,
-      // Start paused: a fresh container must not immediately add a
-      // continuous recorded stream on top of live view. The operator
-      // resumes previews from System → Tasks when they want them.
+      recordedBusy: backgroundBusy,
+      // Live consumers gate pass starts only; probeStreams never throws
+      // (it returns reachable:false without streams when go2rtc is down).
+      liveActive: async () =>
+        (await go2rtc.probeStreams(1_500)).streams?.some((s) => s.consumers > 0) ?? false,
+      // Start paused: a fresh container stays quiet at boot instead of
+      // immediately adding preview download load on top of live view. The
+      // operator resumes previews from System → Tasks when they want them.
       startPaused: true,
       retentionDays: () => thumbnailPolicy.retentionDays,
       deviceTime: async () => {

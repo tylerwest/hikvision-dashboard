@@ -146,7 +146,7 @@ describe('ThumbnailScheduler', () => {
     expect(calls).toEqual(['2026-12-09T21:25:32Z']);
   });
 
-  it('runs alongside live view: no live state gates a pass', async () => {
+  it('treats an absent live probe as not active (back-compat)', async () => {
     const thumbnails = stubThumbnails();
     const task = scheduler(thumbnails);
     schedulers.push(task);
@@ -180,6 +180,177 @@ describe('ThumbnailScheduler', () => {
       () => vi.mocked(thumbnails.index).mock.calls.length >= 1,
       'resume after playback',
     );
+  });
+
+  it('blocks pass starts while live consumers are active and retries when they leave', async () => {
+    const thumbnails = stubThumbnails();
+    let live = true;
+    const task = scheduler(thumbnails, {
+      liveActive: async () => live,
+      liveRetryMs: 25,
+    });
+    schedulers.push(task);
+
+    await task.tick();
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(thumbnails.index).not.toHaveBeenCalled();
+    expect((await task.snapshot()).queueCount).toBe(2);
+
+    live = false;
+    await waitFor(
+      () => vi.mocked(thumbnails.index).mock.calls.length >= 1,
+      'pass after live consumers leave',
+    );
+  });
+
+  it('reports paused while live consumers are active', async () => {
+    const thumbnails = stubThumbnails();
+    const task = scheduler(thumbnails, { liveActive: async () => true });
+    schedulers.push(task);
+
+    await task.tick();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    expect(thumbnails.index).not.toHaveBeenCalled();
+    await expect(task.snapshot()).resolves.toMatchObject({
+      state: 'paused',
+      recordedActive: true,
+    });
+  });
+
+  it('does not start a pass on kick while live consumers are active', async () => {
+    const thumbnails = stubThumbnails();
+    let live = true;
+    const task = scheduler(thumbnails, { liveActive: async () => live, liveRetryMs: 25 });
+    schedulers.push(task);
+
+    await task.tick();
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    task.kick();
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(thumbnails.index).not.toHaveBeenCalled();
+
+    live = false;
+    task.kick();
+    await waitFor(
+      () => vi.mocked(thumbnails.index).mock.calls.length >= 1,
+      'pass on kick after live consumers leave',
+    );
+  });
+
+  it('retries only the live probe (no discovery) while consumers are active, then starts when they leave', async () => {
+    const thumbnails = stubThumbnails();
+    let live = true;
+    const channelsList = vi.fn(async () => [{ id: 1 }]);
+    const search = vi.fn(async () => ({
+      items: [
+        segment('2026-12-09T10:00:00Z', '2026-12-09T10:10:00Z'),
+        segment('2026-12-09T10:20:00Z', '2026-12-09T10:30:00Z'),
+      ],
+    }));
+    const liveActive = vi.fn(async () => live);
+    const task = scheduler(thumbnails, {
+      channels: { list: channelsList },
+      recordings: { search },
+      liveActive,
+      liveRetryMs: 20,
+      pollMs: 60_000,
+    });
+    schedulers.push(task);
+
+    await task.tick();
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(thumbnails.index).not.toHaveBeenCalled();
+    // The live retry re-probes only: discovery ran for the initial tick alone.
+    expect(channelsList).toHaveBeenCalledTimes(1);
+    expect(search).toHaveBeenCalledTimes(1);
+    expect(liveActive.mock.calls.length).toBeGreaterThan(2);
+
+    // No kick: the live-retry timer alone starts the pass once viewers leave.
+    live = false;
+    await waitFor(
+      () => vi.mocked(thumbnails.index).mock.calls.length >= 1,
+      'pass started by the live-retry timer alone',
+    );
+    expect(search).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not start a pass when paused while the live probe is in flight', async () => {
+    const thumbnails = stubThumbnails();
+    let resolveProbe!: (active: boolean) => void;
+    const probe = new Promise<boolean>((resolve) => {
+      resolveProbe = resolve;
+    });
+    let probeCalls = 0;
+    const liveActive = vi.fn(() => {
+      probeCalls += 1;
+      return probeCalls === 1 ? probe : Promise.resolve(false);
+    });
+    const task = scheduler(thumbnails, { liveActive, liveRetryMs: 25 });
+    schedulers.push(task);
+
+    await task.tick();
+    await waitFor(() => probeCalls === 1, 'live probe in flight');
+    task.pause();
+    resolveProbe(false);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+
+    expect(thumbnails.index).not.toHaveBeenCalled();
+    expect(probeCalls).toBe(1);
+  });
+
+  it('re-runs a pump kicked while a live probe is in flight', async () => {
+    const thumbnails = stubThumbnails();
+    let busy = true;
+    let resolveProbe!: (active: boolean) => void;
+    const probe = new Promise<boolean>((resolve) => {
+      resolveProbe = resolve;
+    });
+    let probeCalls = 0;
+    const liveActive = vi.fn(() => {
+      probeCalls += 1;
+      return probeCalls === 1 ? probe : Promise.resolve(false);
+    });
+    const task = scheduler(thumbnails, {
+      recordedBusy: () => busy,
+      liveActive,
+      liveRetryMs: 60_000,
+    });
+    schedulers.push(task);
+
+    await task.tick();
+    expect(probeCalls).toBe(0);
+
+    busy = false;
+    task.kick();
+    await waitFor(() => probeCalls === 1, 'live probe in flight');
+    task.kick();
+    resolveProbe(true);
+
+    await waitFor(
+      () => vi.mocked(thumbnails.index).mock.calls.length >= 1,
+      'pass from the coalesced pump re-run',
+    );
+    expect(probeCalls).toBeGreaterThanOrEqual(2);
+  });
+
+  it('fails open when the live probe throws', async () => {
+    const thumbnails = stubThumbnails();
+    const logger = { debug: vi.fn(), warn: vi.fn() };
+    const task = scheduler(thumbnails, {
+      liveActive: async () => {
+        throw new Error('probe down');
+      },
+      logger,
+    });
+    schedulers.push(task);
+
+    await task.tick();
+    await waitFor(
+      () => vi.mocked(thumbnails.index).mock.calls.length >= 1,
+      'pass despite probe failure',
+    );
+    expect(logger.warn).toHaveBeenCalledWith(expect.objectContaining({ reason: 'probe down' }));
   });
 
   it('backs off after a failed pass instead of spinning', async () => {

@@ -1,30 +1,21 @@
 import { spawn } from 'node:child_process';
 import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import type { Readable } from 'node:stream';
 import type { AppConfig } from '../config.js';
-import {
-  isRecordedAuthFailure,
-  isRecordedOpenRetryable,
-  playbackSourceFor,
-  redactRtsp,
-} from '../lib/playback.js';
+import { ENDPOINTS } from '../isapi/endpoints.js';
+import { devicePlaybackUriFor, redactRtsp } from '../lib/playback.js';
+import { segmentDownloadBody, type SegmentDownloadClient } from './download.js';
 
 /** Seconds between preview frames. One frame per 10 s keeps a segment small. */
-export const THUMBNAIL_INTERVAL_SECONDS = 10;
+const THUMBNAIL_INTERVAL_SECONDS = 10;
 /** Width of the preview JPEG; the timeline card never needs more. */
 const THUMBNAIL_WIDTH = 192;
 /** Reject a frame further than this many intervals from the requested time. */
 const NEAREST_TOLERANCE = 1.5;
-/** A recorded stream request that takes this long to return has stalled. */
+/** A download request that takes this long to return has stalled. */
 const OPEN_STALL_MS = 20_000;
-/**
- * Window for retrying a recorded open that produced no frames. Must exceed
- * one ffmpeg `-timeout` (30 s): a silent first attempt consumes the whole
- * window when it times out, leaving nothing to retry inside — the previous
- * 30 s window could never respawn after exactly that failure.
- */
-const OPEN_RETRY_WINDOW_MS = 90_000;
-/** No stream bytes for this long means the device stopped sending. */
+/** No download bytes for this long means the device stopped sending. */
 const DATA_STALL_MS = 25_000;
 /** Bytes are arriving but no frame is stored for this long. */
 const FRAME_STALL_MS = 45_000;
@@ -35,7 +26,7 @@ export interface ThumbnailSegment {
   channel: number;
   /** Start of the recorded segment the frame belongs to. */
   segmentStart: string;
-  /** End of the segment; the recorded stream is read up to here. */
+  /** End of the segment; the download is read up to here. */
   segmentEnd: string;
   /** Device playback URI from the search result. */
   playbackUri?: string;
@@ -85,7 +76,7 @@ export interface ThumbnailPassResult {
   reason: string | null;
 }
 
-/** How the last pass ended, kept so a stuck slot has a visible cause. */
+/** How the last pass ended, kept so a stuck pass has a visible cause. */
 export interface ThumbnailLastPass {
   channel: number;
   segmentStart: string;
@@ -108,7 +99,7 @@ export interface ThumbnailActivePass {
   frames: number;
   /** Frames the whole segment yields at this interval. */
   expectedFrames: number;
-  /** True until the device answers the recorded stream request. */
+  /** True until the device answers the segment download request. */
   opening: boolean;
   /** True when the stored manifest covers the whole segment. */
   complete: boolean;
@@ -116,7 +107,7 @@ export interface ThumbnailActivePass {
   manifestBytes: number;
   startedAt: string;
   elapsedMs: number;
-  /** Bytes received from the recorded stream for this pass. */
+  /** Bytes received from the segment download for this pass. */
   bytesRead: number;
   lastDataAt: string | null;
   /** Milliseconds since the last stream byte; null before the first byte. */
@@ -151,6 +142,8 @@ export interface ThumbnailLogger {
 
 export interface ThumbnailIndexOptions {
   config: AppConfig;
+  /** Downloads the segment over `ContentMgmt/download` (IMKH container). */
+  client: SegmentDownloadClient;
   ffmpegPath: string;
   dir: string;
   /** Bytes kept under `dir`; 0 disables pruning (tests). */
@@ -164,20 +157,24 @@ export interface ThumbnailIndexOptions {
   spawnImpl?: typeof spawn;
   /** How long `cancel()` waits for ffmpeg to exit at each kill stage. Test seam. */
   cancelExitTimeoutMs?: number;
-  /** Window for retrying a no-frames recorded open inside one pass. Test seam. */
-  openRetryWindowMs?: number;
+  /** Delay awaited at the start of each queued frame write. Test seam; defaults to 0. */
+  frameWriteDelayMs?: number;
+  /** End a pass whose download goes silent-but-open for this long. Test seam. */
+  stallWatchdogMs?: number;
   now?: () => number;
 }
 
 /**
- * Builds one small JPEG per 10 s for a finalized recorded segment by reading
- * the segment over recorded RTSP. The scheduler is the only caller: previews
- * are never generated from a hover, selection, or playback request. RTSP
- * honours `starttime`, so a pass seeks to the segment start and reads
- * sequentially; live streams are unaffected (they use separate sessions).
+ * Builds one small JPEG per 10 s for a finalized recorded segment by
+ * downloading the segment (`ContentMgmt/download`, IMKH) and piping it into
+ * ffmpeg stdin. The scheduler is the only caller: previews are never
+ * generated from a hover, selection, or playback request. The download
+ * always starts at the segment start, so frame PTS map back to segment time
+ * by adding the segment start.
  */
 export class ThumbnailIndexService {
   private readonly config: AppConfig;
+  private readonly client: SegmentDownloadClient;
   private readonly ffmpegPath: string;
   private readonly dir: string;
   private readonly cacheBytes: number;
@@ -186,11 +183,28 @@ export class ThumbnailIndexService {
   private readonly isDeviceBusy: () => boolean;
   private readonly spawnImpl: typeof spawn;
   private readonly cancelExitTimeoutMs: number;
-  private readonly openRetryWindowMs: number;
+  private readonly frameWriteDelayMs: number;
+  private readonly stallWatchdogMs: number;
   private readonly now: () => number;
   private activeKey: string | null = null;
+  /** Generation token of the active pass; a superseded pass must not touch it. */
+  private activeGeneration: number | null = null;
+  /**
+   * Generation of the most recently started pass. Never cleared, so a dying
+   * pass can tell "superseded by a successor that already finished" from
+   * "cancelled with no successor", which the nullable `activeGeneration`
+   * cannot: both look like `null` once the successor's pass ends.
+   */
+  private lastStartedGeneration: number | null = null;
+  /** Aborts the active pass's pre-spawn download request, when one is open. */
+  private activeOpenController: AbortController | null = null;
+  /** Shared in-flight `cancel()`; concurrent calls await the same promise. */
+  private cancelInFlight: Promise<void> | null = null;
+  /** Tail of the active pass's frame/manifest write chain; `cancel()` awaits it. */
+  private activeWriteQueue: Promise<void> | null = null;
   private activeSegment: ThumbnailSegment | null = null;
   private activeChild: ReturnType<typeof spawn> | null = null;
+  private activeStream: Readable | null = null;
   private activeStartedAtMs = 0;
   private activeOpening = false;
   private activeBytesRead = 0;
@@ -203,7 +217,7 @@ export class ThumbnailIndexService {
    * catch-up must not read as a stall.
    */
   private activeResumeFrames = 0;
-  /** How the previous pass ended, so a stuck slot has a visible cause. */
+  /** How the previous pass ended, so a stuck pass has a visible cause. */
   private lastPass: ThumbnailLastPass | null = null;
   /** Bumped by `cancel()` so a pass that ends late is discarded. */
   private generation = 0;
@@ -213,6 +227,7 @@ export class ThumbnailIndexService {
 
   constructor(options: ThumbnailIndexOptions) {
     this.config = options.config;
+    this.client = options.client;
     this.ffmpegPath = options.ffmpegPath;
     this.dir = options.dir;
     this.cacheBytes = options.cacheBytes ?? 0;
@@ -221,12 +236,13 @@ export class ThumbnailIndexService {
     this.logger = options.logger;
     this.isDeviceBusy = options.isDeviceBusy ?? (() => false);
     this.spawnImpl = options.spawnImpl ?? spawn;
-    // SIGTERM first with a generous grace: ffmpeg releases the device's
-    // recorded session on a clean exit, while SIGKILL leaves it zombie-held
-    // for minutes (observed live 2026-12-10). Only escalate if it truly
-    // will not exit.
+    // SIGTERM first with a generous grace so ffmpeg exits cleanly; only
+    // escalate to SIGKILL if it truly will not exit.
     this.cancelExitTimeoutMs = options.cancelExitTimeoutMs ?? 5_000;
-    this.openRetryWindowMs = options.openRetryWindowMs ?? OPEN_RETRY_WINDOW_MS;
+    this.frameWriteDelayMs = options.frameWriteDelayMs ?? 0;
+    // Deliberately far above the 25 s diagnosis threshold so a backpressure
+    // pause on a healthy download never trips the watchdog.
+    this.stallWatchdogMs = options.stallWatchdogMs ?? 90_000;
     this.now = options.now ?? Date.now;
   }
 
@@ -269,16 +285,22 @@ export class ThumbnailIndexService {
     }
 
     this.activeKey = keyFor(segment);
+    this.activeGeneration = generation;
+    this.lastStartedGeneration = generation;
     this.activeSegment = segment;
     this.cancelled = false;
     this.startActivity();
     this.activeResumeFrames = manifest?.frames.length ?? 0;
     this.activeOpening = true;
+    // A newer pass for the same segment (after a cancel) owns the shared
+    // tracking fields; this pass must not record over or clear them. The
+    // watermark is never cleared, unlike `activeGeneration`.
+    const isSuperseded = (): boolean => this.lastStartedGeneration !== generation;
 
     try {
-      const result = await this.consumeWithSlotRetry(segment);
+      const result = await this.consumeStream(segment, generation);
       if (this.cancelled || this.generation !== generation) {
-        this.recordPass(segment, 'cancelled', null);
+        if (!isSuperseded()) this.recordPass(segment, 'cancelled', null);
         return {
           outcome: 'cancelled',
           frames: result.frames,
@@ -287,10 +309,13 @@ export class ThumbnailIndexService {
         };
       }
       const outcome: ThumbnailPassOutcome = result.complete ? 'complete' : 'partial';
-      this.recordPass(segment, outcome, null);
+      if (!isSuperseded()) this.recordPass(segment, outcome, null);
       return { outcome, frames: result.frames, complete: result.complete, reason: null };
     } catch (error) {
       const message = redactRtsp(error instanceof Error ? error.message : String(error));
+      if (isSuperseded()) {
+        return { outcome: 'cancelled', frames: 0, complete: false, reason: null };
+      }
       if (this.cancelled) {
         this.recordPass(segment, 'cancelled', null);
         return { outcome: 'cancelled', frames: 0, complete: false, reason: null };
@@ -302,8 +327,9 @@ export class ThumbnailIndexService {
       this.recordPass(segment, outcome, message);
       return { outcome, frames: 0, complete: false, reason: message };
     } finally {
-      if (this.activeKey === keyFor(segment)) this.clearActive();
-      this.resetActivity();
+      const superseded = isSuperseded();
+      if (this.activeGeneration === generation) this.clearActive();
+      if (!superseded) this.resetActivity();
       void this.prune();
     }
   }
@@ -403,22 +429,43 @@ export class ThumbnailIndexService {
   }
 
   /**
-   * Stop the active pass before a recorded stream opens. Resolves once the
-   * ffmpeg process has exited, so the caller does not open a second recorded
-   * `tracks` session while the first is still registered on the device. The
-   * partial manifest stays on disk and the scheduler retries it later.
+   * Stop the active pass when playback or an export needs the device.
+   * Destroys the download stream, ends ffmpeg stdin, and resolves once the
+   * ffmpeg process has exited (SIGTERM, then SIGKILL after a bounded wait),
+   * so no orphan process keeps burning CPU. A download that resolves after
+   * the cancel is discarded via the generation check in `consumeStream`.
+   * The partial manifest stays on disk and the scheduler retries it later.
    */
-  async cancel(): Promise<void> {
+  cancel(): Promise<void> {
+    if (this.cancelInFlight) return this.cancelInFlight;
+    const run = this.cancelOnce();
+    this.cancelInFlight = run;
+    const clear = () => {
+      if (this.cancelInFlight === run) this.cancelInFlight = null;
+    };
+    void run.then(clear, clear);
+    return run;
+  }
+
+  private async cancelOnce(): Promise<void> {
     const child = this.activeChild;
     const closed = this.activeClosed;
+    const stream = this.activeStream;
+    const writeQueue = this.activeWriteQueue;
+    const openController = this.activeOpenController;
     this.generation += 1;
     this.cancelled = true;
+    // Free a download that has not answered yet instead of only discarding
+    // its late response.
+    openController?.abort();
+    stream?.destroy();
     this.clearActive();
+    // Let queued frame/manifest writes land (bounded) so a pass restarted
+    // right after this cancel never races the previous pass's writes.
+    if (writeQueue) await waitFor(writeQueue, this.cancelExitTimeoutMs);
     if (!child || !closed) return;
+    child.stdin?.end();
     child.kill();
-    // Wait for the process to actually exit, escalating to SIGKILL: opening
-    // the preemptor's recorded stream while this ffmpeg is still registered
-    // on the device is what produced the `453` cascade (and zombies).
     if (await waitFor(closed, this.cancelExitTimeoutMs)) return;
     child.kill('SIGKILL');
     await waitFor(closed, this.cancelExitTimeoutMs);
@@ -448,14 +495,19 @@ export class ThumbnailIndexService {
 
   private clearActive(): void {
     this.activeKey = null;
+    this.activeGeneration = null;
     this.activeSegment = null;
     this.activeChild = null;
+    this.activeStream = null;
     this.activeClosed = null;
+    this.activeWriteQueue = null;
+    this.activeOpenController = null;
   }
 
   /** Start counting a new pass: wall clock, bytes, and frame writes. */
   private startActivity(): void {
     this.activeStartedAtMs = this.now();
+    this.activeWriteQueue = null;
     this.activeOpening = false;
     this.activeBytesRead = 0;
     this.activeFramesWritten = 0;
@@ -526,96 +578,121 @@ export class ThumbnailIndexService {
     }
   }
 
-  /**
-   * A preempting consumer (playback, export, snapshot) may still be closing its
-   * recorded session when this pass starts. The device answers `453` until that
-   * session is gone, so retry within a bounded window instead of failing and
-   * backing off for a minute. A no-frames open failure retries the same way:
-   * `consumeStream` only throws that shape when zero frames were produced
-   * (its pre-output equivalent), and a timeout-killed open surfaces only as
-   * a downstream header error with no timeout wording in the retained tail.
-   * Auth verdicts and spawn failures fail fast instead.
-   */
-  private async consumeWithSlotRetry(
-    segment: ThumbnailSegment,
-  ): Promise<{ frames: number; complete: boolean }> {
-    const deadline = Date.now() + this.openRetryWindowMs;
-    for (;;) {
-      // Re-checked before every spawn, not only after a failure: a cancel
-      // that lands during the retry sleep must not open a new stream.
-      if (this.cancelled || this.activeKey !== keyFor(segment)) {
-        throw new Error('thumbnail pass cancelled');
-      }
-      try {
-        return await this.consumeStream(segment);
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        const authFailureSeen =
-          error instanceof Error &&
-          (error as Error & { recordedAuthFailure?: boolean }).recordedAuthFailure === true;
-        if (
-          this.cancelled ||
-          this.activeKey !== keyFor(segment) ||
-          !message.startsWith('thumbnail pass produced no frames') ||
-          authFailureSeen ||
-          !isRecordedOpenRetryable(message) ||
-          Date.now() >= deadline
-        ) {
-          throw error;
-        }
-        await new Promise((resolve) => setTimeout(resolve, 1_000));
-      }
-    }
-  }
-
   private async consumeStream(
     segment: ThumbnailSegment,
+    // Token captured by `index()` before its manifest read: a cancel landing
+    // while `postBinary` is in flight bumps the generation, and the late
+    // response is discarded even if a new pass for this segment has started.
+    passGeneration: number,
   ): Promise<{ frames: number; complete: boolean }> {
     const dir = this.segmentDir(segment);
     await mkdir(dir, { recursive: true });
     const existing = await this.readManifest(segment);
-    if (this.activeKey !== keyFor(segment)) {
-      return { frames: existing?.frames.length ?? 0, complete: Boolean(existing?.complete) };
+    if (this.generation !== passGeneration || this.activeKey !== keyFor(segment)) {
+      // Nothing was written by this pass, so its effective completeness is
+      // false even when the manifest it read was complete.
+      return { frames: existing?.frames.length ?? 0, complete: false };
     }
 
-    const source = playbackSourceFor(this.config, {
+    const playbackUri = devicePlaybackUriFor(this.config, {
       channel: segment.channel,
       start: segment.segmentStart,
       end: segment.segmentEnd,
+      segmentStart: segment.segmentStart,
       ...(segment.playbackUri ? { playbackUri: segment.playbackUri } : {}),
     });
-    const child = this.spawnImpl(
-      this.ffmpegPath,
-      [
-        '-hide_banner',
-        '-nostdin',
-        '-loglevel',
-        'info',
-        '-analyzeduration',
-        '10000000',
-        '-probesize',
-        '10000000',
-        '-rtsp_transport',
-        'tcp',
-        '-timeout',
-        '30000000',
-        '-skip_frame',
-        'nokey',
-        '-an',
-        '-i',
-        source,
-        '-vf',
-        `select='eq(pict_type,I)',fps=1/${THUMBNAIL_INTERVAL_SECONDS},scale=${THUMBNAIL_WIDTH}:-2,showinfo`,
-        '-fps_mode',
-        'vfr',
-        '-f',
-        'image2pipe',
-        '-vcodec',
-        'mjpeg',
-        'pipe:1',
-      ],
-      { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true },
-    );
+    let stream: Readable;
+    // Binary requests carry no timeout, so a download that never answers
+    // would hold the one-pass slot forever. Race the request against the
+    // stall watchdog and abort it on expiry; `cancel()` aborts the same
+    // controller, freeing the HTTP request immediately.
+    const openController = new AbortController();
+    if (this.lastStartedGeneration === passGeneration) {
+      this.activeOpenController = openController;
+    }
+    let openTimedOut = false;
+    let openTimer: ReturnType<typeof setTimeout> | undefined;
+    let postPromise: ReturnType<SegmentDownloadClient['postBinary']> | undefined;
+    try {
+      postPromise = this.client.postBinary(
+        ENDPOINTS.recordDownload,
+        segmentDownloadBody(playbackUri),
+        openController.signal,
+      );
+      const openTimeout = new Promise<never>((_resolve, reject) => {
+        openTimer = setTimeout(() => {
+          openTimedOut = true;
+          openController.abort();
+          reject(new Error('download opening timed out'));
+        }, this.stallWatchdogMs);
+      });
+      const response = await Promise.race([postPromise, openTimeout]);
+      stream = response.stream;
+    } catch (error) {
+      if (openTimedOut && postPromise) {
+        // A client that ignores the signal may still answer late.
+        void postPromise.then(
+          (late) => {
+            late.stream.destroy();
+          },
+          () => undefined,
+        );
+      }
+      if (this.activeOpenController === openController) this.activeOpenController = null;
+      if (this.generation === passGeneration) this.activeOpening = false;
+      // Same shape as a stream that produced nothing, so the caller reports
+      // the pass as no-frames instead of a distinct download failure.
+      const detail = openTimedOut
+        ? 'download opening timed out'
+        : redactRtsp(error instanceof Error ? error.message : String(error));
+      throw new Error(`thumbnail pass produced no frames: ${detail}`, { cause: error });
+    } finally {
+      if (openTimer !== undefined) clearTimeout(openTimer);
+    }
+    // The request answered; its signal must never abort the body stream now.
+    if (this.activeOpenController === openController) this.activeOpenController = null;
+    if (
+      this.generation !== passGeneration ||
+      this.cancelled ||
+      this.activeKey !== keyFor(segment)
+    ) {
+      stream.destroy();
+      return { frames: existing?.frames.length ?? 0, complete: false };
+    }
+    this.activeOpening = false;
+    this.activeStream = stream;
+
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = this.spawnImpl(
+        this.ffmpegPath,
+        [
+          '-hide_banner',
+          '-loglevel',
+          'info',
+          '-f',
+          'mpeg',
+          '-skip_frame',
+          'nokey',
+          '-an',
+          '-i',
+          'pipe:0',
+          '-vf',
+          `select='eq(pict_type,I)',fps=1/${THUMBNAIL_INTERVAL_SECONDS},scale=${THUMBNAIL_WIDTH}:-2,showinfo`,
+          '-fps_mode',
+          'vfr',
+          '-f',
+          'image2pipe',
+          '-vcodec',
+          'mjpeg',
+          'pipe:1',
+        ],
+        { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true },
+      );
+    } catch (error) {
+      stream.destroy();
+      throw error;
+    }
     this.activeChild = child;
 
     let resolveClosed!: () => void;
@@ -627,7 +704,6 @@ export class ThumbnailIndexService {
     let stderr = '';
     let stderrLine = '';
     const spawnFailure: { error: Error | null } = { error: null };
-    let authFailureSeen = false;
     let writeQueue: Promise<void> = Promise.resolve();
     const frames: ThumbnailFrame[] = existing?.frames.slice() ?? [];
     const ptsQueue: number[] = [];
@@ -645,18 +721,37 @@ export class ThumbnailIndexService {
       frames.sort((left, right) => Date.parse(left.at) - Date.parse(right.at));
       totalBytes += jpg.length;
       writeQueue = writeQueue
-        .then(() => writeFile(file, jpg))
-        .then(() => this.writeManifest(dir, segment, frames, totalBytes, false))
+        .then(async () => {
+          if (this.frameWriteDelayMs > 0) {
+            await new Promise((resolve) => setTimeout(resolve, this.frameWriteDelayMs));
+          }
+          // A restarted pass owns the segment now; its frames list replaces
+          // this one, so a queued write from this pass must not clobber it.
+          // The watermark (not the nullable active generation) decides
+          // supervision, including after that successor has finished.
+          if (this.lastStartedGeneration !== passGeneration) return;
+          await writeFile(file, jpg);
+          if (this.lastStartedGeneration !== passGeneration) return;
+          await this.writeManifest(
+            dir,
+            segment,
+            frames,
+            totalBytes,
+            false,
+            () => this.lastStartedGeneration === passGeneration,
+          );
+        })
         .catch((error) => {
           this.logger?.warn({
             reason: error instanceof Error ? error.message : String(error),
             channel: segment.channel,
           });
         });
+      this.activeWriteQueue = writeQueue;
     };
 
     const writeFrame = (jpg: Buffer, atMs: number) => {
-      if (this.activeKey !== keyFor(segment)) return;
+      if (this.generation !== passGeneration || this.activeKey !== keyFor(segment)) return;
       if (frames.some((frame) => Date.parse(frame.at) === atMs)) return;
       storeFrame(jpg, atMs);
     };
@@ -680,18 +775,12 @@ export class ThumbnailIndexService {
     };
 
     child.stdout?.on('data', (chunk: Buffer) => {
-      if (this.activeKey === keyFor(segment)) {
-        this.activeOpening = false;
-        this.activeBytesRead += chunk.length;
-        this.activeLastDataAtMs = this.now();
-      }
       jpegBuffer = Buffer.concat([jpegBuffer, chunk]);
       drainFrames(false);
     });
 
     child.stderr?.setEncoding('utf8');
     child.stderr?.on('data', (chunk: string) => {
-      if (!authFailureSeen && isRecordedAuthFailure(chunk)) authFailureSeen = true;
       stderr = `${stderr}${chunk}`.slice(-20_000);
       stderrLine += chunk;
       const lines = stderrLine.split(/\r?\n/);
@@ -718,26 +807,90 @@ export class ThumbnailIndexService {
       child.on('error', done);
     });
 
+    // Bytes-read/last-data tracking follows the download, not ffmpeg's
+    // frame output, so the stall diagnosis measures device silence.
+    const downloadFailure: { error: Error | null } = { error: null };
+    let lastDataAtMs = this.now();
+    stream.on('data', (chunk: Buffer) => {
+      if (this.generation !== passGeneration || this.activeKey !== keyFor(segment)) return;
+      this.activeBytesRead += chunk.length;
+      this.activeLastDataAtMs = this.now();
+      lastDataAtMs = this.activeLastDataAtMs;
+    });
+    stream.on('error', (error: Error) => {
+      downloadFailure.error = error;
+    });
+    if (child.stdin) {
+      child.stdin.on('error', () => undefined);
+      // `endInput` owns ending stdin: a destroyed download emits `close`
+      // without `end`, which `pipe` would never forward as an end anyway.
+      stream.pipe(child.stdin, { end: false });
+    }
+    // A destroyed download emits `close` without `end`, which never reaches
+    // `pipe`. Without this, ffmpeg waits on stdin forever.
+    let inputEnded = false;
+    const endInput = () => {
+      if (inputEnded) return;
+      inputEnded = true;
+      const stdin = child.stdin;
+      if (stdin && !stdin.destroyed) stdin.end();
+    };
+    stream.on('end', endInput);
+    stream.on('close', endInput);
+
+    // A download that stays open but silent would otherwise hang the pass
+    // (and the one-pass slot) forever; end it so ffmpeg finishes with
+    // whatever frames arrived. The check runs often, the threshold rarely.
+    const stallWatchdog = setInterval(
+      () => {
+        if (this.now() - lastDataAtMs <= this.stallWatchdogMs) return;
+        clearInterval(stallWatchdog);
+        this.logger?.warn({
+          reason: 'thumbnail download stalled; ending the pass',
+          channel: segment.channel,
+        });
+        stream.destroy();
+        endInput();
+        // Ending stdin normally lets ffmpeg finish; escalate like `cancel()`
+        // if it stays open past the grace period.
+        void (async () => {
+          if (await waitFor(finished, this.cancelExitTimeoutMs)) return;
+          child.kill();
+          if (await waitFor(finished, this.cancelExitTimeoutMs)) return;
+          child.kill('SIGKILL');
+          await waitFor(finished, this.cancelExitTimeoutMs);
+        })();
+      },
+      Math.min(5_000, this.stallWatchdogMs),
+    );
+    stallWatchdog.unref?.();
+
     await finished;
+    clearInterval(stallWatchdog);
     // Fall back to the segment clock for any frame whose showinfo line never
     // arrived, so a log-level change cannot leave the index empty.
     drainFrames(true);
+    // ffmpeg is done (or dead); stop reading the download so a failed pass
+    // does not keep draining the segment into a broken pipe.
+    if (child.stdin) stream.unpipe(child.stdin);
+    stream.destroy();
     if (spawnFailure.error) {
-      // Distinct from the no-frames shape so the retry gate never respawns
-      // a binary that could not start at all.
       throw new Error(
         `thumbnail pass could not start ffmpeg: ${redactRtsp(spawnFailure.error.message)}`,
       );
     }
     if (frames.length === 0) {
       const tail = redactRtsp(stderr.trim().split(/\r?\n/).slice(-2).join(' '));
-      const failure = new Error(
-        `thumbnail pass produced no frames${tail ? `: ${tail}` : ''}`,
-      ) as Error & { recordedAuthFailure?: boolean };
-      if (authFailureSeen) failure.recordedAuthFailure = true;
-      throw failure;
+      const detail = downloadFailure.error ? redactRtsp(downloadFailure.error.message) : tail;
+      throw new Error(`thumbnail pass produced no frames${detail ? `: ${detail}` : ''}`);
     }
     await writeQueue;
+    if (downloadFailure.error) {
+      this.logger?.warn({
+        reason: redactRtsp(downloadFailure.error.message),
+        channel: segment.channel,
+      });
+    }
     // A cancelled pass ends early; only a pass that reached the end of the
     // segment is complete, and only when it also covers the start.
     const lastAt = Date.parse(frames[frames.length - 1]!.at);
@@ -746,23 +899,65 @@ export class ThumbnailIndexService {
     const complete =
       lastAt >= Date.parse(segment.segmentEnd) - THUMBNAIL_INTERVAL_SECONDS * 2 * 1_000 &&
       firstAt - startAt <= THUMBNAIL_INTERVAL_SECONDS * 1.5 * 1_000;
-    await this.writeManifest(dir, segment, frames, totalBytes, complete);
+    // Chain the final manifest onto the same write queue `cancel()` awaits,
+    // and recheck the watermark at execution: superseded → write nothing;
+    // cancelled but still the latest started pass → write it partial.
+    let effectiveComplete = false;
+    if (this.lastStartedGeneration === passGeneration) {
+      const finalFrames = frames.slice();
+      const finalBytes = totalBytes;
+      const finalComplete = complete;
+      writeQueue = writeQueue.then(async () => {
+        if (this.lastStartedGeneration !== passGeneration) return;
+        const stillCurrent = this.generation === passGeneration && !this.cancelled;
+        const toWrite = stillCurrent ? finalComplete : false;
+        try {
+          const written = await this.writeManifest(
+            dir,
+            segment,
+            finalFrames,
+            finalBytes,
+            toWrite,
+            // Abort the rename when superseded, or when a cancel landed
+            // after `toWrite` was computed and would land `complete: true`.
+            // A cancelled latest pass writing `complete: false` may proceed.
+            () => this.lastStartedGeneration === passGeneration && !(toWrite && this.cancelled),
+          );
+          effectiveComplete = written ? toWrite : false;
+        } catch (error) {
+          effectiveComplete = false;
+          this.logger?.warn({
+            reason: error instanceof Error ? error.message : String(error),
+            channel: segment.channel,
+          });
+        }
+      });
+      this.activeWriteQueue = writeQueue;
+      await writeQueue;
+    }
+    // Superseded by a restarted pass: it owns the manifest; nothing written.
     this.logger?.debug({
       channel: segment.channel,
       frames: frames.length,
-      complete,
+      complete: effectiveComplete,
       ms: this.now() - startedAt,
     });
-    return { frames: frames.length, complete };
+    return { frames: frames.length, complete: effectiveComplete };
   }
 
+  /**
+   * Write the manifest atomically (tmp + rename, retried for Windows locks).
+   * Resolves true only when the rename landed; when `shouldContinue` turns
+   * false the write is abandoned silently and resolves false.
+   */
   private async writeManifest(
     dir: string,
     segment: ThumbnailSegment,
     frames: ThumbnailFrame[],
     bytes: number,
     complete: boolean,
-  ): Promise<void> {
+    shouldContinue?: () => boolean,
+  ): Promise<boolean> {
     const manifest: ThumbnailManifest = {
       version: 1,
       channel: segment.channel,
@@ -778,10 +973,12 @@ export class ThumbnailIndexService {
     // Windows can hold the manifest briefly (indexer, antivirus), so a rename
     // that would otherwise throw EPERM is retried instead of losing the pass.
     for (let attempt = 0; ; attempt += 1) {
+      if (shouldContinue && !shouldContinue()) return false;
       await writeFile(`${path}.tmp`, JSON.stringify(manifest));
+      if (shouldContinue && !shouldContinue()) return false;
       try {
         await rename(`${path}.tmp`, path);
-        return;
+        return true;
       } catch (error) {
         if (attempt >= 4) throw error;
         await new Promise((resolve) => setTimeout(resolve, 10 * (attempt + 1)));
@@ -884,7 +1081,7 @@ export interface Thumbnails {
   stats(): Promise<{ segments: number; bytes: number }>;
 }
 
-export function keyFor(segment: ThumbnailSegment): string {
+function keyFor(segment: ThumbnailSegment): string {
   return `${segment.channel}/${Date.parse(segment.segmentStart)}`;
 }
 
@@ -934,7 +1131,7 @@ function diagnose(input: {
     return {
       stalled: true,
       reason: 'opening',
-      detail: `The device has not answered the preview stream request for ${seconds(active.elapsedMs)}.`,
+      detail: `The device has not answered the preview download request for ${seconds(active.elapsedMs)}.`,
     };
   }
   if (!active.opening) {
@@ -943,7 +1140,7 @@ function diagnose(input: {
       return {
         stalled: true,
         reason: 'silent',
-        detail: `No preview data for ${seconds(silent)}; the device stream looks stopped.`,
+        detail: `No preview data for ${seconds(silent)}; the device download looks stopped.`,
       };
     }
     const sinceFrame = active.sinceLastFrameMs ?? active.elapsedMs;

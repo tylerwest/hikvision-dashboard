@@ -9,8 +9,8 @@ import {
 } from 'undici';
 import { buildDigestAuthorization, parseDigestChallenge } from './digest.js';
 
-/** Text XML or binary (G.711 audio) request body. */
-type IsapiBody = string | Uint8Array | undefined;
+/** Text XML request body. */
+type IsapiBody = string | undefined;
 import {
   IsapiAuthError,
   IsapiDeviceError,
@@ -35,6 +35,8 @@ export interface ClientLogger {
 export interface RequestOptions {
   /** Milliseconds. `null` disables the timeout (binary streams). */
   timeoutMs?: number | null;
+  /** Caller cancellation, combined with the timeout signal when both apply. */
+  signal?: AbortSignal;
 }
 
 export interface IsapiClientOptions {
@@ -109,58 +111,26 @@ export class IsapiClient {
   async get<T>(path: string, options: RequestOptions = {}): Promise<T> {
     return this.requestText<T>('GET', path, undefined, {
       timeoutMs: options.timeoutMs === undefined ? this.statusTimeoutMs : options.timeoutMs,
+      signal: options.signal,
     });
   }
 
   async put<T>(path: string, body: string, options: RequestOptions = {}): Promise<T> {
     return this.requestText<T>('PUT', path, body, {
       timeoutMs: options.timeoutMs === undefined ? this.writeTimeoutMs : options.timeoutMs,
+      signal: options.signal,
     });
   }
 
   async post<T>(path: string, body: string, options: RequestOptions = {}): Promise<T> {
     return this.requestText<T>('POST', path, body, {
       timeoutMs: options.timeoutMs === undefined ? this.writeTimeoutMs : options.timeoutMs,
+      signal: options.signal,
     });
   }
 
-  async getBinary(path: string): Promise<BinaryResponse> {
-    return this.binary('GET', path, undefined);
-  }
-
-  /**
-   * PUT/POST a binary body (for example G.711 audio frames). The device
-   * acknowledges with a small XML status, which is parsed like any other
-   * request so device errors surface normally.
-   */
-  async putRaw(path: string, body: string | Uint8Array, contentType: string): Promise<void> {
-    await this.requestRaw('PUT', path, body, contentType);
-  }
-
-  async postRaw(path: string, body: string | Uint8Array, contentType: string): Promise<void> {
-    await this.requestRaw('POST', path, body, contentType);
-  }
-
-  private async requestRaw(
-    method: 'PUT' | 'POST',
-    path: string,
-    body: string | Uint8Array,
-    contentType: string,
-  ): Promise<void> {
-    const response = await this.authorizedRequest(
-      method,
-      path,
-      body,
-      this.writeTimeoutMs,
-      contentType,
-    );
-    const text = await response.text();
-    if (!response.ok) {
-      throw this.errorFromResponse(response.status, path, text);
-    }
-    if (text.trim() !== '') {
-      this.assertSuccess(parseXml(text, path), path);
-    }
+  async getBinary(path: string, signal?: AbortSignal): Promise<BinaryResponse> {
+    return this.binary('GET', path, undefined, signal);
   }
 
   /**
@@ -168,16 +138,17 @@ export class IsapiClient {
    * a small XML request; the response can be hundreds of megabytes, so it is
    * streamed and the timeout is disabled.
    */
-  async postBinary(path: string, body: string): Promise<BinaryResponse> {
-    return this.binary('POST', path, body);
+  async postBinary(path: string, body: string, signal?: AbortSignal): Promise<BinaryResponse> {
+    return this.binary('POST', path, body, signal);
   }
 
   private async binary(
     method: 'GET' | 'POST',
     path: string,
     body: IsapiBody,
+    signal?: AbortSignal,
   ): Promise<BinaryResponse> {
-    const response = await this.authorizedRequest(method, path, body, null);
+    const response = await this.authorizedRequest(method, path, body, null, signal);
     if (!response.ok) {
       const text = await response.text();
       throw this.errorFromResponse(response.status, path, text);
@@ -197,9 +168,15 @@ export class IsapiClient {
     method: Method,
     path: string,
     body: IsapiBody,
-    options: { timeoutMs: number | null },
+    options: { timeoutMs: number | null; signal?: AbortSignal },
   ): Promise<T> {
-    const response = await this.authorizedRequest(method, path, body, options.timeoutMs);
+    const response = await this.authorizedRequest(
+      method,
+      path,
+      body,
+      options.timeoutMs,
+      options.signal,
+    );
     const text = await response.text();
 
     if (!response.ok) {
@@ -226,12 +203,17 @@ export class IsapiClient {
     path: string,
     body: IsapiBody,
     timeoutMs: number | null,
-    contentType?: string,
+    signal?: AbortSignal,
   ): Promise<Response> {
     const queuedAt = Date.now();
     const depth = ++this.queueDepth;
-    const run = () =>
-      this.authorizedRequestOnce(method, path, body, timeoutMs, contentType, queuedAt, depth);
+    let started = false;
+    const run = () => {
+      // No await between this flag and the fetch invocation inside
+      // `authorizedRequestOnce`, so an abort after `started` is in flight.
+      started = true;
+      return this.authorizedRequestOnce(method, path, body, timeoutMs, queuedAt, depth, signal);
+    };
     const next = this.queue.then(run, run).finally(() => {
       this.queueDepth -= 1;
     });
@@ -239,7 +221,23 @@ export class IsapiClient {
       () => undefined,
       () => undefined,
     );
-    return next;
+    if (!signal) return next;
+    // Reject promptly when the caller aborts while this request is still
+    // queued behind its predecessor. The underlying run still settles the
+    // queue chain (and decrements the depth once, above); when it finally
+    // starts it sees the aborted signal in `authorizedRequestOnce` and
+    // skips dispatch entirely.
+    const aborted = new Promise<never>((_resolve, reject) => {
+      const onAbort = () => reject(abortTimeoutError(path, timeoutMs, started));
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+      const cleanup = () => signal.removeEventListener('abort', onAbort);
+      void next.then(cleanup, cleanup);
+    });
+    return Promise.race([next, aborted]);
   }
 
   private async authorizedRequestOnce(
@@ -247,10 +245,12 @@ export class IsapiClient {
     path: string,
     body: IsapiBody,
     timeoutMs: number | null,
-    contentType: string | undefined,
     queuedAt: number,
     queueDepth: number,
+    signal?: AbortSignal,
   ): Promise<Response> {
+    // Aborted while queued (or before starting): never dispatch.
+    if (signal?.aborted) throw abortTimeoutError(path, timeoutMs, false);
     if (this.lockedUntil !== 0 && this.lockedUntil <= this.now()) {
       this.lockedUntil = 0;
       this.logger?.info?.({ path }, 'device lock cleared');
@@ -267,9 +267,9 @@ export class IsapiClient {
       body,
       timeoutMs,
       authorization,
-      contentType,
       queuedAt,
       queueDepth,
+      signal,
     );
     if (response.status !== 401) return response;
 
@@ -303,9 +303,9 @@ export class IsapiClient {
       body,
       timeoutMs,
       authorization,
-      contentType,
       queuedAt,
       queueDepth,
+      signal,
     );
     if (response.status === 401) {
       const lock = parseLock(await response.text().catch(() => ''));
@@ -343,17 +343,15 @@ export class IsapiClient {
     body: IsapiBody,
     timeoutMs: number | null,
     authorization: string | undefined,
-    contentType: string | undefined,
     queuedAt: number,
     queueDepth: number,
+    signal?: AbortSignal,
   ): Promise<Response> {
     const headers: Record<string, string> = {
       Accept: 'application/xml, text/xml, */*',
     };
     if (body !== undefined) {
-      headers['Content-Type'] =
-        contentType ??
-        (body instanceof Uint8Array ? 'application/octet-stream' : 'application/xml');
+      headers['Content-Type'] = 'application/xml';
     }
     if (authorization) {
       headers.Authorization = authorization;
@@ -361,13 +359,14 @@ export class IsapiClient {
 
     const startedAt = Date.now();
     const queueWaitMs = Math.max(0, startedAt - queuedAt);
+    const fetchSignal = requestSignal(timeoutMs, signal);
     try {
       const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
         method,
         headers,
         body,
         ...(this.dispatcher ? { dispatcher: this.dispatcher } : {}),
-        ...(timeoutMs === null ? {} : { signal: AbortSignal.timeout(timeoutMs) }),
+        ...(fetchSignal ? { signal: fetchSignal } : {}),
       });
       const durationMs = Date.now() - startedAt;
       const fields = {
@@ -394,7 +393,7 @@ export class IsapiClient {
         );
         // A timeout is unconfirmed: the request may have been dispatched
         // and the device may be acting on it (e.g. rebooting) underneath.
-        throw new IsapiTimeoutError(path, timeoutMs ?? 0, { requestDispatched: true });
+        throw abortTimeoutError(path, timeoutMs, true);
       }
       const causeCode = networkCauseCode(error);
       this.logger?.warn?.(
@@ -494,6 +493,33 @@ function dispatchHeuristic(causeCode: string | undefined, error: unknown): boole
 
 const PRE_DISPATCH_CAUSE_CODES = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN']);
 const POST_DISPATCH_CAUSE_CODES = new Set(['ECONNRESET', 'EPIPE']);
+
+/**
+ * The signal for one dispatch: the caller's alone when no timeout applies
+ * (binary streams), otherwise timeout and caller combined. A caller abort
+ * of a queued fetch surfaces through `isAbortError` below as a timeout.
+ */
+function requestSignal(timeoutMs: number | null, signal?: AbortSignal): AbortSignal | undefined {
+  if (timeoutMs === null) return signal;
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  if (!signal) return timeoutSignal;
+  return typeof AbortSignal.any === 'function'
+    ? AbortSignal.any([timeoutSignal, signal])
+    : timeoutSignal;
+}
+
+/**
+ * The timeout error both abort paths surface: a dispatched request aborted
+ * in flight (`requestDispatched: true`) and a queued request aborted before
+ * dispatch (`false`, nothing was sent).
+ */
+function abortTimeoutError(
+  path: string,
+  timeoutMs: number | null,
+  requestDispatched: boolean,
+): IsapiTimeoutError {
+  return new IsapiTimeoutError(path, timeoutMs ?? 0, { requestDispatched });
+}
 
 function isAbortError(error: unknown): boolean {
   return (

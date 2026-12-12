@@ -184,8 +184,8 @@ export function buildApp(config: AppConfig, options: BuildAppOptions = {}): Buil
     thumbnailScheduler.stop();
     exportQueue.cancelAll();
     // Await the bounded shutdowns before returning: the process must not
-    // exit while a thumbnail or playback ffmpeg still holds the recorded
-    // slot. Both callees escalate SIGTERM -> SIGKILL with a grace window,
+    // exit while a thumbnail or playback ffmpeg is still running. Both
+    // callees escalate SIGTERM -> SIGKILL with a grace window,
     // so neither await can hang shutdown indefinitely.
     await Promise.allSettled([
       playbackThumbnails.cancel(),

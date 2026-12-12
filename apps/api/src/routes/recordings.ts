@@ -40,9 +40,9 @@ export interface RecordingRouteDependencies {
   /** Cached timeline previews built from recorded segments. */
   thumbnails: Thumbnails;
   /**
-   * True while playback, an export, or another snapshot holds the recorded
-   * slot. When busy the snapshot fails honestly without cancelling a
-   * thumbnail pass that is not the slot holder.
+   * True while the device is busy for background work: playback or another
+   * snapshot holds the recorded slot, or an export is running. When busy,
+   * leave thumbnail passes alone instead of cancelling them for this snapshot.
    */
   isRecordedSlotBusy?: () => boolean;
 }
@@ -116,8 +116,9 @@ export function registerRecordingRoutes(
    * The search `playbackUri`, when supplied, contributes only the track
    * path; the frame comes from the first frame at `at`. The source URL
    * carries credentials, so failures are logged redacted and only a short
-   * code reaches the browser. A snapshot preempts a thumbnail pass (single
-   * recorded slot) and the scheduler resumes it afterwards.
+   * code reaches the browser. A snapshot takes priority over a thumbnail
+   * pass: unless the device is already busy for background work, the pass
+   * is cancelled and the scheduler resumes it afterwards.
    */
   app.get('/api/recordings/snapshot', async (request, reply) => {
     const query = snapshotQuerySchema.safeParse(request.query);

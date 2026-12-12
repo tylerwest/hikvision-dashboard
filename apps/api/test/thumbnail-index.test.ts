@@ -5,11 +5,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { SegmentDownloadClient } from '../src/jobs/download.js';
 import {
   ThumbnailIndexService,
   type ThumbnailSegment,
   type Thumbnails,
 } from '../src/jobs/thumbnail-index.js';
+import { ENDPOINTS } from '../src/isapi/endpoints.js';
 import { TEST_CONFIG, buildTestApp, login } from './helpers.js';
 
 const SEGMENT: ThumbnailSegment = {
@@ -38,10 +40,25 @@ function fakeChild() {
   child.stdout = new PassThrough();
   child.stderr = new PassThrough();
   child.kill = vi.fn();
-  child.stdin.on('finish', () => {
-    setImmediate(() => child.emit('close', 0));
-  });
   return child;
+}
+
+/**
+ * Fake `ContentMgmt/download` client: each call returns a fresh held-open
+ * stream, recorded so tests can push bytes or assert teardown.
+ */
+function fakeDownloadClient() {
+  const streams: PassThrough[] = [];
+  const postBinary = vi.fn(async (_path: string, _body: string) => {
+    const stream = new PassThrough();
+    streams.push(stream);
+    return { stream, contentType: 'video/mpeg' };
+  });
+  return {
+    client: { postBinary } as unknown as SegmentDownloadClient,
+    postBinary,
+    streams,
+  };
 }
 
 async function waitForSpawn(spawnImpl: ReturnType<typeof vi.fn>, count = 1): Promise<void> {
@@ -71,13 +88,15 @@ afterEach(async () => {
 });
 
 describe('ThumbnailIndexService', () => {
-  it('indexes frames from the RTSP stream and serves the nearest earlier frame', async () => {
+  it('indexes frames from the IMKH download and serves the nearest earlier frame', async () => {
     const dir = await tempDir();
     dirs.push(dir);
     const child = fakeChild();
+    const download = fakeDownloadClient();
     const spawnImpl = vi.fn(() => child) as unknown as typeof spawn;
     const service = new ThumbnailIndexService({
       config: TEST_CONFIG,
+      client: download.client,
       ffmpegPath: 'ffmpeg',
       dir,
       spawnImpl,
@@ -85,13 +104,36 @@ describe('ThumbnailIndexService', () => {
 
     const running = service.index(SEGMENT);
     await waitForSpawn(spawnImpl);
+
+    // The download request targets the segment via the device playback URI:
+    // segment start, with the search `name`/`size` kept for the download.
+    expect(download.postBinary).toHaveBeenCalledTimes(1);
+    expect(download.postBinary.mock.calls[0]?.[0]).toBe(ENDPOINTS.recordDownload);
+    const body = download.postBinary.mock.calls[0]?.[1] ?? '';
+    expect(body).toContain('starttime=19700603T015329Z');
+    expect(body).toContain('name=00000000020000000');
+    expect(body).toContain('size=816918136');
+
+    // ffmpeg reads the download from stdin: pipe input, no RTSP URL, and no
+    // `-nostdin` (which would break the pipe).
     const args = spawnImpl.mock.calls[0]?.[1] as string[];
-    const source = args[args.indexOf('-i') + 1] ?? '';
-    expect(source).toContain('/Streaming/tracks/101/?');
-    expect(source).toContain('starttime=19700603T015329Z');
-    expect(source).not.toContain('name=');
-    expect(source).not.toContain('size=');
-    expect(args).toContain('-rtsp_transport');
+    expect(args[args.indexOf('-i') + 1]).toBe('pipe:0');
+    expect(args).toContain('-f');
+    expect(args[args.indexOf('-f') + 1]).toBe('mpeg');
+    expect(args.join(' ')).not.toContain('rtsp://');
+    expect(args).not.toContain('-nostdin');
+    expect(args).not.toContain('-rtsp_transport');
+    expect(args).not.toContain('-analyzeduration');
+    expect(args).not.toContain('-probesize');
+    const spawnOptions = spawnImpl.mock.calls[0]?.[2] as { stdio: string[] };
+    expect(spawnOptions.stdio[0]).toBe('pipe');
+
+    // Download bytes land on ffmpeg stdin.
+    const stdinBytes: Buffer[] = [];
+    child.stdin.on('data', (chunk: Buffer) => stdinBytes.push(chunk));
+    download.streams[0]?.write(Buffer.from('imkh-bytes'));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(Buffer.concat(stdinBytes).toString()).toBe('imkh-bytes');
 
     await writeFrame(child, 1, 0);
     await writeFrame(child, 2, 250);
@@ -117,45 +159,18 @@ describe('ThumbnailIndexService', () => {
     await expect(service.nearest(SEGMENT, Date.parse('1970-06-03T01:00:00Z'))).resolves.toBeNull();
   });
 
-  it('retries a pass whose recorded slot is still busy', async () => {
-    const dir = await tempDir();
-    dirs.push(dir);
-    const busy = fakeChild();
-    const retry = fakeChild();
-    const spawnImpl = vi.fn(() =>
-      spawnImpl.mock.calls.length === 1 ? busy : retry,
-    ) as unknown as typeof spawn;
-    const service = new ThumbnailIndexService({
-      config: TEST_CONFIG,
-      ffmpegPath: 'ffmpeg',
-      dir,
-      spawnImpl,
-    });
-
-    const running = service.index(SEGMENT);
-    await waitForSpawn(spawnImpl);
-    busy.stderr.write('method DESCRIBE failed: 453 Not Enough Bandwidth\n');
-    busy.emit('close', 1);
-
-    await waitForSpawn(spawnImpl, 2);
-    await writeFrame(retry, 1, 0);
-    await writeFrame(retry, 2, 250);
-    retry.emit('close', 0);
-
-    await expect(running).resolves.toMatchObject({ outcome: 'complete', frames: 2 });
-    expect(spawnImpl).toHaveBeenCalledTimes(2);
-  });
-
   it('cancel escalates to SIGKILL and resolves only after ffmpeg exits', async () => {
     const dir = await tempDir();
     dirs.push(dir);
     const child = fakeChild();
+    const download = fakeDownloadClient();
     child.kill = vi.fn((signal?: string) => {
       if (signal === 'SIGKILL') queueMicrotask(() => child.emit('close', null));
     });
     const spawnImpl = vi.fn(() => child) as unknown as typeof spawn;
     const service = new ThumbnailIndexService({
       config: TEST_CONFIG,
+      client: download.client,
       ffmpegPath: 'ffmpeg',
       dir,
       spawnImpl,
@@ -164,20 +179,33 @@ describe('ThumbnailIndexService', () => {
 
     const running = service.index(SEGMENT);
     await waitForSpawn(spawnImpl);
+    download.streams[0]?.write(Buffer.from('imkh-bytes'));
 
     await service.cancel();
     expect(child.kill).toHaveBeenCalledWith('SIGKILL');
+    // The download stream is destroyed and ffmpeg stdin ended.
+    expect(download.streams[0]?.destroyed).toBe(true);
+    expect(child.stdin.writableEnded).toBe(true);
 
     await expect(running).resolves.toMatchObject({ outcome: 'cancelled' });
   });
 
-  it('cancel during the slot-retry sleep does not spawn another attempt', async () => {
+  it('cancel while the download is still opening discards the late response', async () => {
     const dir = await tempDir();
     dirs.push(dir);
-    const busy = fakeChild();
-    const spawnImpl = vi.fn(() => busy) as unknown as typeof spawn;
+    const stream = new PassThrough();
+    let resolveDownload!: (response: { stream: PassThrough; contentType: string }) => void;
+    const postBinary = vi.fn(
+      () =>
+        new Promise<{ stream: PassThrough; contentType: string }>((resolve) => {
+          resolveDownload = resolve;
+        }),
+    );
+    const client = { postBinary } as unknown as SegmentDownloadClient;
+    const spawnImpl = vi.fn(() => fakeChild()) as unknown as typeof spawn;
     const service = new ThumbnailIndexService({
       config: TEST_CONFIG,
+      client,
       ffmpegPath: 'ffmpeg',
       dir,
       spawnImpl,
@@ -185,19 +213,19 @@ describe('ThumbnailIndexService', () => {
     });
 
     const running = service.index(SEGMENT);
-    await waitForSpawn(spawnImpl);
-    busy.stderr.write('method DESCRIBE failed: 453 Not Enough Bandwidth\n');
-    await new Promise((resolve) => setImmediate(resolve));
-    busy.emit('close', 1);
+    for (let attempt = 0; attempt < 100 && postBinary.mock.calls.length === 0; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(postBinary).toHaveBeenCalledTimes(1);
 
-    // The retry sleeps 1 s before respawning; cancel inside that window.
-    await new Promise((resolve) => setTimeout(resolve, 50));
     await service.cancel();
+    // The download answers after the cancel: its stream must be destroyed
+    // and ffmpeg never spawned.
+    resolveDownload({ stream, contentType: 'video/mpeg' });
 
     await expect(running).resolves.toMatchObject({ outcome: 'cancelled' });
-    // Give the retry timer its chance to (wrongly) respawn.
-    await new Promise((resolve) => setTimeout(resolve, 1_200));
-    expect(spawnImpl).toHaveBeenCalledTimes(1);
+    expect(stream.destroyed).toBe(true);
+    expect(spawnImpl).not.toHaveBeenCalled();
   });
 
   it('cancel during the manifest read aborts before spawning', async () => {
@@ -206,6 +234,7 @@ describe('ThumbnailIndexService', () => {
     const spawnImpl = vi.fn(() => fakeChild()) as unknown as typeof spawn;
     const service = new ThumbnailIndexService({
       config: TEST_CONFIG,
+      client: fakeDownloadClient().client,
       ffmpegPath: 'ffmpeg',
       dir,
       spawnImpl,
@@ -228,6 +257,7 @@ describe('ThumbnailIndexService', () => {
     const spawnImpl = vi.fn(() => child) as unknown as typeof spawn;
     const service = new ThumbnailIndexService({
       config: TEST_CONFIG,
+      client: fakeDownloadClient().client,
       ffmpegPath: 'ffmpeg',
       dir,
       spawnImpl,
@@ -251,10 +281,12 @@ describe('ThumbnailIndexService', () => {
     const dir = await tempDir();
     dirs.push(dir);
     const child = fakeChild();
+    const download = fakeDownloadClient();
     const spawnImpl = vi.fn(() => child) as unknown as typeof spawn;
     let nowMs = Date.parse('2026-12-10T12:00:00Z');
     const service = new ThumbnailIndexService({
       config: TEST_CONFIG,
+      client: download.client,
       ffmpegPath: 'ffmpeg',
       dir,
       spawnImpl,
@@ -269,14 +301,17 @@ describe('ThumbnailIndexService', () => {
     child.emit('close', 0);
     await expect(first).resolves.toMatchObject({ outcome: 'partial', frames: 1 });
 
-    // A resumed pass re-reads the segment from the start. Stream bytes flow
-    // for a while without a new frame being stored.
+    // A resumed pass re-downloads the segment from its start (existing
+    // frames are skipped on store). Download bytes flow for a while
+    // without a new frame being stored.
     const resumedChild = fakeChild();
     spawnImpl.mockImplementation(() => resumedChild);
     const resumed = service.index(longSegment);
     await waitForSpawn(spawnImpl, 2);
+    expect(download.postBinary).toHaveBeenCalledTimes(2);
+    expect(download.postBinary.mock.calls[1]?.[1]).toContain('starttime=19700603T015329Z');
     nowMs += 60_000;
-    resumedChild.stdout.write(Buffer.alloc(4096, 7));
+    download.streams[1]?.write(Buffer.alloc(4096, 7));
     await new Promise((resolve) => setTimeout(resolve, 20));
 
     const catchingUp = await service.queue();
@@ -297,6 +332,7 @@ describe('ThumbnailIndexService', () => {
     const spawnImpl = vi.fn(() => fakeChild()) as unknown as typeof spawn;
     const service = new ThumbnailIndexService({
       config: TEST_CONFIG,
+      client: fakeDownloadClient().client,
       ffmpegPath: 'ffmpeg',
       dir,
       spawnImpl,
@@ -333,6 +369,7 @@ describe('ThumbnailIndexService', () => {
     const spawnImpl = vi.fn(() => child) as unknown as typeof spawn;
     const service = new ThumbnailIndexService({
       config: TEST_CONFIG,
+      client: fakeDownloadClient().client,
       ffmpegPath: 'ffmpeg',
       dir,
       spawnImpl,
@@ -378,6 +415,7 @@ describe('ThumbnailIndexService', () => {
     const child = fakeChild();
     const service = new ThumbnailIndexService({
       config: TEST_CONFIG,
+      client: fakeDownloadClient().client,
       ffmpegPath: 'ffmpeg',
       dir,
       spawnImpl: vi.fn(() => child) as unknown as typeof spawn,
@@ -413,6 +451,7 @@ describe('ThumbnailIndexService', () => {
     const spawnImpl = vi.fn(() => fakeChild()) as unknown as typeof spawn;
     const service = new ThumbnailIndexService({
       config: TEST_CONFIG,
+      client: fakeDownloadClient().client,
       ffmpegPath: 'ffmpeg',
       dir,
       spawnImpl,
@@ -423,97 +462,40 @@ describe('ThumbnailIndexService', () => {
     expect(spawnImpl).not.toHaveBeenCalled();
   });
 
-  it('reports an error instead of a dead end when the device refuses the pass', async () => {
-    // Unknown pre-output (no-frames) shapes now retry the open by default
-    // inside the pass window, so the pass reports no-frames only after the
-    // window expires instead of on the first refused attempt.
+  it('reports no-frames when the device refuses the download', async () => {
     const dir = await tempDir();
     dirs.push(dir);
-    const children: ReturnType<typeof fakeChild>[] = [];
-    const spawnImpl = vi.fn(() => {
-      const child = fakeChild();
-      children.push(child);
-      return child;
-    }) as unknown as typeof spawn;
+    const spawnImpl = vi.fn(() => fakeChild()) as unknown as typeof spawn;
+    const client = {
+      postBinary: vi.fn(async () => {
+        throw new Error('device refused rtsp://admin:s3cret@192.0.2.10:554/Streaming/tracks/101/');
+      }),
+    } as unknown as SegmentDownloadClient;
     const service = new ThumbnailIndexService({
       config: TEST_CONFIG,
+      client,
       ffmpegPath: 'ffmpeg',
       dir,
       spawnImpl,
-      openRetryWindowMs: 100,
     });
 
-    const running = service.index(SEGMENT);
-    let settled = false;
-    void running.then(
-      () => {
-        settled = true;
-      },
-      () => {
-        settled = true;
-      },
-    );
-    const closedChildren = new Set<unknown>();
-    const deadlineMs = Date.now() + 5_000;
-    while (!settled && Date.now() < deadlineMs) {
-      const child = children[children.length - 1];
-      if (child && !closedChildren.has(child)) {
-        closedChildren.add(child);
-        child.stderr.write('Error opening input: device refused\n');
-        await new Promise((resolve) => setImmediate(resolve));
-        child.emit('close', 1);
-      }
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
-
-    const result = await running;
+    const result = await service.index(SEGMENT);
     expect(result.outcome).toBe('no-frames');
+    expect(result.frames).toBe(0);
     expect(result.reason).toContain('device refused');
-    expect(spawnImpl.mock.calls.length).toBeGreaterThan(1);
+    expect(result.reason).not.toContain('s3cret');
+    expect(spawnImpl).not.toHaveBeenCalled();
   });
 
-  it('retries a timeout-killed no-frames open inside the pass, then indexes', async () => {
-    const dir = await tempDir();
-    dirs.push(dir);
-    const hung = fakeChild();
-    const good = fakeChild();
-    const children = [hung, good];
-    const spawnImpl = vi.fn(() => children.shift()!) as unknown as typeof spawn;
-    const service = new ThumbnailIndexService({
-      config: TEST_CONFIG,
-      ffmpegPath: 'ffmpeg',
-      dir,
-      spawnImpl,
-    });
-
-    const running = service.index(SEGMENT);
-    await waitForSpawn(spawnImpl);
-    // The silent-DESCRIBE shape: only the downstream pipe header error is
-    // retained, with 401-like digits in the echoed RTSP URL.
-    hung.stderr.write(
-      "Opening 'rtsp://admin:***@192.0.2.10:554/Streaming/tracks/101/?starttime=20261211T104401Z&endtime=20261211T154401Z' for reading\n" +
-        '[image2pipe @ 0x55f401abc2] dimensions not set\n' +
-        'Error opening output file pipe:1.\nInvalid argument\n',
-    );
-    await new Promise((resolve) => setImmediate(resolve));
-    hung.emit('close', 234);
-
-    await waitForSpawn(spawnImpl, 2);
-    await writeFrame(good, 1, 0);
-    await writeFrame(good, 2, 250);
-    good.emit('close', 0);
-
-    await expect(running).resolves.toMatchObject({ outcome: 'complete', frames: 2 });
-    expect(spawnImpl).toHaveBeenCalledTimes(2);
-  });
-
-  it('does not retry a no-frames pass the device rejected as unauthorized', async () => {
+  it('reports no-frames without retrying when the download yields no frames', async () => {
     const dir = await tempDir();
     dirs.push(dir);
     const child = fakeChild();
+    const download = fakeDownloadClient();
     const spawnImpl = vi.fn(() => child) as unknown as typeof spawn;
     const service = new ThumbnailIndexService({
       config: TEST_CONFIG,
+      client: download.client,
       ffmpegPath: 'ffmpeg',
       dir,
       spawnImpl,
@@ -521,15 +503,429 @@ describe('ThumbnailIndexService', () => {
 
     const running = service.index(SEGMENT);
     await waitForSpawn(spawnImpl);
-    child.stderr.write('Server returned 401 Unauthorized\n');
+    download.streams[0]?.write(Buffer.from('not-imkh'));
+    child.stderr.write('Invalid data found when processing input\n');
     await new Promise((resolve) => setImmediate(resolve));
     child.emit('close', 1);
 
     const result = await running;
     expect(result.outcome).toBe('no-frames');
-    expect(result.reason).toContain('401');
+    expect(result.frames).toBe(0);
+    expect(result.reason).toContain('Invalid data');
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(spawnImpl).toHaveBeenCalledTimes(1);
+    expect(download.postBinary).toHaveBeenCalledTimes(1);
+  });
+
+  it('a late download from a cancelled pass cannot disturb the restarted pass', async () => {
+    const dir = await tempDir();
+    dirs.push(dir);
+    const child = fakeChild();
+    const firstStream = new PassThrough();
+    const laterStreams: PassThrough[] = [];
+    let resolveFirst!: (response: { stream: PassThrough; contentType: string }) => void;
+    const postBinary = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<{ stream: PassThrough; contentType: string }>((resolve) => {
+            resolveFirst = resolve;
+          }),
+      )
+      .mockImplementation(async () => {
+        const stream = new PassThrough();
+        laterStreams.push(stream);
+        return { stream, contentType: 'video/mpeg' };
+      });
+    const client = { postBinary } as unknown as SegmentDownloadClient;
+    const spawnImpl = vi.fn(() => child) as unknown as typeof spawn;
+    const service = new ThumbnailIndexService({
+      config: TEST_CONFIG,
+      client,
+      ffmpegPath: 'ffmpeg',
+      dir,
+      spawnImpl,
+      cancelExitTimeoutMs: 20,
+    });
+
+    const first = service.index(SEGMENT);
+    for (let attempt = 0; attempt < 100 && postBinary.mock.calls.length === 0; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(postBinary).toHaveBeenCalledTimes(1);
+
+    // Cancel while the first download is still opening, then restart the
+    // same segment: the second pass owns the segment from here on.
+    await service.cancel();
+    const restarted = service.index(SEGMENT);
+    await waitForSpawn(spawnImpl);
+    laterStreams[0]?.write(Buffer.from('imkh-bytes'));
+    await writeFrame(child, 1, 0);
+    let snapshot = await service.queue();
+    for (
+      let attempt = 0;
+      attempt < 100 && (snapshot.active?.frames !== 1 || (snapshot.active?.bytesRead ?? 0) === 0);
+      attempt += 1
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      snapshot = await service.queue();
+    }
+    expect(snapshot.active).toMatchObject({ frames: 1, opening: false });
+    const bytesRead = snapshot.active?.bytesRead;
+
+    // The first download finally answers: it belongs to a cancelled pass.
+    resolveFirst({ stream: firstStream, contentType: 'video/mpeg' });
+    await expect(first).resolves.toMatchObject({ outcome: 'cancelled' });
+    expect(firstStream.destroyed).toBe(true);
+
+    // The restarted pass is untouched: still active, same counters, and the
+    // cancelled pass recorded nothing over it.
+    const afterLate = await service.queue();
+    expect(afterLate.active).not.toBeNull();
+    expect(afterLate.active?.bytesRead).toBe(bytesRead);
+    expect(afterLate.lastPass).toBeNull();
+
+    await writeFrame(child, 2, 250);
+    child.emit('close', 0);
+    await expect(restarted).resolves.toEqual({
+      outcome: 'complete',
+      frames: 2,
+      complete: true,
+      reason: null,
+    });
+    expect((await service.queue()).lastPass).toMatchObject({ outcome: 'complete', frames: 2 });
+  });
+
+  it('a superseded pass finishing after its successor cannot overwrite the successor result', async () => {
+    const dir = await tempDir();
+    dirs.push(dir);
+    const child = fakeChild();
+    const firstStream = new PassThrough();
+    let resolveFirst!: (response: { stream: PassThrough; contentType: string }) => void;
+    const postBinary = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<{ stream: PassThrough; contentType: string }>((resolve) => {
+            resolveFirst = resolve;
+          }),
+      )
+      .mockImplementation(async () => {
+        const stream = new PassThrough();
+        return { stream, contentType: 'video/mpeg' };
+      });
+    const client = { postBinary } as unknown as SegmentDownloadClient;
+    const spawnImpl = vi.fn(() => child) as unknown as typeof spawn;
+    const service = new ThumbnailIndexService({
+      config: TEST_CONFIG,
+      client,
+      ffmpegPath: 'ffmpeg',
+      dir,
+      spawnImpl,
+      cancelExitTimeoutMs: 20,
+    });
+
+    const first = service.index(SEGMENT);
+    for (let attempt = 0; attempt < 100 && postBinary.mock.calls.length === 0; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(postBinary).toHaveBeenCalledTimes(1);
+
+    // Cancel while the first download is still opening, restart the same
+    // segment, and let the second pass finish completely first.
+    await service.cancel();
+    const restarted = service.index(SEGMENT);
+    await waitForSpawn(spawnImpl);
+    await writeFrame(child, 1, 0);
+    await writeFrame(child, 2, 250);
+    child.emit('close', 0);
+    await expect(restarted).resolves.toEqual({
+      outcome: 'complete',
+      frames: 2,
+      complete: true,
+      reason: null,
+    });
+    await expect(service.progress(SEGMENT)).resolves.toMatchObject({
+      state: 'complete',
+      complete: true,
+    });
+
+    // Only now does the first download answer. It belongs to a superseded
+    // pass: the successor's complete manifest and lastPass must survive.
+    resolveFirst({ stream: firstStream, contentType: 'video/mpeg' });
+    await expect(first).resolves.toMatchObject({ outcome: 'cancelled', complete: false });
+    expect(firstStream.destroyed).toBe(true);
+
+    await expect(service.progress(SEGMENT)).resolves.toMatchObject({
+      state: 'complete',
+      complete: true,
+      frames: [{ at: '1970-06-03T01:53:29Z' }, { at: '1970-06-03T01:53:39Z' }],
+    });
+    expect((await service.queue()).lastPass).toMatchObject({
+      outcome: 'complete',
+      frames: 2,
+      complete: true,
+    });
+  });
+
+  it('queued frame writes from a superseded pass cannot overwrite its successor', async () => {
+    const dir = await tempDir();
+    dirs.push(dir);
+    const firstChild = fakeChild();
+    firstChild.kill = vi.fn((signal?: string) => {
+      if (signal === 'SIGKILL') queueMicrotask(() => firstChild.emit('close', null));
+    });
+    const secondChild = fakeChild();
+    const download = fakeDownloadClient();
+    const spawnImpl = vi
+      .fn()
+      .mockImplementationOnce(() => firstChild)
+      .mockImplementationOnce(() => secondChild) as unknown as typeof spawn;
+    // The delay is service-wide, so the restarted pass simply waits its own
+    // frame writes out. `cancelExitTimeoutMs` is tiny, so `cancel()` returns
+    // (bounded queue wait) while the first pass's delayed writes are still
+    // held in flight — the same cancel-then-restart sequencing as the
+    // superseded-pass test above.
+    const service = new ThumbnailIndexService({
+      config: TEST_CONFIG,
+      client: download.client,
+      ffmpegPath: 'ffmpeg',
+      dir,
+      spawnImpl,
+      cancelExitTimeoutMs: 10,
+      frameWriteDelayMs: 150,
+    });
+
+    const first = service.index(SEGMENT);
+    await waitForSpawn(spawnImpl, 1);
+    await writeFrame(firstChild, 1, 0);
+    await writeFrame(firstChild, 2, 250);
+    await writeFrame(firstChild, 3, 500);
+
+    // Cancel returns after its bounded waits, with all three frame writes
+    // still queued behind the 150 ms delay each.
+    await service.cancel();
+
+    const restarted = service.index(SEGMENT);
+    await waitForSpawn(spawnImpl, 2);
+    await writeFrame(secondChild, 11, 0);
+    await writeFrame(secondChild, 12, 250);
+    secondChild.emit('close', 0);
+    await expect(restarted).resolves.toEqual({
+      outcome: 'complete',
+      frames: 2,
+      complete: true,
+      reason: null,
+    });
+    await expect(service.progress(SEGMENT)).resolves.toMatchObject({
+      state: 'complete',
+      complete: true,
+      frames: [{ at: '1970-06-03T01:53:29Z' }, { at: '1970-06-03T01:53:39Z' }],
+    });
+
+    // Only now do the first pass's queued writes get to run — after its
+    // successor has already finished. The watermark guard must discard
+    // every one of them instead of clobbering the successor's manifest.
+    await expect(first).resolves.toMatchObject({ outcome: 'cancelled', complete: false });
+
+    await expect(service.progress(SEGMENT)).resolves.toMatchObject({
+      state: 'complete',
+      complete: true,
+      frames: [{ at: '1970-06-03T01:53:29Z' }, { at: '1970-06-03T01:53:39Z' }],
+    });
+    expect((await service.queue()).lastPass).toMatchObject({
+      outcome: 'complete',
+      frames: 2,
+      complete: true,
+    });
+    const firstHit = await service.nearest(SEGMENT, Date.parse(SEGMENT.segmentStart));
+    expect(firstHit?.jpeg.equals(JPEG(11))).toBe(true);
+  });
+
+  it('ends a pass whose download never answers within the opening watchdog', async () => {
+    const dir = await tempDir();
+    dirs.push(dir);
+    const postBinary = vi.fn(
+      (_path: string, _body: string, signal?: AbortSignal) =>
+        new Promise<{ stream: PassThrough; contentType: string }>((_resolve, reject) => {
+          signal?.addEventListener('abort', () => {
+            const error = new Error('aborted');
+            error.name = 'AbortError';
+            reject(error);
+          });
+        }),
+    );
+    const client = { postBinary } as unknown as SegmentDownloadClient;
+    const spawnImpl = vi.fn(() => fakeChild()) as unknown as typeof spawn;
+    const service = new ThumbnailIndexService({
+      config: TEST_CONFIG,
+      client,
+      ffmpegPath: 'ffmpeg',
+      dir,
+      spawnImpl,
+      stallWatchdogMs: 30,
+    });
+
+    const result = await service.index(SEGMENT);
+    expect(result).toMatchObject({ outcome: 'no-frames', frames: 0, complete: false });
+    expect(result.reason).toContain('download opening timed out');
+    expect(postBinary.mock.calls[0]?.[2]).toBeInstanceOf(AbortSignal);
+    expect(spawnImpl).not.toHaveBeenCalled();
+  });
+
+  it('destroys the download stream when ffmpeg cannot spawn', async () => {
+    const dir = await tempDir();
+    dirs.push(dir);
+    const download = fakeDownloadClient();
+    const spawnImpl = vi.fn(() => {
+      throw new Error('spawn ffmpeg ENOENT');
+    }) as unknown as typeof spawn;
+    const service = new ThumbnailIndexService({
+      config: TEST_CONFIG,
+      client: download.client,
+      ffmpegPath: 'ffmpeg',
+      dir,
+      spawnImpl,
+    });
+
+    const result = await service.index(SEGMENT);
+    expect(result).toMatchObject({ outcome: 'error', frames: 0, complete: false });
+    expect(result.reason).toContain('spawn ffmpeg ENOENT');
+    expect(download.streams[0]?.destroyed).toBe(true);
+  });
+
+  it('escalates to SIGKILL when ffmpeg ignores stdin end after a stall', async () => {
+    const dir = await tempDir();
+    dirs.push(dir);
+    const child = fakeChild();
+    child.kill = vi.fn((signal?: string) => {
+      if (signal === 'SIGKILL') queueMicrotask(() => child.emit('close', null));
+    });
+    const spawnImpl = vi.fn(() => child) as unknown as typeof spawn;
+    const service = new ThumbnailIndexService({
+      config: TEST_CONFIG,
+      client: fakeDownloadClient().client,
+      ffmpegPath: 'ffmpeg',
+      dir,
+      spawnImpl,
+      stallWatchdogMs: 20,
+      cancelExitTimeoutMs: 20,
+    });
+
+    const running = service.index(SEGMENT);
+    await waitForSpawn(spawnImpl);
+    // No download bytes and ffmpeg never closes on stdin end: the watchdog
+    // must escalate SIGTERM then SIGKILL instead of hanging the slot.
+    await expect(running).resolves.toMatchObject({ outcome: 'no-frames', frames: 0 });
+    expect(child.kill).toHaveBeenCalledWith();
+    expect(child.kill).toHaveBeenCalledWith('SIGKILL');
+  });
+
+  it('ends a pass whose download stays open but silent', async () => {
+    const dir = await tempDir();
+    dirs.push(dir);
+    const child = fakeChild();
+    child.stdin.on('finish', () => child.emit('close', 0));
+    const download = fakeDownloadClient();
+    const warn = vi.fn((_fields: object | string, _message?: string) => undefined);
+    const spawnImpl = vi.fn(() => child) as unknown as typeof spawn;
+    const service = new ThumbnailIndexService({
+      config: TEST_CONFIG,
+      client: download.client,
+      ffmpegPath: 'ffmpeg',
+      dir,
+      spawnImpl,
+      stallWatchdogMs: 30,
+      logger: {
+        warn,
+        debug: vi.fn((_fields: object | string, _message?: string) => undefined),
+      },
+    });
+
+    const running = service.index(SEGMENT);
+    await waitForSpawn(spawnImpl);
+    // The download never sends a byte and never ends; the watchdog must
+    // end the pass instead of leaving the slot occupied forever.
+    await expect(running).resolves.toMatchObject({ outcome: 'no-frames', frames: 0 });
+    expect(download.streams[0]?.destroyed).toBe(true);
+    expect(child.stdin.writableEnded).toBe(true);
+    const reasons = warn.mock.calls.map((call) =>
+      String((call[0] as { reason?: string }).reason ?? ''),
+    );
+    expect(reasons.some((reason) => reason.includes('stalled'))).toBe(true);
+  });
+
+  it('completes when the download ends and ffmpeg finishes', async () => {
+    const dir = await tempDir();
+    dirs.push(dir);
+    const child = fakeChild();
+    child.stdin.on('finish', () => child.emit('close', 0));
+    const download = fakeDownloadClient();
+    const spawnImpl = vi.fn(() => child) as unknown as typeof spawn;
+    const service = new ThumbnailIndexService({
+      config: TEST_CONFIG,
+      client: download.client,
+      ffmpegPath: 'ffmpeg',
+      dir,
+      spawnImpl,
+    });
+
+    const running = service.index(SEGMENT);
+    await waitForSpawn(spawnImpl);
+    download.streams[0]?.write(Buffer.from('imkh-bytes'));
+    await writeFrame(child, 1, 0);
+    await writeFrame(child, 2, 250);
+
+    // Normal end: the download finishes, stdin is ended for ffmpeg, and
+    // ffmpeg's close completes the pass without any cancel.
+    download.streams[0]?.end();
+    await expect(running).resolves.toEqual({
+      outcome: 'complete',
+      frames: 2,
+      complete: true,
+      reason: null,
+    });
+    expect(child.stdin.writableEnded).toBe(true);
+  });
+
+  it('warns and stays partial when the download breaks mid-stream after frames', async () => {
+    const dir = await tempDir();
+    dirs.push(dir);
+    const child = fakeChild();
+    child.stdin.on('finish', () => child.emit('close', 0));
+    const download = fakeDownloadClient();
+    const warn = vi.fn((_fields: object | string, _message?: string) => undefined);
+    const spawnImpl = vi.fn(() => child) as unknown as typeof spawn;
+    const service = new ThumbnailIndexService({
+      config: TEST_CONFIG,
+      client: download.client,
+      ffmpegPath: 'ffmpeg',
+      dir,
+      spawnImpl,
+      logger: {
+        warn,
+        debug: vi.fn((_fields: object | string, _message?: string) => undefined),
+      },
+    });
+
+    const longSegment: ThumbnailSegment = { ...SEGMENT, segmentEnd: '1970-06-03T02:04:55Z' };
+    const running = service.index(longSegment);
+    await waitForSpawn(spawnImpl);
+    await writeFrame(child, 1, 0);
+    download.streams[0]?.destroy(
+      new Error('device dropped rtsp://admin:s3cret@192.0.2.10:554/Streaming/tracks/101/'),
+    );
+
+    await expect(running).resolves.toMatchObject({
+      outcome: 'partial',
+      frames: 1,
+      complete: false,
+    });
+    const reasons = warn.mock.calls.map((call) =>
+      String((call[0] as { reason?: string }).reason ?? ''),
+    );
+    expect(reasons.some((reason) => reason.includes('device dropped'))).toBe(true);
+    expect(reasons.join(' ')).not.toContain('s3cret');
   });
 
   it('prunes the oldest segments to the byte cap', async () => {
@@ -556,6 +952,7 @@ describe('ThumbnailIndexService', () => {
 
     const service = new ThumbnailIndexService({
       config: TEST_CONFIG,
+      client: fakeDownloadClient().client,
       ffmpegPath: 'ffmpeg',
       dir,
       cacheBytes: 50,
@@ -596,6 +993,7 @@ describe('ThumbnailIndexService', () => {
 
     const service = new ThumbnailIndexService({
       config: TEST_CONFIG,
+      client: fakeDownloadClient().client,
       ffmpegPath: 'ffmpeg',
       dir,
       retentionDays: 5,
@@ -634,6 +1032,7 @@ describe('ThumbnailIndexService', () => {
 
     const service = new ThumbnailIndexService({
       config: TEST_CONFIG,
+      client: fakeDownloadClient().client,
       ffmpegPath: 'ffmpeg',
       dir,
       retentionDays: 5,
@@ -670,6 +1069,7 @@ describe('ThumbnailIndexService', () => {
 
     const service = new ThumbnailIndexService({
       config: TEST_CONFIG,
+      client: fakeDownloadClient().client,
       ffmpegPath: 'ffmpeg',
       dir,
       cacheBytes: 0,

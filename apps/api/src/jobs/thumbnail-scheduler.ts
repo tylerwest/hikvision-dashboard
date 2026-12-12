@@ -6,6 +6,8 @@ import type { ThumbnailLastPass, ThumbnailSegment, Thumbnails } from './thumbnai
 const FINALIZE_GRACE_MS = 2 * 60_000;
 /** After a device error, wait before trying the queue again. */
 const ERROR_BACKOFF_MS = 60_000;
+/** How soon to re-check for live consumers after gating a pass start. */
+const LIVE_RETRY_MS = 5_000;
 
 export type ScheduledTaskState = 'idle' | 'working' | 'paused' | 'held' | 'retrying' | 'stalled';
 
@@ -24,7 +26,7 @@ export interface ScheduledTasksDocument {
   queueCount: number;
   lastPass: ThumbnailLastPass | null;
   diagnosis: Awaited<ReturnType<Thumbnails['queue']>>['diagnosis'];
-  /** True while the single recorded-stream slot is held by playback, an export, or a snapshot. */
+  /** True while the device is busy for background work: the recorded slot is held, or live consumers are active. */
   recordedActive: boolean;
   /** True when the operator paused previews from the Tasks page. */
   held: boolean;
@@ -47,8 +49,19 @@ export interface ThumbnailSchedulerOptions {
   recordings: {
     search(channel: number, start: string, end: string): Promise<{ items: RecordingItem[] }>;
   };
-  /** True while playback, an export, or a snapshot holds the recorded slot. */
+  /**
+   * True while the device is busy for background work: playback or a
+   * snapshot holds the recorded slot, or an export is running.
+   */
   recordedBusy: () => boolean;
+  /**
+   * True while any live consumer is attached. Gates pass starts only: a
+   * pass already running when a viewer arrives is allowed to finish.
+   * Absent means no live gating.
+   */
+  liveActive?: () => Promise<boolean>;
+  /** Delay before re-checking live consumers after gating a pass. Default 5s. */
+  liveRetryMs?: number;
   /** Device clock, not the server clock. */
   deviceTime: () => Promise<string | null>;
   logger?: ThumbnailSchedulerLogger;
@@ -58,24 +71,27 @@ export interface ThumbnailSchedulerOptions {
   finalizeGraceMs?: number;
   /**
    * Start in the operator-paused state: no discovery or passes until
-   * `resume()`. The shipped wiring sets this so a fresh container does not
-   * immediately add a continuous recorded stream on top of live view
-   * (device stability experiment, 2026-12-10).
+   * `resume()`. The shipped wiring sets this so a fresh container stays
+   * quiet at boot instead of adding preview download load on top of live
+   * view.
    */
   startPaused?: boolean;
 }
 
 /**
  * Discovers finalized segments and feeds them to the thumbnail indexer as a
- * background task. Nothing else may start an index pass. Passes run alongside
- * live view; they yield only when another consumer holds the single recorded
- * stream slot (playback, an export, or a snapshot).
+ * background task. Nothing else may start an index pass. A pass starts only
+ * when the device is idle for background work: no recorded-slot holder and
+ * no live consumers. A pass already running when a live viewer arrives is
+ * allowed to finish.
  */
 export class ThumbnailScheduler {
   private readonly thumbnails: Thumbnails;
   private readonly channels: ThumbnailSchedulerOptions['channels'];
   private readonly recordings: ThumbnailSchedulerOptions['recordings'];
   private readonly recordedBusy: () => boolean;
+  private readonly liveActive: ThumbnailSchedulerOptions['liveActive'];
+  private readonly liveRetryMs: number;
   private readonly deviceTime: () => Promise<string | null>;
   private readonly logger: ThumbnailSchedulerLogger | undefined;
   private readonly now: () => number;
@@ -84,10 +100,13 @@ export class ThumbnailScheduler {
   private readonly finalizeGraceMs: number;
   private queue: ThumbnailSegment[] = [];
   private timer: NodeJS.Timeout | undefined;
+  private liveRetryTimer: NodeJS.Timeout | undefined;
   private discovering = false;
   private running = false;
   private stopped = false;
   private passActive = false;
+  private pumping = false;
+  private pumpRequested = false;
   private pauseUntilMs = 0;
   private held = false;
 
@@ -96,6 +115,8 @@ export class ThumbnailScheduler {
     this.channels = options.channels;
     this.recordings = options.recordings;
     this.recordedBusy = options.recordedBusy;
+    this.liveActive = options.liveActive;
+    this.liveRetryMs = options.liveRetryMs ?? LIVE_RETRY_MS;
     this.deviceTime = options.deviceTime;
     this.logger = options.logger;
     this.now = options.now ?? Date.now;
@@ -119,6 +140,8 @@ export class ThumbnailScheduler {
     this.running = false;
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
+    this.clearLiveRetry();
+    this.pumpRequested = false;
     this.queue = [];
     void this.thumbnails.cancel();
   }
@@ -126,7 +149,7 @@ export class ThumbnailScheduler {
   /** Wake the scheduler when the recorded slot frees up. */
   kick(): void {
     if (this.stopped) return;
-    this.pump();
+    void this.pump();
   }
 
   /** Operator pause: stop rendering and leave the device alone until resumed. */
@@ -135,6 +158,8 @@ export class ThumbnailScheduler {
     this.held = true;
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
+    this.clearLiveRetry();
+    this.pumpRequested = false;
     if (this.passActive) void this.thumbnails.cancel();
   }
 
@@ -164,21 +189,23 @@ export class ThumbnailScheduler {
         await this.reconcileQueue(deviceNowMs);
       }
       await this.thumbnails.prune(deviceNowMs);
-      this.pump();
+      void this.pump();
     } catch (error) {
       this.logger?.warn({
         reason: error instanceof Error ? error.message : String(error),
       });
     } finally {
       this.discovering = false;
-      this.schedule(this.pollMs);
+      // A pump-initiated retry (live gate or backoff) owns the next tick;
+      // do not overwrite it with the poll delay.
+      if (!this.timer) this.schedule(this.pollMs);
     }
   }
 
   /** Snapshot for the Scheduled tasks page. */
   async snapshot(): Promise<ScheduledTasksDocument> {
     const [base, stats] = await Promise.all([this.thumbnails.queue(), this.thumbnails.stats()]);
-    const recordedActive = this.recordedBusy();
+    const recordedActive = this.recordedBusy() || (await this.readLiveActive(false));
     const state: ScheduledTaskState = this.held
       ? 'held'
       : base.diagnosis.stalled
@@ -219,6 +246,26 @@ export class ThumbnailScheduler {
       void this.tick();
     }, delayMs);
     this.timer.unref?.();
+  }
+
+  /**
+   * Re-check live consumers shortly without running discovery. This timer is
+   * separate from the discovery timer above: while a viewer watches, only
+   * the probe repeats, never the channel/recordings search.
+   */
+  private scheduleLiveRetry(): void {
+    if (this.stopped || this.held) return;
+    this.clearLiveRetry();
+    this.liveRetryTimer = setTimeout(() => {
+      this.liveRetryTimer = undefined;
+      void this.pump();
+    }, this.liveRetryMs);
+    this.liveRetryTimer.unref?.();
+  }
+
+  private clearLiveRetry(): void {
+    if (this.liveRetryTimer) clearTimeout(this.liveRetryTimer);
+    this.liveRetryTimer = undefined;
   }
 
   private async readDeviceNow(): Promise<number | null> {
@@ -309,21 +356,76 @@ export class ThumbnailScheduler {
       seen.add(key);
       return true;
     });
-    this.pump();
+    void this.pump();
   }
 
-  private pump(): void {
-    if (this.stopped || this.held || this.passActive) return;
-    if (this.queue.length === 0) return;
-    if (this.pauseUntilMs > this.now()) {
-      this.schedule(Math.max(1_000, this.pauseUntilMs - this.now()));
+  private async pump(): Promise<void> {
+    if (this.pumping) {
+      // Coalesce: remember the request and re-run once below, so a kick
+      // dropped during an in-flight probe is not lost.
+      this.pumpRequested = true;
       return;
     }
-    if (this.recordedBusy()) return;
-    const next = this.queue.shift();
-    if (!next) return;
-    this.passActive = true;
-    void this.runPass(next);
+    this.pumping = true;
+    try {
+      if (this.stopped || this.held || this.passActive) return;
+      if (this.queue.length === 0) return;
+      if (this.pauseUntilMs > this.now()) {
+        this.schedule(Math.max(1_000, this.pauseUntilMs - this.now()));
+        return;
+      }
+      if (this.recordedBusy()) return;
+      if (await this.readLiveActive(true)) {
+        // Gate at pass start only (D1): leave the queue untouched and
+        // re-check shortly; a running pass is never cancelled for live.
+        // Pump-only retry: arming the discovery timer here would re-run a
+        // full discovery tick on every retry while a viewer watches.
+        this.scheduleLiveRetry();
+        return;
+      }
+      // State may have changed while the live probe was in flight.
+      if (this.stopped || this.held || this.passActive || this.queue.length === 0) return;
+      if (this.pauseUntilMs > this.now()) {
+        this.schedule(Math.max(1_000, this.pauseUntilMs - this.now()));
+        return;
+      }
+      if (this.recordedBusy()) return;
+      const next = this.queue.shift();
+      if (!next) return;
+      this.clearLiveRetry();
+      this.passActive = true;
+      void this.runPass(next);
+    } catch (error) {
+      this.logger?.warn({
+        reason: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      this.pumping = false;
+      if (this.pumpRequested) {
+        this.pumpRequested = false;
+        void this.pump();
+      }
+    }
+  }
+
+  /**
+   * Live-consumer probe. Fail-open: a broken probe must not starve previews
+   * forever, and a pass running alongside live view is tolerable (D1), so a
+   * throw reads as "not active". Snapshot reads stay silent to avoid
+   * warning on every poll of the Tasks page.
+   */
+  private async readLiveActive(reportErrors: boolean): Promise<boolean> {
+    if (!this.liveActive) return false;
+    try {
+      return await this.liveActive();
+    } catch (error) {
+      if (reportErrors) {
+        this.logger?.warn({
+          reason: error instanceof Error ? error.message : String(error),
+        });
+      }
+      return false;
+    }
   }
 
   private async runPass(segment: ThumbnailSegment): Promise<void> {
@@ -341,10 +443,9 @@ export class ThumbnailScheduler {
       } else if (result.outcome === 'error' || result.outcome === 'no-frames') {
         this.pauseUntilMs = this.now() + ERROR_BACKOFF_MS;
       } else if (result.outcome === 'cancelled' && !result.complete) {
-        // A recorded-slot consumer (playback, export, or snapshot) preempted
-        // the pass; resume once it is idle. The short pause keeps a
-        // cancellation from spinning if it came from a manual cancel while
-        // the device is free.
+        // The pass was cancelled (e.g. a user action preempted it); requeue
+        // and resume once idle. The short pause keeps a cancellation from
+        // spinning if it came from a manual cancel while the device is free.
         this.queue.unshift(segment);
         this.pauseUntilMs = this.now() + 5_000;
       }
@@ -363,7 +464,7 @@ export class ThumbnailScheduler {
       });
     } finally {
       this.passActive = false;
-      this.pump();
+      void this.pump();
     }
   }
 }

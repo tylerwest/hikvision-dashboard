@@ -11,6 +11,7 @@ import {
   searchBody,
   type RecordingClient,
 } from '../src/isapi/recordings.js';
+import type { ExportQueue } from '../src/jobs/export-queue.js';
 import {
   PlaybackError,
   PlaybackService,
@@ -536,6 +537,43 @@ describe('playback session registration', () => {
       // Tier 2 never opens against tier 1, and the thumbnail pass (not the
       // slot holder) is not cancelled for a snapshot that cannot run.
       expect(frameExtractor.extract).not.toHaveBeenCalled();
+      expect(cancelSpy).not.toHaveBeenCalled();
+      await built.app.close();
+    } finally {
+      cancelSpy.mockRestore();
+    }
+  });
+
+  it('serves a snapshot while an export is running, without cancelling previews', async () => {
+    const { ThumbnailIndexService } = await import('../src/jobs/thumbnail-index.js');
+    const cancelSpy = vi.spyOn(ThumbnailIndexService.prototype, 'cancel');
+    try {
+      const frameExtractor = { extract: vi.fn(async () => JPEG) };
+      // IMKH exports do not hold the recorded slot: backgroundBusy is true
+      // (so the route skips the thumbnail cancel), but slotBusy stays false
+      // (so the extractor still runs).
+      const runningExportQueue = {
+        isRunning: () => true,
+        list: () => [],
+        cancelAll: vi.fn(),
+      } as unknown as ExportQueue;
+      const built = buildTestApp({
+        frameExtractor,
+        exportQueue: runningExportQueue,
+        authenticate: async () => true,
+      });
+      const { sid } = await login(built.app);
+      if (!sid) throw new Error('login failed');
+
+      const snapshot = await built.app.inject({
+        method: 'GET',
+        url: '/api/recordings/snapshot?channel=1&at=1970-05-11T23:44:22Z',
+        cookies: { sid },
+      });
+      expect(snapshot.statusCode).toBe(200);
+      expect(snapshot.headers['content-type']).toBe('image/jpeg');
+      expect(snapshot.rawPayload.subarray(0, 2)).toEqual(Buffer.from([0xff, 0xd8]));
+      expect(frameExtractor.extract).toHaveBeenCalledOnce();
       expect(cancelSpy).not.toHaveBeenCalled();
       await built.app.close();
     } finally {

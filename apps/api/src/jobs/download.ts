@@ -7,7 +7,7 @@ import { ENDPOINTS } from '../isapi/endpoints.js';
 import { redactRtsp } from '../lib/playback.js';
 
 export interface SegmentDownloadClient {
-  postBinary(path: string, body: string): Promise<BinaryResponse>;
+  postBinary(path: string, body: string, signal?: AbortSignal): Promise<BinaryResponse>;
 }
 
 export interface SegmentDownloadOptions {
@@ -25,8 +25,8 @@ export interface SegmentDownloader {
 
 /**
  * Downloads a recorded segment through `ContentMgmt/download`, which returns the
- * device's `IMKH` container. Export fallback when the RTSP export fails;
- * ffmpeg can demux `IMKH` as MPEG.
+ * device's `IMKH` container. This is the export transport; it does not consume
+ * the recorded RTSP slot. ffmpeg can demux `IMKH` as MPEG.
  */
 export class IsapiSegmentDownloader implements SegmentDownloader {
   private readonly client: SegmentDownloadClient;
@@ -39,6 +39,7 @@ export class IsapiSegmentDownloader implements SegmentDownloader {
     const response = await this.client.postBinary(
       ENDPOINTS.recordDownload,
       segmentDownloadBody(options.playbackUri),
+      options.signal,
     );
     const total = response.contentLength ?? options.expectedBytes ?? null;
     let bytes = 0;

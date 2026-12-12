@@ -80,17 +80,19 @@ export class Go2RtcClient {
   }
 
   /** Reachability plus per-stream counts, for the health document. */
-  async probeStreams(): Promise<{ reachable: boolean; streams?: Go2RtcStreamSummary[] }> {
+  async probeStreams(
+    timeoutMs?: number,
+  ): Promise<{ reachable: boolean; streams?: Go2RtcStreamSummary[] }> {
     try {
-      const streams = await this.listStreams();
+      const streams = await this.listStreams(timeoutMs);
       return { reachable: true, streams: summarizeStreams(streams) };
     } catch {
       return { reachable: false };
     }
   }
 
-  async listStreams(): Promise<Record<string, Go2RtcStreamInfo>> {
-    const response = await this.request('/api/streams');
+  async listStreams(timeoutMs?: number): Promise<Record<string, Go2RtcStreamInfo>> {
+    const response = await this.request('/api/streams', 'GET', timeoutMs);
     if (response.status === 404) {
       // Older go2rtc builds answer an empty stream list with 404.
       return {};
@@ -194,10 +196,14 @@ export class Go2RtcClient {
     return result;
   }
 
-  private request(path: string, method: 'GET' | 'PUT' | 'DELETE' = 'GET'): Promise<Response> {
+  private request(
+    path: string,
+    method: 'GET' | 'PUT' | 'DELETE' = 'GET',
+    timeoutMs?: number,
+  ): Promise<Response> {
     return this.fetchImpl(`${this.baseUrl}${path}`, {
       method,
-      signal: AbortSignal.timeout(this.timeoutMs),
+      signal: AbortSignal.timeout(timeoutMs ?? this.timeoutMs),
     });
   }
 }
