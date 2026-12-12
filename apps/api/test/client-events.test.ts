@@ -76,9 +76,10 @@ describe('client-events route', () => {
       { type: 'playback.stop', data: { reason: 'cancel' } },
       { type: 'playback.snapshot', data: { channel: 1, atMs: startMs } },
       { type: 'ui.click', data: { path: '/playback', label: 'Download segment CH 1' } },
+      { type: 'page.leave' },
     ]);
     expect(accepted.statusCode).toBe(202);
-    expect(accepted.json()).toEqual({ accepted: 7 });
+    expect(accepted.json()).toEqual({ accepted: 8 });
 
     expect((await post([{ type: 'playback.bogus' }])).statusCode).toBe(400);
 
@@ -102,6 +103,7 @@ describe('client-events route', () => {
       'playback.stop',
       'playback.snapshot',
       'ui.click',
+      'page.leave',
     ]);
     expect(body.clientEvents[1]?.data).toEqual({ channel: 1, startMs });
     expect(body.clientEvents[3]?.data).toEqual({ channel: 1, startMs, keptPlaying: true });
@@ -112,6 +114,7 @@ describe('client-events route', () => {
   it('logs click-path events at debug, existing events at warn/info', async () => {
     const events = [
       { type: 'page.view', data: { path: '/playback' } },
+      { type: 'page.leave' },
       { type: 'ui.click', data: { path: '/playback', label: 'Play' } },
       { type: 'playback.seek', data: { targetMs: 1_000, local: false } },
       { type: 'player.transport' },
@@ -141,6 +144,7 @@ describe('client-events route', () => {
     await postEvents(debugApp.app);
     expect(clientEventLevels(debugCapture.output())).toEqual({
       'page.view': 20,
+      'page.leave': 20,
       'ui.click': 20,
       'playback.seek': 20,
       'player.transport': 30,

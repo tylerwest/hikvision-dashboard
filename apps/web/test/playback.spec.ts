@@ -690,6 +690,10 @@ test.describe('Playback UI (mocked device)', () => {
       channel: SEGMENT.channel,
       startMs: Date.parse(SEGMENT.start),
     });
+
+    // Unloading reports page.leave through the keepalive flush.
+    await page.evaluate(() => window.dispatchEvent(new Event('pagehide')));
+    await expect.poll(() => clientEvents.some((event) => event.type === 'page.leave')).toBe(true);
   });
 
   test('keeps a paused but open player during a segment download', async ({ page }) => {

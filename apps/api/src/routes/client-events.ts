@@ -14,6 +14,7 @@ const eventSchema = z.object({
     'network',
     'visibility',
     'page.view',
+    'page.leave',
     'playback.select',
     'playback.seek',
     'playback.download',
@@ -101,6 +102,7 @@ export function registerClientEventRoutes(
         request.log.warn(fields, 'client event');
       } else if (
         scrubbed.type === 'page.view' ||
+        scrubbed.type === 'page.leave' ||
         scrubbed.type === 'ui.click' ||
         scrubbed.type.startsWith('playback.')
       ) {
