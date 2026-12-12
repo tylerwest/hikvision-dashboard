@@ -411,10 +411,26 @@ export function usePlaybackController() {
   const handleDownload = (recording: RecordingItem) => {
     setDownloadUri(recording.playbackUri);
     void (async () => {
-      // This firmware refuses a segment download while a playback stream is
-      // open. Stop the player first so the download starts immediately instead
-      // of falling back to a second RTSP session that never connects.
-      if (playback.session) {
+      // Exports are IMKH downloads, independent of the playback session, so
+      // an established player keeps streaming during the download. Only a
+      // session still opening (no first frame yet) is stopped first: an
+      // export started then stalled its first frame (~61 s, device gate
+      // 2026-12-11). `playing` is intent set before any frame, so established
+      // means a session exists, no start or stop in flight, the player
+      // left its connecting state, and the element has frame data
+      // (readyState >= 2) — covering playing, paused-but-open, or has ended,
+      // whose last frame stays ready — kept either way. Busy also covers the
+      // supersede window where the old session is already cleared but the new
+      // registration is still in flight; stop() bumps the playback
+      // generation, cancelling that start so it never opens a device session.
+      const video = videoRef.current;
+      const established =
+        playback.session !== null &&
+        !playback.busy &&
+        !playerConnecting &&
+        video !== null &&
+        video.readyState >= 2;
+      if ((playback.session || playback.busy) && !established) {
         await playback.stop();
         setPlaying(false);
         setPositionMs(null);

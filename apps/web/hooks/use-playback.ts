@@ -128,12 +128,13 @@ export function usePlayback(csrfToken: string | undefined): UsePlaybackResult {
   );
 
   const stop = useCallback(async () => {
-    generationRef.current += 1;
+    const generation = ++generationRef.current;
+    const isCurrent = () => generation === generationRef.current;
     setBusy(true);
     try {
       await stopActive();
     } finally {
-      setBusy(false);
+      if (isCurrent()) setBusy(false);
     }
   }, [stopActive]);
 

@@ -225,9 +225,10 @@ second timer.
   `channel`, `start`, `end`, and `autoplay=1` and open the exact segment. The
   Latest jump searches back up to 12 months and shows an explicit empty-archive
   action when nothing is found. Segments are filtered to the selected day and
-  listed newest first; each row can save the whole segment, which stops the
-  player first. Clicking the timeline seeks to that time; a seek landing inside
-  the already-buffered range moves locally without reopening the recording.
+  listed newest first; each row can save the whole segment — a player that is
+  already playing keeps playing during the download. Clicking the timeline
+  seeks to that time; a seek landing inside the already-buffered range moves
+  locally without reopening the recording.
   Recorded opening gets one long
   attempt with an elapsed timer and Cancel; failure shows a manual Retry.
   Dragging shows the playhead timestamp so the user can release at
