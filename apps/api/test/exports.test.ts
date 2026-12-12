@@ -25,6 +25,7 @@ class FakeRunner implements ExportRunner {
   failSlotBusy = false;
   bytes = MP4.length;
   delayMs = 0;
+  onProgressHook: (() => void) | undefined;
 
   async run(options: ExportRunOptions): Promise<{ bytes: number }> {
     this.calls.push(options);
@@ -32,6 +33,7 @@ class FakeRunner implements ExportRunner {
     this.maxActive = Math.max(this.maxActive, this.active);
     try {
       options.onProgress?.({ percent: 50, outTimeSeconds: 1 });
+      this.onProgressHook?.();
       if (this.failSlotBusy && options.input !== 'file') {
         throw new ExportSlotBusyError('recorded slot stayed busy: 453 Not Enough Bandwidth');
       }
@@ -73,13 +75,32 @@ class FakeDownloader implements SegmentDownloader {
   readonly calls: SegmentDownloadOptions[] = [];
   bytes = Buffer.from('IMKH-segment-payload');
   fail = false;
+  failPartial = false;
+  pending = false;
+  onProgressHook: (() => void) | undefined;
 
   async download(options: SegmentDownloadOptions): Promise<{ bytes: number }> {
     this.calls.push(options);
+    if (this.failPartial) {
+      await writeFile(options.outputPath, Buffer.from('partial'));
+      throw new Error('download failed for rtsp://admin:test-password@nvr/Streaming/tracks/101/');
+    }
     if (this.fail) throw new Error('download failed');
+    if (this.pending) {
+      await new Promise<void>((_resolve, reject) => {
+        const onAbort = () => reject(new ExportCanceledError());
+        if (options.signal?.aborted) {
+          onAbort();
+          return;
+        }
+        options.signal?.addEventListener('abort', onAbort, { once: true });
+      });
+    }
     options.onProgress?.({ bytes: Math.floor(this.bytes.length / 2), total: this.bytes.length });
+    this.onProgressHook?.();
     await writeFile(options.outputPath, this.bytes);
     options.onProgress?.({ bytes: this.bytes.length, total: this.bytes.length });
+    this.onProgressHook?.();
     return { bytes: this.bytes.length };
   }
 }
@@ -114,6 +135,7 @@ describe('ExportQueue', () => {
     return new ExportQueue({
       config: { ...TEST_CONFIG, EXPORT_DIR: dir },
       runner,
+      downloader: new FakeDownloader(),
       cleanupIntervalMs: 60 * 60_000,
       ...overrides,
     });
@@ -135,8 +157,10 @@ describe('ExportQueue', () => {
     expect(done.progress).toBe(100);
     expect(done.bytes).toBe(MP4.length);
     expect((await stat(join(dir, `${created.id}.mp4`))).size).toBe(MP4.length);
-    expect(runner.calls[0]?.source).toContain('rtsp://');
-    expect(runner.calls[0]?.source).toContain(TEST_CONFIG.NVR_PASS);
+    expect(runner.calls[0]?.input).toBe('file');
+    expect(runner.calls[0]?.source.endsWith('.imkh')).toBe(true);
+    expect(runner.calls[0]?.source).not.toContain(TEST_CONFIG.NVR_PASS);
+    await expect(stat(join(dir, `${created.id}.mp4.imkh`))).rejects.toThrow();
     expect(queue.get(created.id)).not.toHaveProperty('filePath');
     queue.cancelAll();
   });
@@ -163,33 +187,9 @@ describe('ExportQueue', () => {
     queue.cancelAll();
   });
 
-  it('uses recorded RTSP first when a playback URI is supplied', async () => {
+  it('downloads via IMKH and never attempts RTSP when a downloader is configured', async () => {
     const runner = new FakeRunner();
-    const downloader = new FakeDownloader();
-    const queue = queueWith(runner, { downloader });
-
-    const created = queue.create({
-      channel: 1,
-      start: '1970-06-03T01:53:29Z',
-      end: '1970-06-03T02:23:28Z',
-      playbackUri:
-        'rtsp://192.0.2.10/Streaming/tracks/101/?starttime=19700603T015329Z&endtime=19700603T022328Z&name=00000000020000000&size=816918136',
-    });
-
-    const done = await waitFor(queue, created.id, 'succeeded');
-    expect(done.bytes).toBe(MP4.length);
-    expect(downloader.calls).toHaveLength(0);
-    expect(runner.calls).toHaveLength(1);
-    expect(runner.calls[0]?.input).toBe('rtsp');
-    // The RTSP source keeps the track path and times but drops name/size.
-    expect(runner.calls[0]?.source).toContain('starttime=19700603T015329Z');
-    expect(runner.calls[0]?.source).not.toContain('name=');
-    expect(runner.calls[0]?.source).not.toContain('size=');
-    queue.cancelAll();
-  });
-
-  it('falls back to the ISAPI download only when RTSP fails', async () => {
-    const runner = new FakeRunner();
+    // Would fail if RTSP were attempted; success proves it is not.
     runner.failRtsp = true;
     const downloader = new FakeDownloader();
     const queue = queueWith(runner, { downloader });
@@ -205,17 +205,24 @@ describe('ExportQueue', () => {
     const done = await waitFor(queue, created.id, 'succeeded');
     expect(done.bytes).toBe(MP4.length);
     expect(downloader.calls).toHaveLength(1);
+    // The download URI keeps the segment's name/size and starts at the
+    // segment start (here the job start), so the device sends the whole file.
+    expect(downloader.calls[0]?.playbackUri).toContain('name=00000000020000000');
     expect(downloader.calls[0]?.playbackUri).toContain('size=816918136');
+    expect(downloader.calls[0]?.playbackUri).toContain('starttime=19700603T015329Z');
     expect(downloader.calls[0]?.expectedBytes).toBe(816918136);
-    expect(runner.calls).toHaveLength(2);
-    expect(runner.calls[0]?.input).toBe('rtsp');
-    expect(runner.calls[1]?.input).toBe('file');
+    expect(downloader.calls[0]?.outputPath.endsWith('.imkh')).toBe(true);
+    expect(runner.calls).toHaveLength(1);
+    expect(runner.calls[0]?.input).toBe('file');
+    expect(runner.calls[0]?.source).toBe(downloader.calls[0]?.outputPath);
     await expect(stat(join(dir, `${created.id}.mp4.imkh`))).rejects.toThrow();
     queue.cancelAll();
   });
 
-  it('does not fall back to the download when the recorded slot stays busy', async () => {
+  it('succeeds via IMKH while the recorded slot stays busy', async () => {
     const runner = new FakeRunner();
+    // Throws ExportSlotBusyError for any RTSP input; the download path must
+    // never surface it because no recorded RTSP session is opened.
     runner.failSlotBusy = true;
     const downloader = new FakeDownloader();
     const queue = queueWith(runner, { downloader });
@@ -228,17 +235,149 @@ describe('ExportQueue', () => {
         'rtsp://192.0.2.10/Streaming/tracks/101/?starttime=19700603T015329Z&endtime=19700603T022328Z&name=00000000020000000&size=816918136',
     });
 
-    const failed = await waitFor(queue, created.id, 'failed');
-    expect(failed.error).toContain('slot stayed busy');
-    // The download consumes the same archive slot: slot-busy is not a
-    // download-fallback trigger, and no live-blocking download was opened.
-    expect(downloader.calls).toHaveLength(0);
+    const done = await waitFor(queue, created.id, 'succeeded');
+    expect(done.error).toBeNull();
+    expect(downloader.calls).toHaveLength(1);
     expect(runner.calls).toHaveLength(1);
-    expect(runner.calls[0]?.input).toBe('rtsp');
+    expect(runner.calls[0]?.input).toBe('file');
     queue.cancelAll();
   });
 
-  it('waits in beforeRun for the slot, and honors cancellation from it', async () => {
+  it('maps download progress to 0–49% and file remux progress to 50–99%', async () => {
+    const runner = new FakeRunner();
+    const downloader = new FakeDownloader();
+    const downloadProgress: number[] = [];
+    const remuxProgress: number[] = [];
+    let jobId = '';
+    const queue = queueWith(runner, { downloader });
+    downloader.onProgressHook = () => {
+      if (jobId) downloadProgress.push(queue.get(jobId).progress);
+    };
+    runner.onProgressHook = () => {
+      if (jobId) remuxProgress.push(queue.get(jobId).progress);
+    };
+
+    const created = queue.create({
+      channel: 1,
+      start: '1970-06-03T01:53:29Z',
+      end: '1970-06-03T02:23:28Z',
+      playbackUri:
+        'rtsp://192.0.2.10/Streaming/tracks/101/?starttime=19700603T015329Z&endtime=19700603T022328Z&name=00000000020000000&size=816918136',
+    });
+    jobId = created.id;
+
+    const done = await waitFor(queue, created.id, 'succeeded');
+    expect(done.progress).toBe(100);
+    expect(downloadProgress.length).toBeGreaterThan(0);
+    expect(downloadProgress.every((value) => value >= 0 && value <= 49)).toBe(true);
+    expect(downloadProgress.at(-1)).toBe(49);
+    // FakeRunner reports 50% remux progress, which maps to 50 + 50/2 = 75.
+    expect(remuxProgress).toEqual([75]);
+    expect(remuxProgress.every((value) => value >= 50 && value <= 99)).toBe(true);
+    queue.cancelAll();
+  });
+
+  it('builds the download URI from the job start when no playbackUri is supplied', async () => {
+    const runner = new FakeRunner();
+    runner.failRtsp = true;
+    const downloader = new FakeDownloader();
+    const queue = queueWith(runner, { downloader });
+
+    const created = queue.create({
+      channel: 1,
+      start: '1970-05-11T00:00:00Z',
+      end: '1970-05-11T01:00:00Z',
+    });
+
+    const done = await waitFor(queue, created.id, 'succeeded');
+    expect(done.bytes).toBe(MP4.length);
+    expect(downloader.calls).toHaveLength(1);
+    // Without name/size the builder falls back to starttime=job.start on the
+    // plain tracks path (device honoring this is verified in the P36-06 gate).
+    expect(downloader.calls[0]?.playbackUri).toContain('/Streaming/tracks/101/');
+    expect(downloader.calls[0]?.playbackUri).toContain('starttime=19700511T000000Z');
+    expect(downloader.calls[0]?.playbackUri).toContain('endtime=19700511T010000Z');
+    expect(downloader.calls[0]?.playbackUri).not.toContain('name=');
+    expect(downloader.calls[0]?.playbackUri).not.toContain('size=');
+    expect(downloader.calls[0]?.expectedBytes).toBeUndefined();
+    expect(runner.calls).toHaveLength(1);
+    expect(runner.calls[0]?.input).toBe('file');
+    queue.cancelAll();
+  });
+
+  it('cancels a job while its segment is still downloading', async () => {
+    const runner = new FakeRunner();
+    const downloader = new FakeDownloader();
+    downloader.pending = true;
+    const queue = queueWith(runner, { downloader });
+
+    const created = queue.create({
+      channel: 1,
+      start: '1970-06-03T01:53:29Z',
+      end: '1970-06-03T02:23:28Z',
+      playbackUri:
+        'rtsp://192.0.2.10/Streaming/tracks/101/?starttime=19700603T015329Z&endtime=19700603T022328Z&name=00000000020000000&size=816918136',
+    });
+    await waitFor(queue, created.id, 'running');
+    await queue.cancelCurrent();
+
+    expect(queue.get(created.id).status).toBe('canceled');
+    expect(downloader.calls).toHaveLength(1);
+    expect(runner.calls).toHaveLength(0);
+    await expect(stat(join(dir, `${created.id}.mp4.imkh`))).rejects.toThrow();
+    queue.cancelAll();
+  });
+
+  it('fails without remuxing when the download fails mid-write, and removes the partial file', async () => {
+    const runner = new FakeRunner();
+    const downloader = new FakeDownloader();
+    downloader.failPartial = true;
+    const queue = queueWith(runner, { downloader });
+
+    const created = queue.create({
+      channel: 1,
+      start: '1970-05-11T00:00:00Z',
+      end: '1970-05-11T01:00:00Z',
+    });
+
+    const failed = await waitFor(queue, created.id, 'failed');
+    expect(failed.error).toContain('download failed');
+    expect(failed.error).toContain('rtsp://***@');
+    expect(failed.error).not.toContain(TEST_CONFIG.NVR_PASS);
+    expect(downloader.calls).toHaveLength(1);
+    expect(runner.calls).toHaveLength(0);
+    await expect(stat(join(dir, `${created.id}.mp4.imkh`))).rejects.toThrow();
+    queue.cancelAll();
+  });
+
+  it('cancels during remux and removes the downloaded segment', async () => {
+    const runner = new FakeRunner();
+    runner.mode = 'pending';
+    const downloader = new FakeDownloader();
+    const queue = queueWith(runner, { downloader });
+
+    const created = queue.create({
+      channel: 1,
+      start: '1970-05-11T00:00:00Z',
+      end: '1970-05-11T01:00:00Z',
+    });
+    const deadline = Date.now() + 3_000;
+    while (runner.calls.length === 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(runner.calls).toHaveLength(1);
+    expect(runner.calls[0]?.input).toBe('file');
+    expect(downloader.calls).toHaveLength(1);
+
+    await queue.cancelCurrent();
+
+    expect(queue.get(created.id).status).toBe('canceled');
+    expect(runner.active).toBe(0);
+    await expect(stat(join(dir, `${created.id}.mp4.imkh`))).rejects.toThrow();
+    queue.cancelAll();
+  });
+
+  it('gates the run in beforeRun, and honors cancellation thrown from it', async () => {
     const runner = new FakeRunner();
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {
@@ -277,7 +416,44 @@ describe('ExportQueue', () => {
     cancelQueue.cancelAll();
   });
 
-  it('does not fall back to the download when the RTSP output exceeds the size cap', async () => {
+  it('cancels when cancelCurrent aborts during a resolving beforeRun gate', async () => {
+    const runner = new FakeRunner();
+    const downloader = new FakeDownloader();
+    let release!: () => void;
+    let entered = false;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const queue = queueWith(runner, {
+      downloader,
+      beforeRun: async () => {
+        entered = true;
+        await gate;
+      },
+    });
+
+    const created = queue.create({
+      channel: 1,
+      start: '1970-06-03T01:53:29Z',
+      end: '1970-06-03T02:23:28Z',
+    });
+    const deadline = Date.now() + 3_000;
+    while (!entered && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(entered).toBe(true);
+
+    const canceling = queue.cancelCurrent();
+    release();
+    await canceling;
+
+    expect(queue.get(created.id).status).toBe('canceled');
+    expect(downloader.calls).toHaveLength(0);
+    expect(runner.calls).toHaveLength(0);
+    queue.cancelAll();
+  });
+
+  it('rejects a download above the size cap before remuxing', async () => {
     const runner = new FakeRunner();
     const downloader = new FakeDownloader();
     const queue = queueWith(runner, { downloader, maxBytes: 10 });
@@ -292,9 +468,9 @@ describe('ExportQueue', () => {
 
     const failed = await waitFor(queue, created.id, 'failed');
     expect(failed.error).toContain('GB limit');
-    expect(downloader.calls).toHaveLength(0);
-    expect(runner.calls).toHaveLength(1);
-    expect(runner.calls[0]?.input).toBe('rtsp');
+    expect(downloader.calls).toHaveLength(1);
+    expect(runner.calls).toHaveLength(0);
+    await expect(stat(join(dir, `${created.id}.mp4.imkh`))).rejects.toThrow();
     queue.cancelAll();
   });
 
@@ -308,6 +484,129 @@ describe('ExportQueue', () => {
         playbackUri: 'rtsp://evil.example/Streaming/tracks/101/',
       }),
     ).toThrow(ExportRequestError);
+    queue.cancelAll();
+  });
+
+  it('rejects a mid-segment start when a segment playbackUri is supplied', () => {
+    const runner = new FakeRunner();
+    const downloader = new FakeDownloader();
+    const queue = queueWith(runner, { downloader });
+
+    let thrown: unknown;
+    try {
+      queue.create({
+        channel: 1,
+        // Segment starts at 01:53:29Z; this start is mid-segment.
+        start: '1970-06-03T02:00:00Z',
+        end: '1970-06-03T02:23:28Z',
+        playbackUri:
+          'rtsp://192.0.2.10/Streaming/tracks/101/?starttime=19700603T015329Z&endtime=19700603T022328Z&name=00000000020000000&size=816918136',
+      });
+    } catch (error) {
+      thrown = error;
+    }
+
+    expect(thrown).toBeInstanceOf(ExportRequestError);
+    expect((thrown as ExportRequestError).code).toBe('invalid_request');
+    expect((thrown as Error).message).toBe(
+      'export must start at the beginning of the recording in playbackUri',
+    );
+    expect(queue.list()).toHaveLength(0);
+    expect(downloader.calls).toHaveLength(0);
+    expect(runner.calls).toHaveLength(0);
+    queue.cancelAll();
+  });
+
+  it('rejects a mid-segment start when the segment URI carries name/size but no starttime', () => {
+    const runner = new FakeRunner();
+    const downloader = new FakeDownloader();
+    const queue = queueWith(runner, { downloader });
+
+    let thrown: unknown;
+    try {
+      queue.create({
+        channel: 1,
+        // No starttime to verify against; the device would ignore the
+        // substituted starttime and deliver the segment head instead.
+        start: '1970-06-03T02:00:00Z',
+        end: '1970-06-03T02:23:28Z',
+        playbackUri:
+          'rtsp://192.0.2.10/Streaming/tracks/101/?name=00000000020000000&size=816918136',
+      });
+    } catch (error) {
+      thrown = error;
+    }
+
+    expect(thrown).toBeInstanceOf(ExportRequestError);
+    expect((thrown as ExportRequestError).code).toBe('invalid_request');
+    expect((thrown as Error).message).toBe(
+      'export must start at the beginning of the recording in playbackUri',
+    );
+    expect(queue.list()).toHaveLength(0);
+    expect(downloader.calls).toHaveLength(0);
+    expect(runner.calls).toHaveLength(0);
+    queue.cancelAll();
+  });
+
+  it('still rejects when name/size are present but starttime is missing, even at the segment start second', () => {
+    const runner = new FakeRunner();
+    const downloader = new FakeDownloader();
+    const queue = queueWith(runner, { downloader });
+
+    let thrown: unknown;
+    try {
+      queue.create({
+        channel: 1,
+        // The segment start second, but the URI has no starttime, so the
+        // guard has nothing to verify against and fails closed.
+        start: '1970-06-03T01:53:29Z',
+        end: '1970-06-03T02:23:28Z',
+        playbackUri:
+          'rtsp://192.0.2.10/Streaming/tracks/101/?name=00000000020000000&size=816918136',
+      });
+    } catch (error) {
+      thrown = error;
+    }
+
+    expect(thrown).toBeInstanceOf(ExportRequestError);
+    expect((thrown as ExportRequestError).code).toBe('invalid_request');
+    expect((thrown as Error).message).toBe(
+      'export must start at the beginning of the recording in playbackUri',
+    );
+    expect(queue.list()).toHaveLength(0);
+    expect(downloader.calls).toHaveLength(0);
+    expect(runner.calls).toHaveLength(0);
+    queue.cancelAll();
+  });
+
+  it('rejects a fractional-second start with a segment playbackUri', () => {
+    const runner = new FakeRunner();
+    const downloader = new FakeDownloader();
+    const queue = queueWith(runner, { downloader });
+
+    let thrown: unknown;
+    try {
+      queue.create({
+        channel: 1,
+        // deviceTime truncates this to the segment start second, which would
+        // otherwise pass while shifting the exported window by 500ms.
+        start: '1970-06-03T01:53:29.500Z',
+        end: '1970-06-03T02:23:28Z',
+        playbackUri:
+          'rtsp://192.0.2.10/Streaming/tracks/101/?starttime=19700603T015329Z&endtime=19700603T022328Z&name=00000000020000000&size=816918136',
+      });
+    } catch (error) {
+      thrown = error;
+    }
+
+    expect(thrown).toBeInstanceOf(ExportRequestError);
+    expect((thrown as ExportRequestError).code).toBe('invalid_request');
+    expect((thrown as Error).message).toBe(
+      'export must start at the beginning of the recording in playbackUri',
+    );
+    expect(queue.list()).toHaveLength(0);
+    expect(downloader.calls).toHaveLength(0);
+    expect(runner.calls).toHaveLength(0);
     queue.cancelAll();
   });
 
@@ -457,6 +756,7 @@ describe('export routes', () => {
     const queue = new ExportQueue({
       config: { ...TEST_CONFIG, EXPORT_DIR: dir },
       runner,
+      downloader: new FakeDownloader(),
       cleanupIntervalMs: 60 * 60_000,
     });
     const built = buildTestApp({ exportQueue: queue, authenticate: async () => true });
@@ -513,6 +813,7 @@ describe('export routes', () => {
     const queue = new ExportQueue({
       config: { ...TEST_CONFIG, EXPORT_DIR: dir },
       runner,
+      downloader: new FakeDownloader(),
       cleanupIntervalMs: 60 * 60_000,
     });
     queue.create({
@@ -546,6 +847,7 @@ describe('export routes', () => {
     const queue = new ExportQueue({
       config: { ...TEST_CONFIG, EXPORT_DIR: dir },
       runner: new FakeRunner(),
+      downloader: new FakeDownloader(),
       maxDurationSeconds: 60,
       cleanupIntervalMs: 60 * 60_000,
     });
