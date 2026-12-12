@@ -1,10 +1,16 @@
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import Fastify from 'fastify';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { DeviceConfig } from '../src/config.js';
 import { readDeviceConfig, writeDeviceConfig } from '../src/config-store.js';
-import { ConfigurationService } from '../src/setup/config-service.js';
+import { registerConfigRoutes } from '../src/routes/config.js';
+import {
+  ConfigurationAuthError,
+  ConfigurationService,
+  deviceFromInput,
+} from '../src/setup/config-service.js';
 import { buildTestApp, loginWithCsrf, TEST_CONFIG } from './helpers.js';
 
 const temporary: string[] = [];
@@ -19,7 +25,23 @@ const DEVICE: DeviceConfig = {
     rtspPort: 554,
   },
   thumbnails: { retentionDays: 1 },
+  bandwidth: { maxMbPerSecond: 18, backgroundPercent: 70 },
 };
+
+/**
+ * Route-level harness with a stubbed service and a fake live policy, so the
+ * bandwidth route's save/mutate/400/500 behaviour can be asserted directly
+ * (the full-app harness cannot reach the policy object).
+ */
+async function makeBandwidthRouteApp(
+  saveBandwidth: (max: number, pct: number) => Promise<unknown>,
+) {
+  const bandwidthPolicy = { maxMbPerSecond: 18, backgroundPercent: 70 };
+  const service = { saveBandwidth } as unknown as ConfigurationService;
+  const app = Fastify();
+  registerConfigRoutes(app, { base: TEST_CONFIG, service, bandwidthPolicy });
+  return { app, bandwidthPolicy };
+}
 
 async function makeApp() {
   const dir = await mkdtemp(join(tmpdir(), 'hikvision-dashboard-config-route-'));
@@ -157,6 +179,169 @@ describe('configuration routes', () => {
 
     expect(response.statusCode).toBe(400);
     await app.close();
+  });
+
+  it('saves the bandwidth settings in place without restarting the API', async () => {
+    const { app, configPath, state } = await makeApp();
+    const ticket = await loginWithCsrf(app);
+    const response = await app.inject({
+      method: 'PUT',
+      url: '/api/config/bandwidth',
+      cookies: { sid: ticket.sid, _csrf: ticket.csrfCookie },
+      headers: { 'x-csrf-token': ticket.csrfToken },
+      payload: { maxMbPerSecond: 9.5, backgroundPercent: 40 },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({ maxMbPerSecond: 9.5, backgroundPercent: 40 });
+    expect(state.restarts).toBe(0);
+    const stored = await readDeviceConfig(configPath);
+    expect(stored.status).toBe('ok');
+    if (stored.status === 'ok') {
+      expect(stored.config.bandwidth).toEqual({ maxMbPerSecond: 9.5, backgroundPercent: 40 });
+      expect(stored.config.nvr.host).toBe(DEVICE.nvr.host);
+      expect(stored.config.thumbnails).toEqual(DEVICE.thumbnails);
+    }
+    await app.close();
+  });
+
+  it('persists bandwidth and mutates the live policy on success', async () => {
+    const saveBandwidth = vi.fn(async (maxMbPerSecond: number, backgroundPercent: number) => ({
+      ...DEVICE,
+      bandwidth: { maxMbPerSecond, backgroundPercent },
+    }));
+    const { app, bandwidthPolicy } = await makeBandwidthRouteApp(saveBandwidth);
+
+    const response = await app.inject({
+      method: 'PUT',
+      url: '/api/config/bandwidth',
+      payload: { maxMbPerSecond: 9.5, backgroundPercent: 40 },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({ maxMbPerSecond: 9.5, backgroundPercent: 40 });
+    expect(saveBandwidth).toHaveBeenCalledWith(9.5, 40);
+    expect(bandwidthPolicy).toEqual({ maxMbPerSecond: 9.5, backgroundPercent: 40 });
+    await app.close();
+  });
+
+  it('rejects bandwidth settings outside the allowed range', async () => {
+    const cases: Array<{ payload: Record<string, number>; field: string }> = [
+      { payload: { maxMbPerSecond: 18, backgroundPercent: 0 }, field: 'backgroundPercent' },
+      { payload: { maxMbPerSecond: 18, backgroundPercent: 101 }, field: 'backgroundPercent' },
+      { payload: { maxMbPerSecond: 18, backgroundPercent: 40.5 }, field: 'backgroundPercent' },
+      { payload: { maxMbPerSecond: 0, backgroundPercent: 40 }, field: 'maxMbPerSecond' },
+      { payload: { maxMbPerSecond: 101, backgroundPercent: 40 }, field: 'maxMbPerSecond' },
+    ];
+
+    for (const { payload, field } of cases) {
+      const saveBandwidth = vi.fn(async () => DEVICE);
+      const { app, bandwidthPolicy } = await makeBandwidthRouteApp(saveBandwidth);
+      const response = await app.inject({
+        method: 'PUT',
+        url: '/api/config/bandwidth',
+        payload,
+      });
+
+      expect(response.statusCode, `${field}=${payload[field]}`).toBe(400);
+      const body = response.json() as {
+        error: string;
+        fields: Array<{ path: string }>;
+      };
+      expect(body.error).toBe('invalid_request');
+      expect(body.fields.map((entry) => entry.path)).toContain(field);
+      expect(saveBandwidth).not.toHaveBeenCalled();
+      expect(bandwidthPolicy).toEqual({ maxMbPerSecond: 18, backgroundPercent: 70 });
+      await app.close();
+    }
+  });
+
+  it('reports a save failure and leaves the live policy unchanged', async () => {
+    const saveBandwidth = vi.fn(async () => {
+      throw new Error('disk full');
+    });
+    const { app, bandwidthPolicy } = await makeBandwidthRouteApp(saveBandwidth);
+
+    const response = await app.inject({
+      method: 'PUT',
+      url: '/api/config/bandwidth',
+      payload: { maxMbPerSecond: 9.5, backgroundPercent: 40 },
+    });
+
+    expect(response.statusCode).toBe(500);
+    expect(response.json()).toEqual({
+      error: 'config_save_failed',
+      message: 'Could not save the setting on /data. Check the volume permissions.',
+    });
+    expect(saveBandwidth).toHaveBeenCalledWith(9.5, 40);
+    expect(bandwidthPolicy).toEqual({ maxMbPerSecond: 18, backgroundPercent: 70 });
+    await app.close();
+  });
+
+  it('saveBandwidth persists in place without authenticating or restarting', async () => {
+    const { configPath } = await makeApp();
+    const authenticate = vi.fn(async () => false);
+    const restart = vi.fn();
+    const service = new ConfigurationService({
+      base: { ...TEST_CONFIG, CONFIG_PATH: configPath },
+      configPath,
+      authenticate,
+      restart,
+      clearStreams: async () => undefined,
+    });
+
+    const saved = await service.saveBandwidth(9, 40);
+    expect(saved.bandwidth).toEqual({ maxMbPerSecond: 9, backgroundPercent: 40 });
+    expect(authenticate).not.toHaveBeenCalled();
+    expect(restart).not.toHaveBeenCalled();
+
+    const stored = await readDeviceConfig(configPath);
+    expect(stored.status).toBe('ok');
+    if (stored.status === 'ok') {
+      expect(stored.config.bandwidth).toEqual({ maxMbPerSecond: 9, backgroundPercent: 40 });
+      expect(stored.config.nvr.host).toBe(DEVICE.nvr.host);
+      expect(stored.config.thumbnails).toEqual(DEVICE.thumbnails);
+    }
+  });
+
+  it('saveBandwidth rejects when no valid config is stored', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'hikvision-dashboard-bandwidth-'));
+    temporary.push(dir);
+    const configPath = join(dir, 'config.json');
+    const service = new ConfigurationService({
+      base: TEST_CONFIG,
+      configPath,
+      authenticate: async () => true,
+      restart: () => undefined,
+      clearStreams: async () => undefined,
+    });
+    await expect(service.saveBandwidth(9, 40)).rejects.toBeInstanceOf(ConfigurationAuthError);
+  });
+
+  it('keeps the stored bandwidth across a connection change', async () => {
+    const existing: DeviceConfig = {
+      ...DEVICE,
+      bandwidth: { maxMbPerSecond: 7, backgroundPercent: 25 },
+    };
+    const changed = deviceFromInput(
+      { host: '198.51.100.7', user: 'admin', httpPort: 80, rtspPort: 554 },
+      TEST_CONFIG,
+      existing,
+    );
+    expect(changed.bandwidth).toEqual({ maxMbPerSecond: 7, backgroundPercent: 25 });
+    expect(changed.nvr.host).toBe('198.51.100.7');
+
+    const fresh = deviceFromInput(
+      {
+        host: '198.51.100.7',
+        user: 'admin',
+        password: 'new-password',
+        httpPort: 80,
+        rtspPort: 554,
+      },
+      TEST_CONFIG,
+    );
+    expect(fresh.bandwidth).toEqual({ maxMbPerSecond: 18, backgroundPercent: 70 });
   });
 
   it('tests a candidate connection without saving', async () => {

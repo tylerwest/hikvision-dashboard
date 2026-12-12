@@ -8,7 +8,7 @@
 #
 # There is no Compose file and no sidecar container in this path.
 
-FROM node:26-bookworm-slim AS build
+FROM node:26-trixie-slim AS build
 # Node 26 no longer bundles corepack, so install the pinned pnpm directly.
 RUN npm install -g pnpm@12.3.4
 WORKDIR /app
@@ -29,7 +29,7 @@ RUN pnpm --filter api build \
 # version and digest do not drift.
 FROM alexxit/go2rtc:1.10.0@sha256:1908d097d1747e52abc5d17b337869d8bc7c3929938b7d26606550b23287752f AS go2rtc
 
-FROM node:26-bookworm-slim AS runtime
+FROM node:26-trixie-slim AS runtime
 # s6-overlay v3 supplies PID 1, supervision, restart, logging, and an orderly
 # stop. The version and both layer digests are pinned so the process layer
 # cannot drift independently of the image.
@@ -67,6 +67,7 @@ ENV NODE_ENV=production \
     THUMBNAIL_DIR=/data/thumbnails \
     AUDIT_LOG_PATH=/data/audit.jsonl \
     CONFIG_PATH=/data/config.json \
+    LOG_DIR=/data/logs \
     GO2RTC_CONFIG=/data/go2rtc.yaml \
     FFMPEG_PATH=/usr/bin/ffmpeg \
     FFPROBE_PATH=/usr/bin/ffprobe \

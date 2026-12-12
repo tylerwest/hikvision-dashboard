@@ -1,7 +1,8 @@
 import type { Transport } from '../lib/streams';
 
 export interface PlaybackHandle {
-  stop(): void;
+  /** Stops the transport; resolves once teardown has settled, when asynchronous. */
+  stop(): void | Promise<void>;
 }
 
 export interface PlaybackStartInput {

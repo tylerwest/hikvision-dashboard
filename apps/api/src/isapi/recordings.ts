@@ -24,6 +24,8 @@ export interface RecordingItem {
   size: number | null;
   /** Archive metadata descriptor, used to label the event source. */
   metadata: string | null;
+  /** True when the segment is known corrupt; absent when never checked. */
+  corrupt?: boolean;
 }
 
 export interface RecordingDaysResult {
@@ -48,6 +50,8 @@ export interface RecordingsServiceOptions {
   now?: () => number;
   /** Days added on each side of an explicit search window. */
   clockWindowDays?: number;
+  /** Marks search items whose segment is known corrupt, when wired. */
+  corruptChecker?: (segment: { channel: number; start: string }) => Promise<boolean>;
 }
 
 const DEFAULT_TTL_MS = 30_000;
@@ -62,6 +66,7 @@ export class RecordingsService {
   private readonly ttlMs: number;
   private readonly now: () => number;
   private readonly clockWindowDays: number;
+  private readonly corruptChecker: RecordingsServiceOptions['corruptChecker'];
   private readonly cache = new Map<string, { expiresAt: number; value: unknown }>();
 
   constructor(options: RecordingsServiceOptions) {
@@ -69,6 +74,7 @@ export class RecordingsService {
     this.ttlMs = options.ttlMs ?? DEFAULT_TTL_MS;
     this.now = options.now ?? Date.now;
     this.clockWindowDays = options.clockWindowDays ?? 1;
+    this.corruptChecker = options.corruptChecker;
   }
 
   async days(channel: number, year: number, month: number): Promise<RecordingDaysResult> {
@@ -123,6 +129,18 @@ export class RecordingsService {
     }
 
     items.sort((left, right) => Date.parse(left.start) - Date.parse(right.start));
+    if (this.corruptChecker) {
+      const checker = this.corruptChecker;
+      await Promise.all(
+        items.map(async (item) => {
+          try {
+            item.corrupt = await checker({ channel: item.channel, start: item.start });
+          } catch {
+            return;
+          }
+        }),
+      );
+    }
     const value: RecordingSearchResult = { items, window };
     this.write(key, value);
     return value;

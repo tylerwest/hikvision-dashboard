@@ -11,6 +11,7 @@ export interface PublicDeviceConfig {
     hasPassword: true;
   };
   thumbnails: { retentionDays: number };
+  bandwidth?: { maxMbPerSecond: number; backgroundPercent: number };
   updatedAt?: string;
 }
 
@@ -54,6 +55,29 @@ export function saveConfiguration(
   });
 }
 
+export interface RebootResult {
+  ok: true;
+  rebooting: true;
+  /** True when the API confirmed the device accepted the restart. */
+  confirmed: boolean;
+  /** True when the connection dropped before confirmation arrived. */
+  connectionDropped?: boolean;
+}
+
+/**
+ * Ask the device to restart. Confirmed means the device acknowledged;
+ * unconfirmed with `connectionDropped` means the request landed but the
+ * acknowledgement was lost as the device went down. A 502 `reboot_failed`
+ * response rejects instead.
+ */
+export function rebootDevice(csrfToken: string): Promise<RebootResult> {
+  return apiFetch('/api/system/reboot', {
+    method: 'POST',
+    body: JSON.stringify({}),
+    csrfToken,
+  });
+}
+
 /** Save the preview retention window; older previews are pruned right away. */
 export function saveThumbnailRetention(
   retentionDays: number,
@@ -62,6 +86,19 @@ export function saveThumbnailRetention(
   return apiFetch('/api/config/thumbnails', {
     method: 'PUT',
     body: JSON.stringify({ retentionDays }),
+    csrfToken,
+  });
+}
+
+/** Save the NVR download cap shared by preview downloads. */
+export function saveBandwidth(
+  maxMbPerSecond: number,
+  backgroundPercent: number,
+  csrfToken: string,
+): Promise<{ maxMbPerSecond: number; backgroundPercent: number }> {
+  return apiFetch('/api/config/bandwidth', {
+    method: 'PUT',
+    body: JSON.stringify({ maxMbPerSecond, backgroundPercent }),
     csrfToken,
   });
 }

@@ -3,4 +3,8 @@
 set -eu
 
 mkdir -p /data/exports
-mkdir -p /var/log/s6/go2rtc /var/log/s6/api /var/log/s6/web
+# Service logs live on the data volume so they survive container recreates;
+# recreating the container is the first troubleshooting step and must not
+# destroy the evidence.
+LOG_DIR="${LOG_DIR:-/data/logs}"
+mkdir -p "$LOG_DIR/go2rtc" "$LOG_DIR/api" "$LOG_DIR/web"

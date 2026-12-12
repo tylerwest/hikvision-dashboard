@@ -1,6 +1,7 @@
 import type { FastifyInstance } from 'fastify';
-import type { AuditStore } from '../audit/store.js';
+import { type AuditStore, auditErrorFields } from '../audit/store.js';
 import { ENDPOINTS } from '../isapi/endpoints.js';
+import { IsapiNetworkError, IsapiTimeoutError } from '../isapi/errors.js';
 import { asRecord, booleanValue, child, textValue } from '../isapi/xml.js';
 import { probeNtp, validateNtpServerInput, type NtpProbeResult } from '../lib/ntp.js';
 import type { SystemService } from '../lib/system.js';
@@ -95,6 +96,61 @@ export function registerSystemWriteRoutes(app: FastifyInstance, deps: SystemWrit
       }
       throw error;
     }
+  });
+
+  app.post('/api/system/reboot', async (request, reply) => {
+    const session = requireAdmin(request, reply);
+    if (!session) return reply;
+
+    // One-shot action, not a document write: there is no read-back because
+    // the device goes away. Three honest outcomes:
+    // - confirmed: the PUT was answered; the restart was accepted.
+    // - unconfirmed: the request was dispatched (or timed out) and then
+    //   the connection dropped — the expected shape of a restart taking
+    //   effect, but never claimed as audited success.
+    // - failure: nothing was dispatched (pre-dispatch network failure), or
+    //   the device answered with a refusal.
+    try {
+      await deps.client.put(ENDPOINTS.reboot, '');
+    } catch (error) {
+      if (!isUnconfirmedRebootError(error)) {
+        await deps.audit.record({
+          userName: session.userName,
+          action: 'system.reboot',
+          target: ENDPOINTS.reboot,
+          result: 'failure',
+          ...auditErrorFields(error),
+        });
+        return reply.code(502).send({
+          error: 'reboot_failed',
+          rebooting: false,
+          confirmed: false,
+        });
+      }
+      await deps.audit.record({
+        userName: session.userName,
+        action: 'system.reboot',
+        target: ENDPOINTS.reboot,
+        result: 'failure',
+        ...auditErrorFields(error),
+        changes: [{ field: 'power', before: 'on', after: 'restarting-unconfirmed' }],
+      });
+      return reply.send({
+        ok: true,
+        rebooting: true,
+        confirmed: false,
+        connectionDropped: true,
+      });
+    }
+
+    await deps.audit.record({
+      userName: session.userName,
+      action: 'system.reboot',
+      target: ENDPOINTS.reboot,
+      result: 'success',
+      changes: [{ field: 'power', before: 'on', after: 'restarting' }],
+    });
+    return reply.send({ ok: true, rebooting: true, confirmed: true });
   });
 
   app.put('/api/system/network/upnp', async (request, reply) => {
@@ -232,6 +288,28 @@ async function writeUpnp(deps: SystemWriteDeps, userName: string, enabled: boole
       return booleanValue(child(root, 'enabled')) === enabled;
     },
   });
+}
+
+/**
+ * Whether a failed reboot PUT is unconfirmed (dispatched, then lost)
+ * rather than a proven failure. Timeouts are unconfirmed; network errors
+ * defer to the client's dispatch classification, falling back to the
+ * cause code on the wrapped error. Pre-dispatch failures (nothing sent)
+ * and every answered refusal are failures.
+ */
+function isUnconfirmedRebootError(error: unknown): boolean {
+  if (error instanceof IsapiTimeoutError) return true;
+  if (!(error instanceof IsapiNetworkError)) return false;
+  if (error.requestDispatched !== undefined) return error.requestDispatched;
+  const causeCode =
+    error.causeCode ??
+    ((error.cause as { code?: unknown } | undefined)?.code as string | undefined);
+  if (causeCode === 'ECONNREFUSED' || causeCode === 'ENOTFOUND' || causeCode === 'EAI_AGAIN') {
+    return false;
+  }
+  // No pre-dispatch evidence: a dropped connection at this point is the
+  // device going away mid-request, so unconfirmed — never audited success.
+  return true;
 }
 
 /** Offset in minutes east of UTC from an ISO local time like `...+07:00`. */

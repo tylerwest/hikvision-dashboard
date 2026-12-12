@@ -1,15 +1,22 @@
 import type { AppConfig } from '../config.js';
 import { deviceTime } from '../isapi/recordings.js';
-import type { Go2RtcClient, Go2RtcLogger } from './go2rtc.js';
+
+/** Minimum `endtime-starttime` window for recorded RTSP requests (see below). */
+const MIN_RTSP_WINDOW_MS = 300_000;
+
+export interface PlaybackLogger {
+  debug: (fields: object | string, message?: string) => void;
+}
 
 export interface PlaybackRequest {
   channel: number;
   start: string;
   end: string;
   /**
-   * Start of the recording the seek belongs to. This firmware ignores
-   * `starttime` when the search URI carries `name`/`size`, so the media bridge
-   * downloads from here and trims `start − segmentStart` before the browser.
+   * Start of the recording the seek belongs to. Only the ISAPI download
+   * fallback needs it: with `name`/`size` present the device ignores
+   * `starttime`, so downloads start at the segment start. RTSP playback
+   * seeks to `start` directly and ignores this field.
    */
   segmentStart?: string;
   /** Device playback URI from a search result; credentials are never accepted. */
@@ -22,18 +29,13 @@ export interface PlaybackSession {
   start: string;
   end: string;
   createdAt: string;
-  /**
-   * Same-origin MSE stream that remuxes the ISAPI download when recorded RTSP
-   * is rejected. The browser plays this directly; go2rtc registration is kept
-   * for firmware that supports RTSP playback.
-   */
+  /** Same-origin MSE stream that remuxes the recorded RTSP feed. */
   mediaPath: string;
 }
 
 export interface PlaybackServiceOptions {
-  go2rtc: Go2RtcClient;
   config: AppConfig;
-  logger?: Go2RtcLogger;
+  logger?: PlaybackLogger;
   now?: () => number;
   ttlMs?: number;
   /** Concurrent playback sessions. The product has one playback surface. */
@@ -42,7 +44,7 @@ export interface PlaybackServiceOptions {
 
 export class PlaybackError extends Error {
   constructor(
-    readonly code: 'invalid_request' | 'forbidden_source' | 'register_failed' | 'capacity_reached',
+    readonly code: 'invalid_request' | 'forbidden_source' | 'capacity_reached',
     message: string,
   ) {
     super(message);
@@ -51,14 +53,13 @@ export class PlaybackError extends Error {
 }
 
 /**
- * Registers short-lived go2rtc sources for recorded playback. Source URLs carry
- * NVR credentials and only ever exist inside go2rtc's configuration; they are
- * never returned by the API or written to logs.
+ * Tracks the short-lived recorded-playback sessions the `/media` bridge serves.
+ * The RTSP source is built on demand from config and never leaves the server, so
+ * playback does not depend on go2rtc (which only serves live view).
  */
 export class PlaybackService {
-  private readonly go2rtc: Go2RtcClient;
   private readonly config: AppConfig;
-  private readonly logger: Go2RtcLogger | undefined;
+  private readonly logger: PlaybackLogger | undefined;
   private readonly now: () => number;
   private readonly ttlMs: number;
   private readonly maxTiles: number;
@@ -67,7 +68,6 @@ export class PlaybackService {
   private readonly requests = new Map<string, PlaybackRequest>();
 
   constructor(options: PlaybackServiceOptions) {
-    this.go2rtc = options.go2rtc;
     this.config = options.config;
     this.logger = options.logger;
     this.now = options.now ?? Date.now;
@@ -82,14 +82,9 @@ export class PlaybackService {
       throw new PlaybackError('invalid_request', 'start and end must be a valid interval');
     }
     const segmentStart = segmentStartFor(request.segmentStart, startMs, endMs);
-
-    const source = playbackSourceFor(this.config, {
-      ...request,
-      ...(segmentStart ? { segmentStart } : {}),
-    });
     const stream = `pb_${request.channel}_${Math.floor(startMs / 1_000)}`;
 
-    await this.removeStale(request.channel, stream);
+    this.removeStale(request.channel, stream);
     this.pruneExpired();
     // Re-opening the same source (a page reload on the same segment) reuses the
     // deterministic stream name. Replace that session instead of counting it
@@ -101,14 +96,6 @@ export class PlaybackService {
       throw new PlaybackError(
         'capacity_reached',
         'Playback is already open. Stop it before starting another recording.',
-      );
-    }
-    try {
-      await this.go2rtc.registerStream(stream, source);
-    } catch (error) {
-      throw new PlaybackError(
-        'register_failed',
-        error instanceof Error ? error.message : 'go2rtc registration failed',
       );
     }
 
@@ -128,7 +115,7 @@ export class PlaybackService {
       ...(segmentStart ? { segmentStart } : {}),
       ...(request.playbackUri ? { playbackUri: request.playbackUri } : {}),
     });
-    this.logger?.debug({ stream, channel: request.channel }, 'playback source registered');
+    this.logger?.debug({ stream, channel: request.channel }, 'playback session opened');
     return session;
   }
 
@@ -141,12 +128,7 @@ export class PlaybackService {
     if (!isPlaybackStream(stream)) return;
     this.sessions.delete(stream);
     this.requests.delete(stream);
-    try {
-      await this.go2rtc.deleteStream(stream);
-    } catch {
-      // A missing source is already stopped; do not turn teardown into an error.
-    }
-    this.logger?.debug({ stream }, 'playback source removed');
+    this.logger?.debug({ stream }, 'playback session removed');
   }
 
   async stopAll(): Promise<void> {
@@ -164,22 +146,14 @@ export class PlaybackService {
     }
   }
 
-  private async removeStale(channel: number, keep: string): Promise<void> {
-    const cutoff = this.now() - this.ttlMs;
-    const existing = await this.go2rtc.listStreams().catch(() => ({}));
+  private removeStale(channel: number, keep: string): void {
     const pattern = new RegExp(`^pb_${channel}_\\d+$`);
-
-    for (const name of Object.keys(existing)) {
+    for (const name of [...this.sessions.keys()]) {
       if (!pattern.test(name) || name === keep) continue;
-      const session = this.sessions.get(name);
-      // Drop our own old source even when it is still inside its TTL: this
-      // firmware supports one playback session per channel.
+      // Drop another session on the same channel even when it is still inside
+      // its TTL: this firmware supports one playback session per channel.
       this.sessions.delete(name);
       this.requests.delete(name);
-      await this.go2rtc.deleteStream(name).catch(() => undefined);
-      if (session && Date.parse(session.createdAt) < cutoff) {
-        this.logger?.debug({ stream: name }, 'expired playback source removed');
-      }
     }
   }
 }
@@ -215,12 +189,13 @@ function segmentStartFor(
 }
 
 /**
- * Build the credential-bearing RTSP URL used by go2rtc/ffmpeg. If the device
- * supplied a playback URI, reuse its path and query (name/size are required by
- * this firmware) and only replace the time range.
+ * Build the credential-bearing RTSP URL used by ffmpeg. If the device
+ * supplied a playback URI, reuse its path and time range only: the search
+ * `name`/`size` parameters must not reach RTSP, where together they make the
+ * device answer `401` at `OPTIONS` (verified on the reference firmware).
  */
 export function playbackSourceFor(config: AppConfig, input: PlaybackSourceInput): string {
-  const target = buildPlaybackTarget(config, input);
+  const target = buildPlaybackTarget(config, input, false);
   const user = encodeURIComponent(config.NVR_USER);
   const pass = encodeURIComponent(config.NVR_PASS);
   return `rtsp://${user}:${pass}@${target.host}:${config.NVR_RTSP_PORT}${target.path}?${target.query.toString()}`;
@@ -231,7 +206,7 @@ export function playbackSourceFor(config: AppConfig, input: PlaybackSourceInput)
  * the `name`/`size` query parameters from the search result.
  */
 export function devicePlaybackUriFor(config: AppConfig, input: PlaybackSourceInput): string {
-  const target = buildPlaybackTarget(config, input);
+  const target = buildPlaybackTarget(config, input, true);
   return `rtsp://${target.host}:${config.NVR_RTSP_PORT}${target.path}?${target.query.toString()}`;
 }
 
@@ -266,6 +241,7 @@ export function validatePlaybackUri(config: AppConfig, value: string): string {
 function buildPlaybackTarget(
   config: AppConfig,
   input: PlaybackSourceInput,
+  forDownload: boolean,
 ): { host: string; path: string; query: URLSearchParams } {
   const startMs = Date.parse(input.start);
   const endMs = Date.parse(input.end);
@@ -287,23 +263,112 @@ function buildPlaybackTarget(
     if (parsed.protocol !== 'rtsp:' || normalizeHost(parsed.hostname) !== host) {
       throw new PlaybackError('forbidden_source', 'playbackUri must target the configured NVR');
     }
+    if (parsed.username || parsed.password) {
+      throw new PlaybackError('invalid_request', 'playbackUri must not contain credentials');
+    }
+    if (parsed.port && parsed.port !== String(config.NVR_RTSP_PORT)) {
+      throw new PlaybackError('forbidden_source', 'playbackUri must use the configured RTSP port');
+    }
     path = parsed.pathname;
     for (const [key, value] of parsed.searchParams) {
+      // `name`/`size` identify the segment file for downloads. On RTSP they
+      // make the device reject the session, so drop them there.
+      if (!forDownload && (key === 'name' || key === 'size')) continue;
       query.set(key, value);
     }
   }
 
-  // The device ignores `starttime` while `name`/`size` are present, so the
-  // download must be requested from the segment start; the media bridge trims
-  // to the seek offset. Without `segmentStart` this is the requested start.
-  query.set('starttime', deviceTime(Date.parse(input.segmentStart ?? input.start)));
-  query.set('endtime', deviceTime(endMs));
+  // Downloads ignore `starttime` while `name`/`size` are present, so a
+  // download must be requested from the segment start (`segmentStart`).
+  // RTSP honours the requested start directly and must never substitute
+  // the segment start — a seek would silently restart at the segment head.
+  query.set(
+    'starttime',
+    deviceTime(Date.parse(forDownload ? (input.segmentStart ?? input.start) : input.start)),
+  );
+  // The device does not answer tiny RTSP ranges: a 5 s window hangs with no
+  // packets until the client times out (verified live 2026-12-10, while a
+  // 185 s window answered in 4 s). RTSP consumers only read their first
+  // frame / first `-t` seconds anyway, and the device stops at the segment
+  // end regardless, so enforce a minimum window for RTSP only.
+  const rtspEndMs = forDownload ? endMs : Math.max(endMs, startMs + MIN_RTSP_WINDOW_MS);
+  query.set('endtime', deviceTime(rtspEndMs));
   return { host, path, query };
 }
 
 /** Remove credentials from URL-shaped text before logging or returning errors. */
 export function redactRtsp(value: string): string {
   return value.replace(/rtsp:\/\/[^@/\s]+@/gi, 'rtsp://***@');
+}
+
+/**
+ * The device allows exactly one recorded `/Streaming/tracks` session at a time;
+ * a second `DESCRIBE` answers `453 Not Enough Bandwidth` until the first session
+ * is gone. Live `/Streaming/Channels` is unaffected. Callers that preempt a
+ * recorded consumer must retry through this window instead of failing.
+ */
+export function isRecordedSlotBusy(message: string): boolean {
+  // Narrow on purpose: ffmpeg stderr also carries byte counters and generic
+  // HTTP failures, so a bare `453` substring — or a bare generic `4XX`
+  // rendering, which covers every 4xx verdict — would misclassify real
+  // errors as slot-busy and retry them for the whole slot window. Only the
+  // shapes a real slot rejection takes count: the reason phrase, the code
+  // next to bandwidth/DESCRIBE wording, or the exact generic rendering
+  // ffmpeg 7 gives a `453` (`Server returned 4XX Client Error, but not one
+  // of 40{0,1,3,4}`, verified live in the container log 2026-12-10).
+  return (
+    /not enough bandwidth/i.test(message) ||
+    /\b453\b[^\n]{0,40}(bandwidth|describe)/i.test(message) ||
+    /server returned 4xx client error, but not one of 40\{0,1,3,4\}/i.test(message)
+  );
+}
+
+/**
+ * Auth-shaped recorded-open failures. Retrying these for the slot window
+ * only delays an honest failure: the device rejected the credentials or
+ * the stream itself, and that does not change while the slot clears.
+ *
+ * A bare `\b401\b` anywhere is not enough: ffmpeg stderr echoes the RTSP
+ * URL (query values such as a standalone `size=401` parameter carry digit
+ * sequences that are not HTTP statuses) and prints exception lists like
+ * `but not one of 401, 403, 404`. Strip RTSP URLs first, then require
+ * auth wording or a `401` in an HTTP-status context.
+ */
+export function isRecordedAuthFailure(message: string): boolean {
+  const text = message.replace(/rtsp:\/\/[^\s'"]+/gi, 'rtsp://');
+  return (
+    /unauthorized|authorization failed|not authorized|authentication failed/i.test(text) ||
+    /server returned\s+401\b/i.test(text) ||
+    /\b401\s+unauthorized\b/i.test(text) ||
+    /\brtsp\s+401\b/i.test(text) ||
+    /\b(?:describe|options|setup|play|method|status(?:\s+code)?|http(?:\/1\.[01])?)\b[^\n]{0,40}\b401\b/i.test(
+      text,
+    )
+  );
+}
+
+/** RTSP connect/hang shapes a zombie-held slot produces before first frame. */
+export function isRecordedOpenHang(message: string): boolean {
+  return /rtsp timeout|\btimeout\b|timed out|connection refused|connection reset|ECONNREFUSED|ETIMEDOUT|ECONNRESET/i.test(
+    message,
+  );
+}
+
+/**
+ * Whether a pre-output recorded-open failure should be retried inside the
+ * slot window. Default is retry: a timeout-killed open often surfaces only
+ * as a downstream header error (`dimensions not set` / `Could not write
+ * header ... Invalid argument`, exit 234) with no timeout wording left in
+ * the retained stderr, and the device demonstrably answers a later attempt
+ * (verified live). Fail fast only on a positively classified auth failure.
+ * Callers must gate on pre-output state and the slot deadline, and spawn
+ * `error` events (ENOENT and friends) never reach this helper: the caller
+ * fails them immediately without a message-shape guess.
+ */
+export function isRecordedOpenRetryable(message: string): boolean {
+  if (isRecordedSlotBusy(message)) return true;
+  if (isRecordedAuthFailure(message)) return false;
+  return true;
 }
 
 export function isPlaybackStream(name: string): boolean {

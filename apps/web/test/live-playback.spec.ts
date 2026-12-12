@@ -5,12 +5,10 @@ import { expect, test, type APIRequestContext, type Page } from '@playwright/tes
 
 const run = promisify(execFile);
 
-const go2rtcUrl = (process.env.GO2RTC_PUBLIC_URL ?? 'http://127.0.0.1:1984').replace(/\/+$/, '');
-
-/** The playback bridge registers a source in go2rtc; without it, playback cannot start. */
-async function go2rtcReachable(request: APIRequestContext): Promise<boolean> {
+/** Playback media comes from the BFF's RTSP bridge, which needs a working API. */
+async function apiReachable(request: APIRequestContext): Promise<boolean> {
   try {
-    return (await request.get(`${go2rtcUrl}/api/streams`)).ok();
+    return (await request.get('/api/streams')).ok();
   } catch {
     return false;
   }
@@ -184,7 +182,7 @@ test.describe('Live playback and export', () => {
     request,
   }) => {
     requireLiveOrSkip(!credentialsMissing, 'NVR_USER and NVR_PASS are required for the live test');
-    requireLiveOrSkip(await go2rtcReachable(request), `go2rtc is not reachable at ${go2rtcUrl}`);
+    requireLiveOrSkip(await apiReachable(request), 'the API is not reachable');
     requireLiveOrSkip(
       await ffprobeAvailable(),
       `ffprobe is not available at ${ffprobePath}; set FFPROBE_PATH for the export check`,

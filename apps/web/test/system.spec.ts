@@ -89,7 +89,7 @@ const USERS_DOC = [{ id: 1, userName: 'admin', userLevel: 'Administrator', inher
 
 const TASKS_DOC = {
   name: 'Timeline previews',
-  state: 'live',
+  state: 'paused',
   active: null,
   queue: [{ channel: 1, segmentStart: '2026-12-09T09:00:00Z', segmentEnd: '2026-12-09T09:30:00Z' }],
   queueCount: 1,
@@ -106,8 +106,6 @@ const TASKS_DOC = {
     bytesRead: 1_048_576,
   },
   diagnosis: { stalled: false, reason: null, detail: null },
-  liveView: { active: true, channels: 1 },
-  playbackActive: false,
   held: false,
   retentionDays: 5,
   storageBytes: 2 * 1024 * 1024,
@@ -216,6 +214,16 @@ async function installSystemMocks(page: Page) {
       body: JSON.stringify(HEALTH_DOC),
     }),
   );
+  await page.route('**/api/system/throughput', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        networkRxBytesPerSecond: 12_500_000,
+        sampledAt: new Date().toISOString(),
+      }),
+    }),
+  );
   await page.route('**/api/channels', (route) =>
     route.fulfill({
       status: 200,
@@ -316,6 +324,7 @@ test.describe('Read-only system pages (mocked device)', () => {
     await expect(page.getByText('02:00:00:00:00:00')).toBeVisible();
     await expect(page.getByText('3%')).toBeVisible();
     await expect(page.getByText('131d 0h').first()).toBeVisible();
+    await expect(page.locator('footer').getByText('12.5 MB/s')).toBeVisible();
     await expect(page.locator('.warning-item')).toHaveCount(3);
     await expect(page.getByText('UPnP is enabled.')).toBeVisible();
     await expect(page.getByText('2 channels offline.')).toBeVisible();
@@ -422,11 +431,11 @@ test.describe('Read-only system pages (mocked device)', () => {
     await page.getByRole('link', { name: 'Tasks', exact: true }).click();
     await expect(page.getByRole('heading', { name: 'Scheduled tasks', level: 1 })).toBeVisible();
     await expect(page.getByRole('heading', { name: 'Timeline previews' })).toBeVisible();
-    await expect(page.getByText('Paused for live view')).toBeVisible();
-    await expect(page.getByText('Live view is open; previews resume when it stops.')).toBeVisible();
+    await expect(page.getByText('Paused for recording')).toBeVisible();
+    await expect(
+      page.getByText('Another recording task is running; previews resume after it.'),
+    ).toBeVisible();
     await expect(page.getByText('1 segment', { exact: true })).toBeVisible();
-    await expect(page.getByText('1 streaming')).toBeVisible();
-    await expect(page.getByText('Previews pause while someone is watching')).toBeVisible();
     await expect(page.getByText('2 MB', { exact: true })).toBeVisible();
     await expect(page.getByText('Kept for 5 days')).toBeVisible();
     await expect(page.getByText('Complete')).toBeVisible();
@@ -456,7 +465,7 @@ test.describe('Read-only system pages (mocked device)', () => {
     });
 
     await page.goto('/system/tasks');
-    await expect(page.getByText('Paused for live view')).toBeVisible();
+    await expect(page.getByText('Paused for recording')).toBeVisible();
 
     await page.getByRole('button', { name: 'Pause' }).click();
     await expect(page.getByText('Paused', { exact: true })).toBeVisible();
@@ -466,7 +475,7 @@ test.describe('Read-only system pages (mocked device)', () => {
     expect(paused).toBe(true);
 
     await page.getByRole('button', { name: 'Resume' }).click();
-    await expect(page.getByText('Paused for live view')).toBeVisible();
+    await expect(page.getByText('Paused for recording')).toBeVisible();
     expect(paused).toBe(false);
   });
 

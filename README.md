@@ -68,7 +68,8 @@ An [Unraid template](deploy/unraid/README.md) is included.
 - A Hikvision NVR reachable over HTTP and RTSP.
 - Ports `3001`, `1984`, and `8555` TCP/UDP, reachable by the browser.
 - A persistent `/data` volume. It holds the NVR password, session secret, audit
-  log, go2rtc config, and exports, so treat it as a secret and back it up.
+  log, service logs, go2rtc config, and exports, so treat it as a secret and
+  back it up.
 - No environment variables are required. Optional overrides are listed in the
   [deployment guide](deploy/unraid/README.md).
 

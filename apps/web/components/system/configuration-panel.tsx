@@ -1,17 +1,21 @@
 'use client';
 
 import { useQuery } from '@tanstack/react-query';
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { useSession } from '@/lib/query';
-import { ApiError } from '@/lib/api';
+import { ApiError, apiFetch } from '@/lib/api';
+import type { HealthDocument } from '@/lib/types';
 import {
   fetchConfiguration,
+  rebootDevice,
+  saveBandwidth,
   saveConfiguration,
   saveThumbnailRetention,
   testConfiguration,
   type ConfigurationDocument,
 } from '@/lib/config';
 import { waitForConfigured } from '@/lib/setup';
+import { formatThroughput } from '@/lib/system';
 
 interface FormState {
   host: string;
@@ -60,11 +64,56 @@ export function ConfigurationPanel() {
   const [retentionNotice, setRetentionNotice] = useState<string | null>(null);
   const [retentionError, setRetentionError] = useState<string | null>(null);
   const [retentionBusy, setRetentionBusy] = useState(false);
+  const [bandwidthMax, setBandwidthMax] = useState('18');
+  const [backgroundPercent, setBackgroundPercent] = useState('70');
+  const [bandwidthNotice, setBandwidthNotice] = useState<string | null>(null);
+  const [bandwidthError, setBandwidthError] = useState<string | null>(null);
+  const [bandwidthBusy, setBandwidthBusy] = useState(false);
+  const [confirmReboot, setConfirmReboot] = useState(false);
+  const [rebootNotice, setRebootNotice] = useState<string | null>(null);
+  const [rebootError, setRebootError] = useState<string | null>(null);
+  const [rebootBusy, setRebootBusy] = useState(false);
+  const rebootTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const rebootConfirmRef = useRef<HTMLButtonElement | null>(null);
+  const rebootBusyRef = useRef(false);
+  rebootBusyRef.current = rebootBusy;
+  const prevConfirmRebootRef = useRef(false);
+  const rebootPollTimerRef = useRef<number | undefined>(undefined);
+  const rebootAttemptRef = useRef(0);
+
+  // Reboot confirm: focus the confirm button on open, Escape cancels, and
+  // closing returns focus to the trigger that opened it.
+  useEffect(() => {
+    const wasOpen = prevConfirmRebootRef.current;
+    prevConfirmRebootRef.current = confirmReboot;
+    if (confirmReboot) {
+      rebootConfirmRef.current?.focus();
+      const onKeyDown = (event: KeyboardEvent) => {
+        if (event.key === 'Escape' && !rebootBusyRef.current) setConfirmReboot(false);
+      };
+      document.addEventListener('keydown', onKeyDown);
+      return () => document.removeEventListener('keydown', onKeyDown);
+    }
+    if (wasOpen) rebootTriggerRef.current?.focus();
+  }, [confirmReboot]);
+
+  // Stop waiting for the device when this panel goes away.
+  useEffect(() => {
+    return () => {
+      rebootAttemptRef.current += 1;
+      if (rebootPollTimerRef.current !== undefined) {
+        window.clearInterval(rebootPollTimerRef.current);
+        rebootPollTimerRef.current = undefined;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (configuration.data) {
       setForm(formFrom(configuration.data));
       setRetention(String(configuration.data.config.thumbnails.retentionDays));
+      setBandwidthMax(String(configuration.data.config.bandwidth?.maxMbPerSecond ?? 18));
+      setBackgroundPercent(String(configuration.data.config.bandwidth?.backgroundPercent ?? 70));
     }
   }, [configuration.data]);
 
@@ -178,6 +227,113 @@ export function ConfigurationPanel() {
       setRetentionError(errorText(caught));
     } finally {
       setRetentionBusy(false);
+    }
+  };
+
+  const bandwidthMaxValue = Number(bandwidthMax);
+  const backgroundPercentValue = Number(backgroundPercent);
+  const bandwidthValid =
+    Number.isFinite(bandwidthMaxValue) &&
+    bandwidthMaxValue >= 1 &&
+    bandwidthMaxValue <= 100 &&
+    Number.isInteger(bandwidthMaxValue * 2) &&
+    Number.isInteger(backgroundPercentValue) &&
+    backgroundPercentValue >= 1 &&
+    backgroundPercentValue <= 100;
+  const bandwidthValidationError =
+    'Enter a total between 1 and 100 MB/s in half steps and previews between 1% and 100%.';
+  const previewMbPerSecond = (bandwidthMaxValue * backgroundPercentValue) / 100;
+  const previewHint = bandwidthValid
+    ? `Previews use up to ${formatThroughput(previewMbPerSecond * 1_000_000)}.`
+    : null;
+
+  const saveBandwidthSettings = async () => {
+    if (!csrfToken) {
+      setBandwidthError('Your session has expired. Sign in again.');
+      return;
+    }
+    if (!bandwidthValid) {
+      setBandwidthError(bandwidthValidationError);
+      return;
+    }
+    setBandwidthBusy(true);
+    setBandwidthError(null);
+    setBandwidthNotice(null);
+    try {
+      const saved = await saveBandwidth(bandwidthMaxValue, backgroundPercentValue, csrfToken);
+      setBandwidthMax(String(saved.maxMbPerSecond));
+      setBackgroundPercent(String(saved.backgroundPercent));
+      setBandwidthNotice(
+        `Saved. Previews use up to ${formatThroughput(
+          (saved.maxMbPerSecond * saved.backgroundPercent * 1_000_000) / 100,
+        )}.`,
+      );
+      await configuration.refetch();
+    } catch (caught) {
+      setBandwidthError(errorText(caught));
+    } finally {
+      setBandwidthBusy(false);
+    }
+  };
+
+  const stopRebootPoll = () => {
+    if (rebootPollTimerRef.current !== undefined) {
+      window.clearInterval(rebootPollTimerRef.current);
+      rebootPollTimerRef.current = undefined;
+    }
+  };
+
+  // Unconfirmed restart: the request landed but the acknowledgement was
+  // lost. Poll health every 5 s for up to 3 minutes until the device is
+  // back, then settle to a neutral state.
+  const startRebootPoll = (attempt: number) => {
+    stopRebootPoll();
+    const deadline = Date.now() + 3 * 60_000;
+    rebootPollTimerRef.current = window.setInterval(() => {
+      void (async () => {
+        if (attempt !== rebootAttemptRef.current) return;
+        const health = await apiFetch<HealthDocument>('/api/health').catch(() => null);
+        const back = Boolean(health && health.device !== null && !health.degraded);
+        if (attempt !== rebootAttemptRef.current) return;
+        if (back) {
+          stopRebootPoll();
+          setRebootNotice('Device is back.');
+          return;
+        }
+        if (Date.now() >= deadline) {
+          stopRebootPoll();
+          setRebootNotice('The device has not come back yet.');
+        }
+      })();
+    }, 5_000);
+  };
+
+  const restartDevice = async () => {
+    if (!csrfToken) {
+      setRebootError('Your session has expired. Sign in again.');
+      return;
+    }
+    const attempt = ++rebootAttemptRef.current;
+    stopRebootPoll();
+    setRebootBusy(true);
+    setRebootError(null);
+    setRebootNotice(null);
+    try {
+      const result = await rebootDevice(csrfToken);
+      if (attempt !== rebootAttemptRef.current) return;
+      setConfirmReboot(false);
+      if (result.confirmed === false) {
+        setRebootNotice('Restart requested — waiting for the device to come back.');
+        startRebootPoll(attempt);
+      } else {
+        setRebootNotice('Device is restarting.');
+      }
+    } catch (caught) {
+      if (attempt !== rebootAttemptRef.current) return;
+      // Failure keeps the confirmation open so the operator can retry.
+      setRebootError(errorText(caught));
+    } finally {
+      if (attempt === rebootAttemptRef.current) setRebootBusy(false);
     }
   };
 
@@ -387,6 +543,144 @@ export function ConfigurationPanel() {
               onClick={() => setConfirmRetention(true)}
             >
               Save retention
+            </button>
+          </div>
+        )}
+      </section>
+
+      <section className="panel" aria-labelledby="bandwidth-settings">
+        <div className="panel-heading">
+          <div>
+            <h2 id="bandwidth-settings">Bandwidth</h2>
+            <p className="muted small">
+              Preview downloads run in the background. Cap them so live view and playback keep
+              headroom.
+            </p>
+          </div>
+        </div>
+
+        <div className="setup-grid">
+          <label className="field field-narrow">
+            <span>Total from NVR (MB/s)</span>
+            <input
+              type="number"
+              min={1}
+              max={100}
+              step={0.5}
+              inputMode="decimal"
+              value={bandwidthMax}
+              onChange={(event) => {
+                setBandwidthMax(event.target.value);
+                setBandwidthError(null);
+                setBandwidthNotice(null);
+              }}
+              disabled={bandwidthBusy}
+            />
+          </label>
+          <label className="field field-narrow">
+            <span>Background previews (%)</span>
+            <input
+              type="number"
+              min={1}
+              max={100}
+              step={1}
+              inputMode="numeric"
+              value={backgroundPercent}
+              onChange={(event) => {
+                setBackgroundPercent(event.target.value);
+                setBandwidthError(null);
+                setBandwidthNotice(null);
+              }}
+              disabled={bandwidthBusy}
+            />
+          </label>
+        </div>
+
+        {previewHint ? <p className="muted small">{previewHint}</p> : null}
+
+        {bandwidthError ? (
+          <p className="form-error" role="alert">
+            {bandwidthError}
+          </p>
+        ) : bandwidthNotice ? (
+          <p className="form-status" role="status">
+            {bandwidthNotice}
+          </p>
+        ) : !bandwidthValid ? (
+          <p className="form-error" role="alert">
+            {bandwidthValidationError}
+          </p>
+        ) : null}
+
+        <div className="setup-actions">
+          <button
+            className="button primary"
+            type="button"
+            disabled={!bandwidthValid || bandwidthBusy || !csrfToken}
+            onClick={() => void saveBandwidthSettings()}
+          >
+            {bandwidthBusy ? 'Saving…' : 'Save bandwidth'}
+          </button>
+        </div>
+      </section>
+
+      <section className="panel" aria-labelledby="device-settings">
+        <div className="panel-heading">
+          <div>
+            <h2 id="device-settings">Device</h2>
+            <p className="muted small">
+              Restart the NVR. Live view, playback, and previews pause while it restarts and resume
+              on their own when it is back.
+            </p>
+          </div>
+        </div>
+
+        {rebootError ? (
+          <p className="form-error" role="alert">
+            {rebootError}
+          </p>
+        ) : rebootNotice ? (
+          <p className="form-status" role="status">
+            {rebootNotice}
+          </p>
+        ) : null}
+
+        {confirmReboot ? (
+          <div className="confirm-panel" role="alertdialog" aria-labelledby="reboot-warning">
+            <p id="reboot-warning" className="small">
+              Restart the device now? Recording, live view, and playback stop until it has
+              restarted.
+            </p>
+            <div className="setup-actions">
+              <button
+                className="button subtle"
+                type="button"
+                onClick={() => setConfirmReboot(false)}
+                disabled={rebootBusy}
+              >
+                Cancel
+              </button>
+              <button
+                ref={rebootConfirmRef}
+                className="button primary"
+                type="button"
+                onClick={() => void restartDevice()}
+                disabled={rebootBusy}
+              >
+                {rebootBusy ? 'Restarting…' : 'Restart device now'}
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="setup-actions">
+            <button
+              ref={rebootTriggerRef}
+              className="button subtle"
+              type="button"
+              disabled={rebootBusy || !csrfToken}
+              onClick={() => setConfirmReboot(true)}
+            >
+              Restart device
             </button>
           </div>
         )}

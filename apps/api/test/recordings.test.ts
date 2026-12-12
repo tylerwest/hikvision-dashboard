@@ -11,13 +11,17 @@ import {
   searchBody,
   type RecordingClient,
 } from '../src/isapi/recordings.js';
+import type { ExportQueue } from '../src/jobs/export-queue.js';
 import {
   PlaybackError,
   PlaybackService,
+  devicePlaybackUriFor,
+  isRecordedAuthFailure,
+  isRecordedOpenRetryable,
+  isRecordedSlotBusy,
   playbackSourceFor,
   redactRtsp,
 } from '../src/lib/playback.js';
-import { Go2RtcClient } from '../src/lib/go2rtc.js';
 import { TEST_CONFIG, buildTestApp, login, loginWithCsrf } from './helpers.js';
 
 const JPEG = Buffer.concat([
@@ -220,6 +224,62 @@ describe('recording search contracts', () => {
     expect(client.posts).toHaveLength(MAX_SEARCH_RESULTS / 40);
   });
 
+  it('annotates items corrupt from the checker: true stays true, false stays false', async () => {
+    const second = {
+      ...ITEM_A,
+      uri: 'rtsp://192.0.2.10/Streaming/tracks/101/?starttime=19700512T010000Z&endtime=19700512T020000Z&name=2&size=3',
+      start: '1970-05-12T01:00:00Z',
+      end: '1970-05-12T02:00:00Z',
+    };
+    const client = new StubRecordingClient();
+    client.responses.push(searchDocument('OK', [ITEM_A, second]));
+    const corruptChecker = vi.fn(async ({ start }: { channel: number; start: string }) =>
+      start === ITEM_A.start ? true : false,
+    );
+    const service = new RecordingsService({ client, corruptChecker });
+
+    const result = await service.search(1, '1970-05-11T00:00:00Z', '1970-05-11T23:59:59Z');
+
+    expect(result.items[0]?.corrupt).toBe(true);
+    expect(result.items[1]?.corrupt).toBe(false);
+    expect(corruptChecker).toHaveBeenCalledWith({ channel: 1, start: ITEM_A.start });
+    expect(corruptChecker).toHaveBeenCalledWith({ channel: 1, start: second.start });
+  });
+
+  it('leaves corrupt absent for an item whose checker rejects and still annotates others', async () => {
+    const second = {
+      ...ITEM_A,
+      uri: 'rtsp://192.0.2.10/Streaming/tracks/101/?starttime=19700512T010000Z&endtime=19700512T020000Z&name=2&size=3',
+      start: '1970-05-12T01:00:00Z',
+      end: '1970-05-12T02:00:00Z',
+    };
+    const client = new StubRecordingClient();
+    client.responses.push(searchDocument('OK', [ITEM_A, second]));
+    const corruptChecker = vi.fn(async ({ start }: { channel: number; start: string }) => {
+      if (start === ITEM_A.start) throw new Error('checker failed');
+      return true;
+    });
+    const service = new RecordingsService({ client, corruptChecker });
+
+    const result = await service.search(1, '1970-05-11T00:00:00Z', '1970-05-11T23:59:59Z');
+
+    expect(result.items).toHaveLength(2);
+    expect(result.items[0]?.corrupt).toBeUndefined();
+    expect(result.items[0]).not.toHaveProperty('corrupt');
+    expect(result.items[1]?.corrupt).toBe(true);
+  });
+
+  it('leaves corrupt absent when no checker is wired', async () => {
+    const client = new StubRecordingClient();
+    client.responses.push(searchDocument('OK', [ITEM_A]));
+    const service = new RecordingsService({ client });
+
+    const result = await service.search(1, '1970-05-11T00:00:00Z', '1970-05-11T23:59:59Z');
+
+    expect(result.items[0]?.corrupt).toBeUndefined();
+    expect(result.items[0]).not.toHaveProperty('corrupt');
+  });
+
   it('returns typed parse failures for device error documents', () => {
     expect(() => parseDailyDistribution({ ResponseStatus: { statusCode: '4' } })).toThrow();
     expect(() => parseSearchResult({ ResponseStatus: { statusCode: '4' } }, 1)).toThrow();
@@ -232,37 +292,8 @@ describe('recording search contracts', () => {
   });
 });
 
-describe('playback source registration', () => {
-  function fakeGo2Rtc(initial: string[] = []): {
-    client: Go2RtcClient;
-    streams: Map<string, string>;
-  } {
-    const streams = new Map(initial.map((name) => [name, 'rtsp://old']));
-    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
-      const url = new URL(typeof input === 'string' ? input : input.toString());
-      const method = init?.method ?? 'GET';
-      if (url.pathname === '/api/streams' && method === 'GET') {
-        return new Response(
-          JSON.stringify(
-            Object.fromEntries([...streams.keys()].map((name) => [name, { producers: [] }])),
-          ),
-          { status: 200, headers: { 'content-type': 'application/json' } },
-        );
-      }
-      if (url.pathname === '/api/streams' && method === 'PUT') {
-        streams.set(url.searchParams.get('name')!, url.searchParams.get('src')!);
-        return new Response(null, { status: 200 });
-      }
-      if (url.pathname === '/api/streams' && method === 'DELETE') {
-        streams.delete(url.searchParams.get('src')!);
-        return new Response(null, { status: 200 });
-      }
-      return new Response(null, { status: 404 });
-    }) as typeof fetch;
-    return { client: new Go2RtcClient({ url: 'http://go2rtc:1984', fetchImpl }), streams };
-  }
-
-  it('injects credentials and preserves name/size from the device URI', () => {
+describe('playback session registration', () => {
+  it('injects credentials and drops name/size for RTSP; the download URI keeps them', () => {
     const source = playbackSourceFor(
       { ...TEST_CONFIG, NVR_USER: 'operator', NVR_PASS: 'p@ss word' },
       {
@@ -277,8 +308,74 @@ describe('playback source registration', () => {
     expect(source).toContain('/Streaming/tracks/101/');
     expect(source).toContain('starttime=19700511T234500Z');
     expect(source).toContain('endtime=19700512T002221Z');
-    expect(source).toContain('name=00000000020000000');
-    expect(source).toContain('size=1019216112');
+    // name+size together draw a 401 from recorded RTSP on this firmware.
+    expect(source).not.toContain('name=');
+    expect(source).not.toContain('size=');
+
+    const downloadUri = devicePlaybackUriFor(TEST_CONFIG, {
+      channel: 1,
+      start: '1970-05-11T23:45:00Z',
+      end: '1970-05-12T00:22:21Z',
+      playbackUri: ITEM_A.uri,
+    });
+    expect(downloadUri).toContain('name=00000000020000000');
+    expect(downloadUri).toContain('size=1019216112');
+    expect(downloadUri).not.toContain('@');
+  });
+
+  it('uses the requested start for RTSP but segmentStart for the download form', () => {
+    const input = {
+      channel: 1,
+      start: '1970-05-11T23:50:00Z',
+      end: '1970-05-12T00:22:21Z',
+      segmentStart: '1970-05-11T23:45:00Z',
+      playbackUri: ITEM_A.uri,
+    };
+
+    const source = playbackSourceFor(TEST_CONFIG, input);
+    // RTSP seeks to the requested start; substituting the segment start here
+    // would restart every seek at the segment head.
+    expect(source).toContain('starttime=19700511T235000Z');
+    expect(source).not.toContain('name=');
+    expect(source).not.toContain('size=');
+
+    const downloadUri = devicePlaybackUriFor(TEST_CONFIG, input);
+    expect(downloadUri).toContain('starttime=19700511T234500Z');
+    expect(downloadUri).toContain('name=00000000020000000');
+    expect(downloadUri).toContain('size=1019216112');
+  });
+
+  it('widens tiny RTSP windows below the device minimum, but leaves downloads exact', () => {
+    const input = {
+      channel: 1,
+      start: '1970-05-11T23:45:00Z',
+      end: '1970-05-11T23:45:05Z',
+      playbackUri: ITEM_A.uri,
+    };
+    // Verified live: the device never answers a 5 s RTSP range (hangs until
+    // the client times out), while a 185 s range answers in seconds.
+    expect(playbackSourceFor(TEST_CONFIG, input)).toContain('endtime=19700511T235000Z');
+    expect(devicePlaybackUriFor(TEST_CONFIG, input)).toContain('endtime=19700511T234505Z');
+  });
+
+  it('rejects playback URIs with credentials or a foreign RTSP port', () => {
+    const base = {
+      channel: 1,
+      start: '1970-05-11T23:45:00Z',
+      end: '1970-05-12T00:22:21Z',
+    };
+    expect(() =>
+      playbackSourceFor(TEST_CONFIG, {
+        ...base,
+        playbackUri: 'rtsp://admin:test-password@192.0.2.10/Streaming/tracks/101/',
+      }),
+    ).toThrow(/credentials/);
+    expect(() =>
+      playbackSourceFor(TEST_CONFIG, {
+        ...base,
+        playbackUri: 'rtsp://192.0.2.10:8554/Streaming/tracks/101/',
+      }),
+    ).toThrow(/port/);
   });
 
   it('rejects playback URIs for another host', () => {
@@ -292,40 +389,108 @@ describe('playback source registration', () => {
     ).toThrow(PlaybackError);
   });
 
+  it('recognizes the slot-busy shapes real ffmpeg versions print, and only those', () => {
+    // ffmpeg 7.1.6 on the reference device (verified in the container log):
+    expect(
+      isRecordedSlotBusy(
+        'Error opening input files: Server returned 4XX Client Error, but not one of 40{0,1,3,4}',
+      ),
+    ).toBe(true);
+    expect(isRecordedSlotBusy('method DESCRIBE failed: 453 Not Enough Bandwidth')).toBe(true);
+    expect(isRecordedSlotBusy('Server returned 453 Not Enough Bandwidth')).toBe(true);
+    // Not slot-busy: auth failures, bare counters, and lookalikes. A bare
+    // generic 4XX rendering covers every 4xx verdict, so it must not match
+    // without the exact `453` shape after it.
+    expect(isRecordedSlotBusy('Server returned 401 Unauthorized (authorization failed)')).toBe(
+      false,
+    );
+    expect(isRecordedSlotBusy('frame= 1453 fps= 25 time=00:00:58.12')).toBe(false);
+    expect(isRecordedSlotBusy('Connection refused')).toBe(false);
+    expect(isRecordedSlotBusy('Server returned 4XX Client Error')).toBe(false);
+    expect(
+      isRecordedSlotBusy('Server returned 4XX Client Error, but not one of 401, 403, 404'),
+    ).toBe(false);
+    expect(isRecordedSlotBusy('Server returned 404 Not Found')).toBe(false);
+    expect(isRecordedSlotBusy('Server returned 453 Service Unavailable')).toBe(false);
+    expect(isRecordedSlotBusy('453 DESCRIBE rejected by device')).toBe(true);
+  });
+
+  it('retries a timeout-killed open that surfaces only as a header error', () => {
+    // Live shape (2026-12-11): the device accepted TCP and sent nothing for
+    // the 30 s `-timeout`; retained stderr holds only the downstream mp4
+    // header failure — no timeout wording. The old `\b401\b` auth pattern
+    // also had to not trip on 401-like digits inside the echoed RTSP URL.
+    const timeoutKill = [
+      "Opening 'rtsp://admin:***@192.0.2.10:554/Streaming/tracks/101/?starttime=20261211T104401Z&endtime=20261211T154401Z' for reading",
+      '[mp4 @ 0x55f401abc2] dimensions not set',
+      '[out#0/mp4 @ 0x55f402def0] Could not write header (incorrect codec parameters ?): Invalid argument',
+    ].join('\n');
+    expect(isRecordedAuthFailure(timeoutKill)).toBe(false);
+    expect(isRecordedOpenRetryable(timeoutKill)).toBe(true);
+    // A standalone 401-valued URL parameter is not an HTTP status either.
+    expect(
+      isRecordedAuthFailure(
+        "Opening 'rtsp://192.0.2.10/Streaming/tracks/101/?size=401&name=0001' for reading",
+      ),
+    ).toBe(false);
+    // Hang-shaped and unknown pre-output shapes keep retrying by default.
+    expect(isRecordedOpenRetryable('[rtsp @ 0x123] rtsp timeout')).toBe(true);
+    expect(isRecordedOpenRetryable('Error opening input: device refused')).toBe(true);
+    expect(isRecordedOpenRetryable('')).toBe(true);
+  });
+
+  it('fails fast only on positively classified auth failures', () => {
+    expect(isRecordedAuthFailure('Server returned 401 Unauthorized')).toBe(true);
+    expect(isRecordedAuthFailure('RTSP 401')).toBe(true);
+    expect(isRecordedAuthFailure('method DESCRIBE failed: 401')).toBe(true);
+    expect(isRecordedOpenRetryable('Server returned 401 Unauthorized (authorization failed)')).toBe(
+      false,
+    );
+    expect(isRecordedOpenRetryable('[rtsp @ 0x123] RTSP 401; timed out')).toBe(false);
+    // The ffmpeg 453 rendering lists 401 as an exception; it stays slot-busy.
+    const slotBusy453 = 'Server returned 4XX Client Error, but not one of 401, 403, 404';
+    expect(isRecordedAuthFailure(slotBusy453)).toBe(false);
+    expect(isRecordedOpenRetryable(slotBusy453)).toBe(true);
+  });
+
   it('redacts RTSP credentials from messages', () => {
     expect(redactRtsp('rtsp://admin:test-password@192.0.2.10:554/x')).toBe(
       'rtsp://***@192.0.2.10:554/x',
     );
   });
 
-  it('registers a pb_ source, replaces an older channel source, and stops it', async () => {
-    const fake = fakeGo2Rtc(['pb_1_100', 'ch1_main']);
+  it('replaces an older session on the same channel and stops it', async () => {
     const service = new PlaybackService({
-      go2rtc: fake.client,
       config: TEST_CONFIG,
       now: () => 1_700_000_000_000,
     });
 
-    const session = await service.start({
+    const first = await service.start({
       channel: 1,
       start: '1970-05-11T23:44:22Z',
       end: '1970-05-12T00:22:21Z',
       playbackUri: ITEM_A.uri,
     });
+    expect(first.stream).toBe('pb_1_11317462');
 
-    expect(session.stream).toBe('pb_1_11317462');
-    expect(fake.streams.has(session.stream)).toBe(true);
-    expect(fake.streams.has('pb_1_100')).toBe(false);
-    expect(fake.streams.has('ch1_main')).toBe(true);
-    expect(fake.streams.get(session.stream)).toContain(TEST_CONFIG.NVR_PASS);
+    // A second seek on channel 1 replaces the first even though one playback
+    // slot is allowed: the old session is dropped before the capacity check.
+    const second = await service.start({
+      channel: 1,
+      start: '1970-05-11T23:50:00Z',
+      end: '1970-05-12T00:22:21Z',
+      playbackUri: ITEM_A.uri,
+    });
+    expect(second.stream).not.toBe(first.stream);
+    expect(service.requestFor(first.stream)).toBeNull();
+    expect(service.requestFor(second.stream)).not.toBeNull();
 
-    await service.stop(session.stream);
-    expect(fake.streams.has(session.stream)).toBe(false);
+    await service.stop(second.stream);
+    expect(service.requestFor(second.stream)).toBeNull();
   });
 
   it('reuses the same stream name when the same segment is opened again', async () => {
-    const fake = fakeGo2Rtc();
-    const service = new PlaybackService({ go2rtc: fake.client, config: TEST_CONFIG });
+    const service = new PlaybackService({ config: TEST_CONFIG });
 
     const request = {
       channel: 1,
@@ -338,13 +503,12 @@ describe('playback source registration', () => {
     const second = await service.start(request);
 
     expect(second.stream).toBe(first.stream);
-    expect(fake.streams.has(second.stream)).toBe(true);
+    expect(service.requestFor(second.stream)).not.toBeNull();
     await service.stopAll();
   });
 
-  it('allows one playback source at a time', async () => {
-    const fake = fakeGo2Rtc();
-    const service = new PlaybackService({ go2rtc: fake.client, config: TEST_CONFIG });
+  it('allows one playback session at a time', async () => {
+    const service = new PlaybackService({ config: TEST_CONFIG });
 
     await service.start({
       channel: 1,
@@ -397,9 +561,84 @@ describe('playback source registration', () => {
     await built.app.close();
   });
 
-  it('registers and stops a playback source through the API without leaking credentials', async () => {
-    const fake = fakeGo2Rtc();
-    const playback = new PlaybackService({ go2rtc: fake.client, config: TEST_CONFIG });
+  it('fails a snapshot honestly while playback holds the recorded slot, without cancelling previews', async () => {
+    const { ThumbnailIndexService } = await import('../src/jobs/thumbnail-index.js');
+    const cancelSpy = vi.spyOn(ThumbnailIndexService.prototype, 'cancel');
+    try {
+      const frameExtractor = { extract: vi.fn(async () => JPEG) };
+      const busyPlaybackMedia = {
+        open: vi.fn(async () => {
+          throw new Error('not used');
+        }),
+        cancelAll: vi.fn(),
+        isActive: () => true,
+        isBusy: () => true,
+        isStreaming: () => true,
+      };
+      const built = buildTestApp({
+        frameExtractor,
+        playbackMedia: busyPlaybackMedia,
+        authenticate: async () => true,
+      });
+      const { sid } = await login(built.app);
+      if (!sid) throw new Error('login failed');
+
+      const snapshot = await built.app.inject({
+        method: 'GET',
+        url: '/api/recordings/snapshot?channel=1&at=1970-05-11T23:44:22Z',
+        cookies: { sid },
+      });
+      expect(snapshot.statusCode).toBe(502);
+      expect(snapshot.json()).toEqual({ error: 'snapshot_unavailable' });
+      // Tier 2 never opens against tier 1, and the thumbnail pass (not the
+      // slot holder) is not cancelled for a snapshot that cannot run.
+      expect(frameExtractor.extract).not.toHaveBeenCalled();
+      expect(cancelSpy).not.toHaveBeenCalled();
+      await built.app.close();
+    } finally {
+      cancelSpy.mockRestore();
+    }
+  });
+
+  it('serves a snapshot while an export is running, without cancelling previews', async () => {
+    const { ThumbnailIndexService } = await import('../src/jobs/thumbnail-index.js');
+    const cancelSpy = vi.spyOn(ThumbnailIndexService.prototype, 'cancel');
+    try {
+      const frameExtractor = { extract: vi.fn(async () => JPEG) };
+      // IMKH exports do not hold the recorded slot: backgroundBusy is true
+      // (so the route skips the thumbnail cancel), but slotBusy stays false
+      // (so the extractor still runs).
+      const runningExportQueue = {
+        isRunning: () => true,
+        list: () => [],
+        cancelAll: vi.fn(),
+      } as unknown as ExportQueue;
+      const built = buildTestApp({
+        frameExtractor,
+        exportQueue: runningExportQueue,
+        authenticate: async () => true,
+      });
+      const { sid } = await login(built.app);
+      if (!sid) throw new Error('login failed');
+
+      const snapshot = await built.app.inject({
+        method: 'GET',
+        url: '/api/recordings/snapshot?channel=1&at=1970-05-11T23:44:22Z',
+        cookies: { sid },
+      });
+      expect(snapshot.statusCode).toBe(200);
+      expect(snapshot.headers['content-type']).toBe('image/jpeg');
+      expect(snapshot.rawPayload.subarray(0, 2)).toEqual(Buffer.from([0xff, 0xd8]));
+      expect(frameExtractor.extract).toHaveBeenCalledOnce();
+      expect(cancelSpy).not.toHaveBeenCalled();
+      await built.app.close();
+    } finally {
+      cancelSpy.mockRestore();
+    }
+  });
+
+  it('opens and stops a playback session through the API without leaking credentials', async () => {
+    const playback = new PlaybackService({ config: TEST_CONFIG });
     const built = buildTestApp({ playbackService: playback, authenticate: async () => true });
     const { sid, csrfCookie, csrfToken } = await loginWithCsrf(built.app);
 
@@ -426,7 +665,7 @@ describe('playback source registration', () => {
       headers: { 'x-csrf-token': csrfToken },
     });
     expect(stopped.statusCode).toBe(204);
-    expect(fake.streams.has('pb_1_11317462')).toBe(false);
+    expect(playback.requestFor('pb_1_11317462')).toBeNull();
     await built.app.close();
   });
 });

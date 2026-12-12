@@ -3,6 +3,8 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { useState, type ReactNode } from 'react';
 import { AuthRedirect } from './auth-redirect';
+import { ClientEventReporter } from './shell/client-event-reporter';
+import { ToastProvider } from './shell/toast-provider';
 
 export function Providers({ children }: { children: ReactNode }) {
   const [queryClient] = useState(
@@ -18,8 +20,11 @@ export function Providers({ children }: { children: ReactNode }) {
 
   return (
     <QueryClientProvider client={queryClient}>
-      <AuthRedirect />
-      {children}
+      <ToastProvider>
+        <AuthRedirect />
+        <ClientEventReporter />
+        {children}
+      </ToastProvider>
     </QueryClientProvider>
   );
 }

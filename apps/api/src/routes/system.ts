@@ -50,6 +50,14 @@ export function registerSystemRoutes(
     return reply.send(await system.users());
   });
 
+  app.get('/api/system/throughput', async (_request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    return reply.send({
+      networkRxBytesPerSecond: health.sampleThroughput(),
+      sampledAt: new Date().toISOString(),
+    });
+  });
+
   app.get('/api/warnings', async (_request, reply) => {
     const [healthResult, networkResult, timeResult] = await Promise.allSettled([
       health.get(),

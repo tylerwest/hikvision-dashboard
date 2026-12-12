@@ -31,13 +31,12 @@ export function registerPlaybackRoutes(
       return reply.send(session);
     } catch (error) {
       if (error instanceof PlaybackError) {
-        const status =
-          error.code === 'register_failed' ? 502 : error.code === 'capacity_reached' ? 409 : 400;
+        const status = error.code === 'capacity_reached' ? 409 : 400;
         request.log.warn({ code: error.code }, 'playback source rejected');
         return reply.code(status).send({ error: error.code });
       }
       request.log.warn({ reason: 'unexpected playback failure' }, 'playback source failed');
-      return reply.code(502).send({ error: 'register_failed' });
+      return reply.code(502).send({ error: 'playback_failed' });
     }
   });
 
@@ -46,15 +45,17 @@ export function registerPlaybackRoutes(
     if (!params.success) {
       return reply.code(400).send({ error: 'invalid_request' });
     }
+    // Stopping the session alone leaves its ffmpeg holding the recorded
+    // slot; stop the media session too and wait (bounded) for it to exit.
+    await media.stopActive?.();
     await playback.stop(params.data.stream);
     return reply.code(204).send();
   });
 
   /**
-   * Fragmented MP4 for MSE. This remuxes the ISAPI download of the session
-   * selected by `POST /api/playback`, which works on firmware that rejects
-   * recorded-playback RTSP. The stream carries no credentials and is bound to
-   * the authenticated session's lifetime.
+   * Fragmented MP4 for MSE. This remuxes the recorded RTSP stream of the
+   * session selected by `POST /api/playback`. The stream carries no
+   * credentials and is bound to the authenticated session's lifetime.
    */
   app.get('/api/playback/:stream/media', async (request, reply) => {
     const params = stopSchema.safeParse(request.params);
@@ -69,16 +70,25 @@ export function registerPlaybackRoutes(
 
     try {
       const opened = await media.open(source);
-      reply
-        .type('video/mp4')
-        .header('Cache-Control', 'private, no-store')
-        .header('X-Content-Type-Options', 'nosniff');
+      // Send headers now, before the first frame: acquiring the recorded
+      // slot can legitimately take over a minute while a killed
+      // predecessor's device session clears, and the browser/proxy must see
+      // an accepted stream waiting, not a request that looks dead (which
+      // Fastify's send(stream) otherwise reports as a 500 with no body).
+      reply.hijack();
+      reply.raw.writeHead(200, {
+        'Content-Type': 'video/mp4',
+        'Cache-Control': 'private, no-store',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      reply.raw.flushHeaders();
       reply.raw.on('close', opened.stop);
       opened.stream.on('close', () => {
         reply.raw.removeListener('close', opened.stop);
         opened.stop();
       });
-      return reply.send(opened.stream);
+      opened.stream.pipe(reply.raw);
+      return;
     } catch (error) {
       request.log.warn(
         { reason: error instanceof Error ? error.message : String(error) },

@@ -9,6 +9,7 @@ export const TEST_CONFIG: AppConfig = {
   NODE_ENV: 'test',
   PORT: 3000,
   LOG_LEVEL: 'silent',
+  HEALTH_POLL_SECONDS: 0,
   NVR_HOST: '192.0.2.10',
   NVR_USER: 'admin',
   NVR_PASS: 'test-password',
@@ -24,6 +25,8 @@ export const TEST_CONFIG: AppConfig = {
   THUMBNAIL_CACHE_BYTES: 0,
   THUMBNAIL_POLL_SECONDS: 300,
   THUMBNAIL_RETENTION_DAYS: 5,
+  BANDWIDTH_MAX_MB_PER_SECOND: 18,
+  BANDWIDTH_BACKGROUND_PERCENT: 70,
   AUDIT_LOG_PATH: './.data/test-audit.jsonl',
   AUDIT_MAX_BYTES: 5 * 1024 * 1024,
   FFMPEG_PATH: 'ffmpeg',
@@ -34,6 +37,7 @@ export const TEST_CONFIG: AppConfig = {
   NTP_SERVER: 'pool.ntp.org',
   NTP_PORT: 123,
   CONFIG_PATH: './.data/test-config.json',
+  LOG_DIR: './.data/test-logs',
 };
 
 export const unavailableClient: LiveClient = {

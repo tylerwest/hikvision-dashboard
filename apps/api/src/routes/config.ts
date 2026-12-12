@@ -13,11 +13,18 @@ const thumbnailSettingsSchema = z.object({
   retentionDays: z.coerce.number().int().min(1).max(30),
 });
 
+const bandwidthSettingsSchema = z.object({
+  maxMbPerSecond: z.coerce.number().min(1).max(100),
+  backgroundPercent: z.coerce.number().int().min(1).max(100),
+});
+
 export interface ConfigRouteDependencies {
   base: BaseConfig;
   service: ConfigurationService;
   /** Live preview policy shared with the scheduler. */
   thumbnailPolicy?: { retentionDays: number };
+  /** Live bandwidth policy read by background downloads; mutated in place on save. */
+  bandwidthPolicy?: { maxMbPerSecond: number; backgroundPercent: number };
   /** Called after a new retention window is saved so the scheduler prunes now. */
   onThumbnailRetention?: () => void;
 }
@@ -75,6 +82,27 @@ export function registerConfigRoutes(
     }
     dependencies.onThumbnailRetention?.();
     return reply.send({ retentionDays: parsed.data.retentionDays });
+  });
+
+  app.put('/api/config/bandwidth', async (request, reply) => {
+    const parsed = bandwidthSettingsSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send(inputError(parsed.error));
+    try {
+      await service.saveBandwidth(parsed.data.maxMbPerSecond, parsed.data.backgroundPercent);
+    } catch {
+      return reply.code(500).send({
+        error: 'config_save_failed',
+        message: 'Could not save the setting on /data. Check the volume permissions.',
+      });
+    }
+    if (dependencies.bandwidthPolicy) {
+      dependencies.bandwidthPolicy.maxMbPerSecond = parsed.data.maxMbPerSecond;
+      dependencies.bandwidthPolicy.backgroundPercent = parsed.data.backgroundPercent;
+    }
+    return reply.send({
+      maxMbPerSecond: parsed.data.maxMbPerSecond,
+      backgroundPercent: parsed.data.backgroundPercent,
+    });
   });
 
   app.get('/api/config', async (_request, reply) => {

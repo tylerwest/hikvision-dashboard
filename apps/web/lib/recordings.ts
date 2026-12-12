@@ -15,6 +15,8 @@ export interface RecordingItem {
   playbackUri: string;
   name: string | null;
   size: number | null;
+  /** Known-corrupt on the device. Informational only; playback is still offered. */
+  corrupt?: boolean;
 }
 
 export interface RecordingsDocument {
@@ -29,7 +31,7 @@ export interface PlaybackSession {
   start: string;
   end: string;
   createdAt: string;
-  /** Same-origin fragmented MP4 used when recorded RTSP is unavailable. */
+  /** Same-origin fragmented MP4 remuxed from recorded RTSP by the API. */
   mediaPath?: string;
 }
 

@@ -16,6 +16,8 @@ export interface PlaybackTimelineProps {
   positionMs: number | null;
   selectedUri: string | null;
   onSeek: (atMs: number) => void;
+  /** While connecting or starting, seeking is gated off. */
+  disabled?: boolean;
 }
 
 export function PlaybackTimeline({
@@ -25,6 +27,7 @@ export function PlaybackTimeline({
   positionMs,
   selectedUri,
   onSeek,
+  disabled = false,
 }: PlaybackTimelineProps) {
   const trackRef = useRef<HTMLDivElement | null>(null);
   const [view, setView] = useState({ start: dayStartMs, end: dayEndMs });
@@ -113,7 +116,7 @@ export function PlaybackTimeline({
   }, []);
 
   const onPointerDown = (event: PointerEvent<HTMLDivElement>) => {
-    if (event.button !== 0) return;
+    if (disabled || event.button !== 0) return;
     // Set the authoritative state first: Edge can reject a capture request for a
     // synthetic pointer, and a throw before this would drop the whole drag.
     draggingRef.current = true;
@@ -151,6 +154,7 @@ export function PlaybackTimeline({
   };
 
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (disabled) return;
     const base = markerMs ?? view.start;
     const dayLast = Math.max(dayStartMs, dayEndMs - 1);
     switch (event.key) {
@@ -247,6 +251,7 @@ export function PlaybackTimeline({
           aria-valuemax={dayEndMs}
           aria-valuenow={markerMs ?? dayStartMs}
           aria-valuetext={markerMs ? formatClock(markerMs) : 'No position'}
+          aria-disabled={disabled || undefined}
           tabIndex={0}
           onPointerDown={onPointerDown}
           onPointerMove={onPointerMove}

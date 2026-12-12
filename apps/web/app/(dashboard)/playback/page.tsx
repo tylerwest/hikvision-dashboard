@@ -7,6 +7,7 @@ import { PlaybackPlayer } from '@/components/playback/player';
 import { PlaybackTimeline } from '@/components/playback/timeline';
 import { TransportControls } from '@/components/playback/transport-controls';
 import { Freshness } from '@/components/shell/freshness';
+import { useToast } from '@/components/shell/toast-provider';
 import { usePlaybackController } from '@/hooks/use-playback-controller';
 import { durationLabel } from '@/lib/dates';
 import { queryFreshness } from '@/lib/query';
@@ -29,7 +30,8 @@ export default function PlaybackPage() {
 
 function PlaybackPageInner() {
   const playback = usePlaybackController();
-  const { channels, streams, exportJob, notice } = playback;
+  const { channels, streams, exportJob } = playback;
+  const { notify } = useToast();
   const freshness = queryFreshness(playback.days, { pollMs: 5 * 60_000 });
 
   return (
@@ -148,8 +150,13 @@ function PlaybackPageInner() {
                         onClick={() => playback.handleSelectRecording(item)}
                       >
                         <span className="recording-time">{recordingLabel(item)}</span>
-                        <span className="muted small">
-                          {durationLabel(recordingDurationSeconds(item))} · {item.codec}
+                        <span className="recording-meta">
+                          <span className="muted small">
+                            {durationLabel(recordingDurationSeconds(item))} · {item.codec}
+                          </span>
+                          {item.corrupt ? (
+                            <span className="pill pill-warning recording-corrupt">Corrupt</span>
+                          ) : null}
                         </span>
                       </button>
                       <button
@@ -173,14 +180,19 @@ function PlaybackPageInner() {
           <section className="panel playback-panel" aria-label="Playback">
             <PlaybackPlayer
               media={streams.data ?? null}
+              videoRef={playback.videoRef}
               session={playback.playback.session}
               hasSelection={Boolean(playback.selected)}
               playing={playback.playing}
               rate={playback.rate}
+              recordingEndMs={playback.selectedEndMs || undefined}
               onTime={playback.handleTime}
               onEnded={() => playback.setPlaying(false)}
-              onError={(message) => playback.setNotice({ tone: 'error', message })}
+              onError={(message) => notify(message, 'error')}
               onAutoplayBlocked={() => playback.setPlaying(false)}
+              onCancel={playback.handleCancelPlayback}
+              onRetryPlayback={playback.handleRetryPlayback}
+              onConnectingChange={playback.setPlayerConnecting}
             />
 
             <TransportControls
@@ -189,7 +201,12 @@ function PlaybackPageInner() {
               positionMs={playback.positionMs}
               recordingStartMs={playback.selectedStartMs}
               recordingEndMs={playback.selectedEndMs}
-              disabled={!playback.selected || !streams.data}
+              disabled={
+                !playback.selected ||
+                !streams.data ||
+                playback.playerConnecting ||
+                playback.playback.busy
+              }
               onTogglePlay={playback.handleTogglePlay}
               onStep={playback.handleStep}
               onRate={playback.setRate}
@@ -206,25 +223,12 @@ function PlaybackPageInner() {
             positionMs={playback.positionMs}
             selectedUri={playback.selected?.playbackUri ?? null}
             onSeek={playback.handleSeek}
+            disabled={playback.playerConnecting || playback.playback.busy}
           />
 
           {exportJob.job ? <ExportPanel job={exportJob.job} onReset={exportJob.reset} /> : null}
         </div>
       </div>
-
-      {notice ? (
-        <div className={`toast toast-${notice.tone}`} role="status" aria-live="polite">
-          <span>{notice.message}</span>
-          <button
-            type="button"
-            className="toast-dismiss"
-            onClick={() => playback.setNotice(null)}
-            aria-label="Dismiss notification"
-          >
-            Dismiss
-          </button>
-        </div>
-      ) : null}
     </>
   );
 }

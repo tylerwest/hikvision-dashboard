@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import Fastify, { type FastifyInstance, type FastifyServerOptions } from 'fastify';
 import type { Logger } from 'pino';
 import { registerAuditRoutes } from './audit/routes.js';
@@ -5,17 +6,19 @@ import { registerAuthGuard } from './auth/guard.js';
 import { registerCsrfProtection } from './auth/csrf.js';
 import type { AppConfig } from './config.js';
 import { IsapiError } from './isapi/errors.js';
+import type { ClientEventsStore } from './lib/client-events.js';
 import { loggerOptions } from './lib/logger.js';
 import type { NtpProbeResult } from './lib/ntp.js';
 import { registerSecurityPlugins } from './plugins/security.js';
+import { registerClientEventRoutes } from './routes/client-events.js';
 import { registerChannelWriteRoutes } from './routes/channel-write.js';
 import { registerChannelRoutes } from './routes/channels.js';
 import { registerConfigRoutes } from './routes/config.js';
+import { registerDiagnosticsRoutes } from './routes/diagnostics.js';
 import { registerEditorWriteRoutes } from './routes/editor-write.js';
 import { registerEventRoutes } from './routes/events.js';
 import { registerExportRoutes } from './routes/exports.js';
 import { registerHealthRoutes } from './routes/health.js';
-import { registerLiveViewRoutes } from './routes/live-view.js';
 import { registerDeviceLogRoutes } from './routes/logs.js';
 import { registerPlaybackRoutes } from './routes/playback.js';
 import { registerRecordingPlanRoutes } from './routes/recording-plan.js';
@@ -61,6 +64,7 @@ export interface BuiltApp {
   sessions: ReturnType<typeof createServices>['sessions'];
   loginLimiter: ReturnType<typeof createServices>['loginLimiter'];
   audit: ReturnType<typeof createServices>['audit'];
+  clientEvents: ClientEventsStore;
 }
 
 export function buildApp(config: AppConfig, options: BuildAppOptions = {}): BuiltApp {
@@ -68,6 +72,7 @@ export function buildApp(config: AppConfig, options: BuildAppOptions = {}): Buil
     options.loggerInstance
       ? { loggerInstance: options.loggerInstance }
       : {
+          genReqId: () => randomUUID(),
           logger:
             options.logger === false
               ? false
@@ -89,19 +94,22 @@ export function buildApp(config: AppConfig, options: BuildAppOptions = {}): Buil
     recordings,
     playback,
     playbackMedia,
-    playbackSnapshot,
     playbackThumbnails,
     thumbnailScheduler,
     thumbnailPolicy,
-    liveView,
+    bandwidthPolicy,
     exportQueue,
     frameExtractor,
+    recordedBusy,
+    snapshotsActive,
     writeClient,
     sessions,
     sessionSweep,
     loginLimiter,
     authenticate,
     audit,
+    clientEvents,
+    healthPoll,
   } = createServices(app, config, options);
 
   registerSecurityPlugins(app, config);
@@ -127,24 +135,36 @@ export function buildApp(config: AppConfig, options: BuildAppOptions = {}): Buil
         logger: app.log,
       }),
     thumbnailPolicy,
+    bandwidthPolicy,
     onThumbnailRetention: () => thumbnailScheduler.retentionChanged(),
   });
   registerHealthRoutes(app, health);
   registerChannelRoutes(app, channels);
   registerSystemRoutes(app, system, health, config);
   registerDeviceLogRoutes(app, { logs, health });
+  registerClientEventRoutes(app, { store: clientEvents });
+  registerDiagnosticsRoutes(app, {
+    health,
+    clientEvents,
+    go2rtc,
+    playbackMedia,
+    exportQueue,
+    thumbnailScheduler,
+    snapshotsActive,
+    logs,
+    config,
+  });
   registerStreamRoutes(app, config);
   registerSnapshotRoutes(app, { channels, client });
   registerRecordingRoutes(app, {
     recordings,
     config,
     frameExtractor,
-    snapshot: playbackSnapshot,
     thumbnails: playbackThumbnails,
+    isRecordedSlotBusy: recordedBusy,
   });
   registerPlaybackRoutes(app, playback, playbackMedia);
   registerScheduledTaskRoutes(app, thumbnailScheduler);
-  registerLiveViewRoutes(app, liveView);
   registerExportRoutes(app, exportQueue);
   registerAuditRoutes(app, audit);
   registerSystemWriteRoutes(app, {
@@ -161,11 +181,19 @@ export function buildApp(config: AppConfig, options: BuildAppOptions = {}): Buil
 
   app.addHook('onClose', async () => {
     clearInterval(sessionSweep);
+    if (healthPoll) clearInterval(healthPoll);
     live.stopPeriodic();
-    exportQueue.cancelAll();
-    playbackMedia.cancelAll();
     thumbnailScheduler.stop();
-    playbackThumbnails.cancel();
+    exportQueue.cancelAll();
+    // Await the bounded shutdowns before returning: the process must not
+    // exit while a thumbnail or playback ffmpeg is still running. Both
+    // callees escalate SIGTERM -> SIGKILL with a grace window,
+    // so neither await can hang shutdown indefinitely.
+    await Promise.allSettled([
+      playbackThumbnails.cancel(),
+      playbackMedia.stopActive?.() ?? Promise.resolve(),
+    ]);
+    playbackMedia.cancelAll();
     await playback.stopAll();
   });
 
@@ -239,5 +267,6 @@ export function buildApp(config: AppConfig, options: BuildAppOptions = {}): Buil
     sessions,
     loginLimiter,
     audit,
+    clientEvents,
   };
 }

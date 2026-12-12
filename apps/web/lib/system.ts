@@ -29,6 +29,12 @@ export interface SystemInfo {
   memory: SystemMemory | null;
 }
 
+/** Mirrors `GET /api/system/throughput` (container counters only, no NVR contact). */
+export interface SystemThroughput {
+  networkRxBytesPerSecond: number | null;
+  sampledAt: string;
+}
+
 export interface NtpServer {
   id: number | null;
   addressingType: string | null;
@@ -149,6 +155,27 @@ export function formatFreeSpace(megabytes: number | null | undefined): string {
   if (megabytes === null || megabytes === undefined) return 'Unknown';
   if (!Number.isFinite(megabytes)) return 'Unknown';
   return `${formatStorage(megabytes)} free`;
+}
+
+/** Byte rate in decimal units: `12.5 MB/s`, `512 KB/s`, `850 B/s`. */
+export function formatThroughput(bytesPerSecond: number | null | undefined): string {
+  if (bytesPerSecond === null || bytesPerSecond === undefined) return 'Unknown';
+  if (!Number.isFinite(bytesPerSecond) || bytesPerSecond < 0) return 'Unknown';
+  if (bytesPerSecond >= 1_000_000) {
+    const megabytesPerSecond = bytesPerSecond / 1_000_000;
+    const shown =
+      megabytesPerSecond >= 100
+        ? `${Math.round(megabytesPerSecond)}`
+        : megabytesPerSecond >= 10
+          ? megabytesPerSecond.toFixed(1)
+          : megabytesPerSecond.toFixed(2);
+    return `${shown} MB/s`;
+  }
+  if (bytesPerSecond >= 1_000) {
+    const kilobytesPerSecond = bytesPerSecond / 1_000;
+    return `${kilobytesPerSecond >= 100 ? Math.round(kilobytesPerSecond) : kilobytesPerSecond.toFixed(1)} KB/s`;
+  }
+  return `${Math.round(bytesPerSecond)} B/s`;
 }
 
 export function formatUptime(seconds: number | null | undefined): string {

@@ -53,6 +53,7 @@ export function TransportControls({
           type="button"
           className="button subtle transport-button"
           onClick={() => onSkip(-10)}
+          disabled={disabled}
           aria-label="Back 10 seconds"
         >
           −10s
@@ -70,6 +71,7 @@ export function TransportControls({
           type="button"
           className="button subtle transport-button"
           onClick={() => onSkip(10)}
+          disabled={disabled}
           aria-label="Forward 10 seconds"
         >
           +10s

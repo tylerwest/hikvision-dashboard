@@ -61,11 +61,11 @@ export function useMse() {
       let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
       let stopped = false;
 
-      const cleanup = () => {
+      const cleanup = (): Promise<void> => {
         stopped = true;
         signal.removeEventListener('abort', abortFromOuter);
         controller.abort();
-        if (reader) void reader.cancel().catch(() => {});
+        const cancelled = reader ? reader.cancel().catch(() => {}) : Promise.resolve();
         reader = null;
         if (video.src === objectUrl) {
           video.removeAttribute('src');
@@ -79,6 +79,7 @@ export function useMse() {
             // The stream can already be closed by the browser.
           }
         }
+        return cancelled;
       };
 
       try {

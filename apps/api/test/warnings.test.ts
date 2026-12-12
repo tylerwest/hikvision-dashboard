@@ -23,6 +23,7 @@ function health(overrides: Partial<HealthDocument> = {}): HealthDocument {
     },
     channels: [{ id: 1, name: 'Front Door', online: true }],
     media: { reachable: true, checkedAt: NOW },
+    networkRxBytesPerSecond: null,
     warnings: [],
     ...overrides,
   };

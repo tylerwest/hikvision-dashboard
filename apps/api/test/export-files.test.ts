@@ -2,6 +2,7 @@ import { mkdtemp, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import type { SegmentDownloader } from '../src/jobs/download.js';
 import { reconcileExportDir } from '../src/jobs/export-files.js';
 import { ExportQueue } from '../src/jobs/export-queue.js';
 import type { ExportRunner } from '../src/jobs/ffmpeg.js';
@@ -12,6 +13,12 @@ const runner: ExportRunner = {
     return { bytes: 1 };
   },
   cancel() {},
+};
+
+const downloader: SegmentDownloader = {
+  async download() {
+    return { bytes: 1 };
+  },
 };
 
 describe('reconcileExportDir', () => {
@@ -67,6 +74,7 @@ describe('reconcileExportDir', () => {
     const queue = new ExportQueue({
       config: { ...TEST_CONFIG, EXPORT_DIR: dir },
       runner,
+      downloader,
       ttlMs: 60 * 60_000,
       now,
       cleanupIntervalMs: 60 * 60_000,

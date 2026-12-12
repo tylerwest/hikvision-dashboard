@@ -3,9 +3,11 @@
 import { useQueryClient } from '@tanstack/react-query';
 import { useSearchParams } from 'next/navigation';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useToast } from '@/components/shell/toast-provider';
 import { useExportJob, usePlayback } from '@/hooks/use-playback';
 import { recordingQueryKeys, useRecordingDays, useRecordings } from '@/hooks/use-recordings';
 import { apiFetch } from '@/lib/api';
+import { reportClientEvent } from '@/lib/client-events';
 import { clamp, dayWindow, formatDate, formatClock, monthLabel } from '@/lib/dates';
 import {
   isTerminalExport,
@@ -18,16 +20,47 @@ import { useChannels, useHealth, useSession, useStreams } from '@/lib/query';
 const FRAME_MS = 40;
 /**
  * The device records at 25 fps but its playback timestamps (`starttime`) only
- * have one-second precision, and the source is restarted at that timestamp.
- * A 40 ms shift truncates back to the same second, so a frame step advances
- * the restart by one second (~25 frames). A true single-frame step needs
- * client-side seeking, which the MSE media bridge cannot do.
+ * have one-second precision, and a session restart truncates to that second,
+ * so a frame step advances the restart by one second (~25 frames). Steps and
+ * small seeks that land inside the already-buffered MSE range are done
+ * locally on the element instead (see `tryLocalSeek`), avoiding a session
+ * restart — and the device-side session teardown that comes with it.
  */
 const FRAME_STEP_MS = 1_000;
 const MAX_SNAPSHOT_WINDOW_MS = 5_000;
 const LATEST_SEARCH_MONTHS = 12;
+/** Media kept on both sides of a local-seek target so rendering has room. */
+export const LOCAL_SEEK_MARGIN_SECONDS = 0.5;
 
-export type PlaybackNotice = { tone: 'error' | 'info'; message: string };
+export interface BufferedRangeLike {
+  start: number;
+  end: number;
+}
+
+/**
+ * Resolve a local seek target against the buffered ranges. Returns the
+ * target time when it sits inside one range with the margin kept on both
+ * edges (the tail margin mirrors the existing 0.5 s guard); otherwise null,
+ * and the caller falls back to restarting the session.
+ */
+export function localSeekTargetInBuffer(
+  ranges: readonly BufferedRangeLike[],
+  targetTime: number,
+  marginSeconds: number = LOCAL_SEEK_MARGIN_SECONDS,
+): number | null {
+  if (!Number.isFinite(targetTime) || targetTime < 0) return null;
+  for (const range of ranges) {
+    if (
+      Number.isFinite(range.start) &&
+      Number.isFinite(range.end) &&
+      targetTime >= range.start + marginSeconds &&
+      targetTime <= range.end - marginSeconds
+    ) {
+      return targetTime;
+    }
+  }
+  return null;
+}
 
 /** Selection, device-clock bootstrap, media session, and notices for playback. */
 export function usePlaybackController() {
@@ -44,10 +77,13 @@ export function usePlaybackController() {
   const [selected, setSelected] = useState<RecordingItem | null>(null);
   const [positionMs, setPositionMs] = useState<number | null>(null);
   const [playing, setPlaying] = useState(false);
+  const [playerConnecting, setPlayerConnecting] = useState(false);
+  const startAtGenerationRef = useRef(0);
   const [rate, setRate] = useState(1);
   const [snapshotBusy, setSnapshotBusy] = useState(false);
-  const [notice, setNotice] = useState<PlaybackNotice | null>(null);
+  const { notify } = useToast();
   const initialisedRange = useRef(false);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
 
   const playback = usePlayback(csrfToken);
   const exportJob = useExportJob(csrfToken);
@@ -96,6 +132,7 @@ export function usePlaybackController() {
 
   const startAt = useCallback(
     async (recording: RecordingItem, atMs: number, autoplay: boolean) => {
+      const generation = ++startAtGenerationRef.current;
       const start = clamp(atMs, Date.parse(recording.start), Date.parse(recording.end) - FRAME_MS);
       setSelected(recording);
       setPositionMs(start);
@@ -104,6 +141,7 @@ export function usePlaybackController() {
         recording,
         new Date(start).toISOString().replace(/\.\d{3}Z$/, 'Z'),
       );
+      if (generation !== startAtGenerationRef.current) return;
       // A refused or failed start must not leave the controls claiming playback.
       if (!session) setPlaying(false);
     },
@@ -193,32 +231,23 @@ export function usePlaybackController() {
   }, [recordingList, selected, startAt, selectSegment]);
 
   useEffect(() => {
-    if (!notice) return;
-    const timer = window.setTimeout(() => setNotice(null), 6_000);
-    return () => window.clearTimeout(timer);
-  }, [notice]);
+    if (playback.error) notify(playback.error, 'error');
+  }, [playback.error, notify]);
 
   useEffect(() => {
-    if (playback.error) setNotice({ tone: 'error', message: playback.error });
-  }, [playback.error]);
-
-  useEffect(() => {
-    if (exportJob.error) setNotice({ tone: 'error', message: exportJob.error });
-  }, [exportJob.error]);
+    if (exportJob.error) notify(exportJob.error, 'error');
+  }, [exportJob.error, notify]);
 
   useEffect(() => {
     if (!downloadUri || !exportJob.job) return;
     if (!isTerminalExport(exportJob.job.status)) return;
     setDownloadUri(null);
     if (exportJob.job.status === 'succeeded') {
-      setNotice({ tone: 'info', message: 'Download started.' });
+      notify('Download started.', 'info');
     } else {
-      setNotice({
-        tone: 'error',
-        message: exportJob.job.error ?? 'The download did not finish. Try again.',
-      });
+      notify(exportJob.job.error ?? 'The download did not finish. Try again.', 'error');
     }
-  }, [downloadUri, exportJob.job]);
+  }, [downloadUri, exportJob.job, notify]);
 
   const handleSelectDay = (day: number) => {
     setSelectedDay(day);
@@ -229,18 +258,63 @@ export function usePlaybackController() {
   };
 
   const handleSelectRecording = (recording: RecordingItem) => {
+    reportClientEvent({
+      type: 'playback.select',
+      data: { channel: recording.channel, startMs: Date.parse(recording.start) },
+    });
     void startAt(recording, Date.parse(recording.start), true);
   };
 
+  /**
+   * Seek inside the already-buffered MSE range without restarting the device
+   * session. The bridge rebases timestamps to the session start, so recorded
+   * time maps to video time by subtracting it. Returns false when the target
+   * is not buffered (or no session is open) and the caller must restart.
+   */
+  const tryLocalSeek = (recording: RecordingItem, targetMs: number): boolean => {
+    const video = videoRef.current;
+    const sess = playback.session;
+    if (!video || !sess || !selected) return false;
+    if (video.readyState === 0 || video.seeking || video.ended) return false;
+    if (recording.playbackUri !== selected.playbackUri) return false;
+    const sessionStartMs = Date.parse(sess.start);
+    if (!Number.isFinite(sessionStartMs)) return false;
+    const targetTime = (targetMs - sessionStartMs) / 1_000;
+    let ranges: BufferedRangeLike[];
+    try {
+      const buffered = video.buffered;
+      ranges = Array.from({ length: buffered.length }, (_, index) => ({
+        start: buffered.start(index),
+        end: buffered.end(index),
+      }));
+    } catch {
+      return false;
+    }
+    if (localSeekTargetInBuffer(ranges, targetTime) === null) return false;
+    try {
+      video.currentTime = targetTime;
+    } catch {
+      return false;
+    }
+    setPositionMs(targetMs);
+    return true;
+  };
+
   const handleSeek = (atMs: number) => {
+    if (playback.busy || playerConnecting) return;
     // Drag across the day, not just inside the selected segment: start the
     // recording that covers the released time (or the nearest earlier one).
     const target = segmentAt(recordingList, atMs);
     if (!target) return;
+    const targetMs = clamp(atMs, Date.parse(target.start), Date.parse(target.end) - FRAME_MS);
+    const local = tryLocalSeek(target, targetMs);
+    reportClientEvent({ type: 'playback.seek', data: { targetMs, local } });
+    if (local) return;
     void startAt(target, atMs, playing);
   };
 
   const handleTogglePlay = () => {
+    if (playback.busy || playerConnecting) return;
     if (!selected) return;
     if (!playback.session) {
       void startAt(selected, positionMs ?? selectedStartMs, true);
@@ -250,12 +324,20 @@ export function usePlaybackController() {
   };
 
   const handleStep = (direction: -1 | 1) => {
+    if (playback.busy || playerConnecting) return;
     if (!selected || positionMs === null) return;
+    const target = clamp(
+      positionMs + direction * FRAME_STEP_MS,
+      Date.parse(selected.start),
+      Date.parse(selected.end) - FRAME_MS,
+    );
     setPlaying(false);
-    void startAt(selected, positionMs + direction * FRAME_STEP_MS, false);
+    if (tryLocalSeek(selected, target)) return;
+    void startAt(selected, target, false);
   };
 
   const handleSkip = (seconds: number) => {
+    if (playback.busy || playerConnecting) return;
     if (!selected || positionMs === null) return;
     const at = positionMs + seconds * 1_000;
     // A skip may cross into the next or previous recording; start whichever
@@ -265,7 +347,21 @@ export function usePlaybackController() {
     const clamped = clamp(at, Date.parse(target.start), Date.parse(target.end) - FRAME_MS);
     // At a day edge the target is the current frame; do not reopen the source.
     if (target === selected && Math.abs(clamped - positionMs) < 500) return;
+    if (tryLocalSeek(target, clamped)) return;
     void startAt(target, at, playing);
+  };
+
+  /** Cancel a connecting attempt: the player aborts its fetch, this stops the session. */
+  const handleCancelPlayback = () => {
+    reportClientEvent({ type: 'playback.stop', data: { reason: 'cancel' } });
+    setPlaying(false);
+    void playback.stop();
+  };
+
+  /** Reopen the selected recording at the current position, playing. */
+  const handleRetryPlayback = () => {
+    if (!selected) return;
+    void startAt(selected, positionMs ?? selectedStartMs, true);
   };
 
   const handleTime = useCallback(
@@ -284,6 +380,10 @@ export function usePlaybackController() {
 
   const handleSnapshot = async () => {
     if (!selected || positionMs === null) return;
+    reportClientEvent({
+      type: 'playback.snapshot',
+      data: { channel: selected.channel, atMs: positionMs },
+    });
     setSnapshotBusy(true);
     try {
       const at = new Date(positionMs).toISOString();
@@ -309,25 +409,45 @@ export function usePlaybackController() {
       link.click();
       link.remove();
       window.setTimeout(() => URL.revokeObjectURL(href), 1_000);
-      setNotice({ tone: 'info', message: `Saved ${name}` });
+      notify(`Saved ${name}`, 'info');
     } catch (error) {
-      setNotice({
-        tone: 'error',
-        message: error instanceof Error ? error.message : 'Snapshot failed.',
-      });
+      notify(error instanceof Error ? error.message : 'Snapshot failed.', 'error');
     } finally {
       setSnapshotBusy(false);
     }
   };
 
   const handleDownload = (recording: RecordingItem) => {
-    setNotice(null);
     setDownloadUri(recording.playbackUri);
     void (async () => {
-      // This firmware refuses a segment download while a playback stream is
-      // open. Stop the player first so the download starts immediately instead
-      // of falling back to a second RTSP session that never connects.
-      if (playback.session) {
+      // Exports are IMKH downloads, independent of the playback session, so
+      // an established player keeps streaming during the download. Only a
+      // session still opening (no first frame yet) is stopped first: an
+      // export started then stalled its first frame (~61 s, device gate
+      // 2026-12-11). `playing` is intent set before any frame, so established
+      // means a session exists, no start or stop in flight, the player
+      // left its connecting state, and the element has frame data
+      // (readyState >= 2) — covering playing, paused-but-open, or has ended,
+      // whose last frame stays ready — kept either way. Busy also covers the
+      // supersede window where the old session is already cleared but the new
+      // registration is still in flight; stop() bumps the playback
+      // generation, cancelling that start so it never opens a device session.
+      const video = videoRef.current;
+      const established =
+        playback.session !== null &&
+        !playback.busy &&
+        !playerConnecting &&
+        video !== null &&
+        video.readyState >= 2;
+      reportClientEvent({
+        type: 'playback.download',
+        data: {
+          channel: recording.channel,
+          startMs: Date.parse(recording.start),
+          keptPlaying: established,
+        },
+      });
+      if ((playback.session || playback.busy) && !established) {
         await playback.stop();
         setPlaying(false);
         setPositionMs(null);
@@ -343,7 +463,6 @@ export function usePlaybackController() {
     if (latestBusy) return;
     setLatestBusy(true);
     setArchiveEmpty(null);
-    setNotice(null);
 
     const deviceMs = health.data?.clock?.deviceTime
       ? Date.parse(health.data.clock.deviceTime)
@@ -404,7 +523,7 @@ export function usePlaybackController() {
         cursor = new Date(Date.UTC(searchYear, searchMonth - 2, 1));
       }
     } catch {
-      setNotice({ tone: 'error', message: 'Could not search the archive. Try again.' });
+      notify('Could not search the archive. Try again.', 'error');
     } finally {
       setLatestBusy(false);
     }
@@ -483,7 +602,6 @@ export function usePlaybackController() {
     playing,
     rate,
     snapshotBusy,
-    notice,
     latestBusy,
     archiveEmpty,
     downloadUri,
@@ -492,12 +610,16 @@ export function usePlaybackController() {
     recordings,
     selectedStartMs,
     selectedEndMs,
+    videoRef,
     recordingList,
     noRecordings,
     latestSearchMonths: LATEST_SEARCH_MONTHS,
     setRate,
     setPlaying,
-    setNotice,
+    playerConnecting,
+    setPlayerConnecting,
+    handleCancelPlayback,
+    handleRetryPlayback,
     stopPlayback: playback.stop,
     handleSelectDay,
     handleSelectRecording,

@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { createDeviceAuthenticator } from '../auth/device-auth.js';
 import type { AppConfig, BaseConfig, DeviceConfig } from '../config.js';
-import { toAppConfig } from '../config.js';
+import { DEFAULT_BANDWIDTH, toAppConfig } from '../config.js';
 import { publicDeviceConfig, readDeviceConfig, writeDeviceConfig } from '../config-store.js';
 import { IsapiLockedError } from '../isapi/errors.js';
 import { Go2RtcClient } from '../lib/go2rtc.js';
@@ -64,6 +64,8 @@ export function deviceFromInput(
     },
     // A connection change keeps the operator's preview policy.
     thumbnails: existing?.thumbnails ?? { retentionDays: 1 },
+    // A connection change keeps the operator's bandwidth policy.
+    bandwidth: existing?.bandwidth ?? { ...DEFAULT_BANDWIDTH },
   };
 }
 
@@ -129,6 +131,20 @@ export class ConfigurationService {
     return writeDeviceConfig(this.options.configPath, {
       ...stored.config,
       thumbnails: { retentionDays },
+    });
+  }
+
+  /**
+   * Save the bandwidth cap and background share. This is not an NVR
+   * connection change, so it applies in place: no device authentication,
+   * no restart.
+   */
+  async saveBandwidth(maxMbPerSecond: number, backgroundPercent: number): Promise<DeviceConfig> {
+    const stored = await readDeviceConfig(this.options.configPath);
+    if (stored.status !== 'ok') throw new ConfigurationAuthError();
+    return writeDeviceConfig(this.options.configPath, {
+      ...stored.config,
+      bandwidth: { maxMbPerSecond, backgroundPercent },
     });
   }
 

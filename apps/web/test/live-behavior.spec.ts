@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Page, type Route } from '@playwright/test';
 import { healthDocument } from './fixtures/health';
 
 const WEB_URL = process.env.WEB_URL ?? 'http://127.0.0.1:3001';
@@ -137,6 +137,16 @@ async function installMockBrowserEnvironment(page: Page) {
       body: JSON.stringify(HEALTH_DOC),
     }),
   );
+  await page.route('**/api/system/throughput', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        networkRxBytesPerSecond: 12_500_000,
+        sampledAt: new Date().toISOString(),
+      }),
+    }),
+  );
   await page.route('**/api/channels', (route) =>
     route.fulfill({
       status: 200,
@@ -151,6 +161,17 @@ async function installMockBrowserEnvironment(page: Page) {
       body: JSON.stringify(STREAMS_DOC),
     }),
   );
+}
+
+/** Layout buttons render before hydration; retry until the press lands. */
+async function clickLayoutButton(page: Page, name: string) {
+  const button = page.getByRole('button', { name });
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    await button.click();
+    if ((await button.getAttribute('aria-pressed')) === 'true') break;
+    await page.waitForTimeout(100);
+  }
+  await expect(button).toHaveAttribute('aria-pressed', 'true');
 }
 
 test.describe('Live UI behaviors (mocked media)', () => {
@@ -207,22 +228,26 @@ test.describe('Live UI behaviors (mocked media)', () => {
     await expect(strip.locator('.health-warning')).toHaveCount(1);
 
     // Grid layout switching: 1x1 renders only the focused tile; 2x2 restores all 4.
-    await page.getByRole('button', { name: '1×1' }).click();
+    await clickLayoutButton(page, '1×1');
     await expect(tile1).toBeVisible();
     await expect(tile2).toHaveCount(0);
-    await page.getByRole('button', { name: '3×3' }).click();
+    await clickLayoutButton(page, '3×3');
     await expect(page.locator('.grid-empty')).toHaveCount(5);
-    await page.getByRole('button', { name: '2×2' }).click();
+    await clickLayoutButton(page, '2×2');
     await expect(tile2).toBeVisible();
 
     // Snapshot failure shows an error toast without breaking the playing tile.
+    // (A stream-closing toast from the layout switches may also be up, so
+    // match the error text itself rather than any status region.)
     await tile1.getByRole('button', { name: 'Snapshot' }).click();
-    await expect(page.getByRole('status')).toContainText('Snapshot failed with HTTP 502');
+    await expect(page.getByText('Snapshot failed with HTTP 502')).toBeVisible();
     await expect(tile1).toHaveAttribute('data-state', 'playing');
 
-    // Stop releases the tile; Start re-attaches it.
+    // Stop releases the tile and confirms the close in the toast; Start
+    // re-attaches it.
     await tile1.getByRole('button', { name: 'Stop' }).click();
     await expect(tile1).toHaveAttribute('data-state', 'stopped');
+    await expect(page.getByText('Stream closed.')).toBeVisible();
     await tile1.getByRole('button', { name: 'Start' }).first().click();
     await expect(tile1).toHaveAttribute('data-state', 'playing');
 
@@ -242,6 +267,77 @@ test.describe('Live UI behaviors (mocked media)', () => {
     );
     await expect(tile1).toHaveAttribute('data-state', 'playing');
     await expect(tile2).toHaveAttribute('data-state', 'playing');
+  });
+
+  test('reconnects a frozen tile instead of showing Live on a still frame', async ({ page }) => {
+    await installMockBrowserEnvironment(page);
+    await page.route('**/media/webrtc*', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/sdp',
+        body: 'v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\n',
+      }),
+    );
+
+    await page.goto('/');
+    const tile1 = page.locator('[data-channel-id="1"]');
+    await expect(tile1).toHaveAttribute('data-state', 'playing');
+
+    // A rebooted NVR leaves the transport "connected" while frames stop.
+    await page.evaluate(() => {
+      const video = document.querySelector('[data-channel-id="1"] video') as HTMLVideoElement;
+      Object.defineProperty(video, 'currentTime', { configurable: true, get: () => 5 });
+      Object.defineProperty(video, 'paused', { configurable: true, get: () => false });
+    });
+
+    await page.clock.runFor(12_500);
+    await expect(tile1).toHaveAttribute('data-state', 'connecting');
+    await expect(tile1).toContainText('Reconnecting in 1 s');
+  });
+
+  test('reattaches an exhausted tile when the device reports recovery', async ({ page }) => {
+    await installMockBrowserEnvironment(page);
+    let degraded = true;
+
+    await page.route('**/api/health', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(healthDocument({ degraded })),
+      }),
+    );
+    const media = (route: Route) =>
+      degraded
+        ? route.fulfill({ status: 503, body: 'unavailable' })
+        : route.fulfill({
+            status: 200,
+            contentType: 'application/sdp',
+            body: 'v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\n',
+          });
+    await page.route('**/media/webrtc*', media);
+    await page.route('**/media/stream.mp4*', (route) =>
+      route.fulfill({ status: 503, body: 'down' }),
+    );
+    await page.route('**/media/stream.m3u8*', (route) =>
+      route.fulfill({ status: 503, body: 'down' }),
+    );
+
+    await page.goto('/');
+    const tile1 = page.locator('[data-channel-id="1"]');
+
+    // Each clock jump fires one backoff step; the 503 round-trips need real
+    // time, so wait for the tile to reach its exhausted state.
+    for (let step = 0; step < 8; step += 1) {
+      if ((await tile1.getAttribute('data-state')) === 'error') break;
+      await page.clock.runFor(35_000);
+      await page.waitForTimeout(150);
+    }
+    await expect(tile1).toHaveAttribute('data-state', 'error');
+
+    // The first healthy poll after a degraded one reattaches without a click.
+    degraded = false;
+    await page.clock.runFor(30_000);
+    await expect(tile1).toHaveAttribute('data-state', 'playing');
   });
 
   test('backs off 1/2/4/8/16/30 s for 6 attempts and recovers on manual Retry', async ({

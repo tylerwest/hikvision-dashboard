@@ -2,7 +2,7 @@ import pino, { type DestinationStream } from 'pino';
 import { describe, expect, it } from 'vitest';
 import { IsapiClient } from '../src/isapi/client.js';
 import { NonceCache } from '../src/isapi/nonce-cache.js';
-import { REDACT_PATHS } from '../src/lib/logger.js';
+import { REDACT_PATHS, redactSecrets } from '../src/lib/logger.js';
 import { Response } from 'undici';
 
 function captureLogger(): { output: () => string; destination: DestinationStream } {
@@ -14,6 +14,17 @@ function captureLogger(): { output: () => string; destination: DestinationStream
   };
   return { output: () => chunks.join(''), destination };
 }
+
+describe('redactSecrets', () => {
+  it('scrubs credential URLs and password assignments from free text', () => {
+    const scrubbed = redactSecrets(
+      'dial rtsp://admin:test-password@192.0.2.10:554/Streaming/Channels/101 timeout password=hunter2',
+    );
+    expect(scrubbed).not.toContain('test-password');
+    expect(scrubbed).not.toContain('hunter2');
+    expect(scrubbed).toContain('rtsp://[REDACTED]@192.0.2.10:554');
+  });
+});
 
 describe('log redaction', () => {
   it('never serializes structured credentials', () => {

@@ -2,10 +2,11 @@
 set -eu
 
 cd /
-mkdir -p /var/log/s6/go2rtc
-chown "${PUID:-99}:${PGID:-100}" /var/log/s6/go2rtc 2>/dev/null || true
+LOG_DIR="${LOG_DIR:-/data/logs}"
+mkdir -p "$LOG_DIR/go2rtc"
+chown "${PUID:-99}:${PGID:-100}" "$LOG_DIR/go2rtc" 2>/dev/null || true
 
 # `1` mirrors the line to stdout so `docker logs` keeps working; `T` timestamps
-# and `n10 s10485760` bounds the on-disk copy to ten 10 MB files.
+# and `n5 s10485760` bounds the persistent copy on /data to five 10 MB files.
 exec s6-setuidgid "${PUID:-99}:${PGID:-100}" \
-  s6-log -b 1 T n10 s10485760 /var/log/s6/go2rtc
+  s6-log -b 1 T n5 s10485760 "$LOG_DIR/go2rtc"

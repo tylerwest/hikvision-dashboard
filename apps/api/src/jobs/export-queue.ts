@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, stat, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { AppConfig } from '../config.js';
-import { playbackSourceFor, redactRtsp, validatePlaybackUri } from '../lib/playback.js';
+import { deviceTime } from '../isapi/recordings.js';
+import { devicePlaybackUriFor, redactRtsp, validatePlaybackUri } from '../lib/playback.js';
 import type { SegmentDownloader } from './download.js';
 import { ExportCanceledError, type ExportRunner } from './ffmpeg.js';
 import { reconcileExportDir } from './export-files.js';
@@ -14,7 +15,10 @@ export interface ExportRequest {
   start: string;
   end: string;
   format?: 'mp4';
-  /** Device playback URI from the search result; required for the IMKH fallback. */
+  /**
+   * Device playback URI from the search result. When present, its `name`/`size`
+   * identify the segment file on the download URI.
+   */
   playbackUri?: string;
 }
 
@@ -59,8 +63,19 @@ export interface ExportQueueLogger {
 export interface ExportQueueOptions {
   config: AppConfig;
   runner: ExportRunner;
-  /** Fallback for firmware whose playback RTSP rejects Digest. */
-  downloader?: SegmentDownloader;
+  /**
+   * IMKH download transport. Every export runs through the download path and
+   * never attempts recorded RTSP.
+   */
+  downloader: SegmentDownloader;
+  /**
+   * Called before a job runs; awaited before spawn. Throwing
+   * `ExportCanceledError` (or aborting via the signal) cancels the job
+   * instead of running it; any other error is logged and the job runs.
+   */
+  beforeRun?: (signal: AbortSignal) => void | Promise<void>;
+  /** Called when the queue goes idle, so a paused preview pass can resume. */
+  onIdle?: () => void;
   logger?: ExportQueueLogger;
   now?: () => number;
   maxDurationSeconds?: number;
@@ -79,7 +94,9 @@ const DEFAULT_MAX_BYTES = 5 * 1024 * 1024 * 1024;
 export class ExportQueue {
   private readonly config: AppConfig;
   private readonly runner: ExportRunner;
-  private readonly downloader: SegmentDownloader | undefined;
+  private readonly downloader: SegmentDownloader;
+  private readonly beforeRun: ((signal: AbortSignal) => void | Promise<void>) | undefined;
+  private readonly onIdle: (() => void) | undefined;
   private readonly logger: ExportQueueLogger | undefined;
   private readonly now: () => number;
   private readonly maxDurationSeconds: number;
@@ -90,12 +107,16 @@ export class ExportQueue {
   private cleanupTimer: NodeJS.Timeout | undefined;
   private current: ExportJobRecord | undefined;
   private controller: AbortController | undefined;
+  /** Settle promise for the running job; `cancelCurrent` awaits it. */
+  private activeRun: Promise<void> | undefined;
   private shutdown = false;
 
   constructor(options: ExportQueueOptions) {
     this.config = options.config;
     this.runner = options.runner;
     this.downloader = options.downloader;
+    this.beforeRun = options.beforeRun;
+    this.onIdle = options.onIdle;
     this.logger = options.logger;
     this.now = options.now ?? Date.now;
     this.maxDurationSeconds = options.maxDurationSeconds ?? 60 * 60;
@@ -159,6 +180,20 @@ export class ExportQueue {
           error instanceof Error ? error.message : 'invalid playbackUri',
         );
       }
+      // With name/size present the device ignores starttime and delivers the
+      // segment head, so a mid-segment start would export the wrong range.
+      // A missing starttime cannot be verified, and deviceTime truncates a
+      // fractional-second start, so both fail closed under the same guard.
+      const params = new URL(playbackUri).searchParams;
+      if (
+        (params.has('name') || params.has('size')) &&
+        (params.get('starttime') !== deviceTime(startMs) || startMs % 1000 !== 0)
+      ) {
+        throw new ExportRequestError(
+          'invalid_request',
+          'export must start at the beginning of the recording in playbackUri',
+        );
+      }
     }
 
     for (const job of this.jobs.values()) {
@@ -190,7 +225,10 @@ export class ExportQueue {
     };
 
     this.jobs.set(id, record);
-    this.logger?.info?.({ id, channel: record.channel }, 'export queued');
+    this.logger?.info?.(
+      { id, channel: record.channel, start: record.start, end: record.end },
+      'export queued',
+    );
     setImmediate(() => void this.pump());
     return toView(record);
   }
@@ -203,6 +241,26 @@ export class ExportQueue {
 
   list(): ExportJobView[] {
     return [...this.jobs.values()].map(toView);
+  }
+
+  /** True while a job is running. */
+  isRunning(): boolean {
+    return this.current !== undefined;
+  }
+
+  /**
+   * Cancel the running job, if any, and resolve only after its runner has
+   * settled (ffmpeg exited, escalating to SIGKILL if needed). Queued jobs
+   * are untouched. Retained queue operation (tests drive cancellation
+   * through it); no HTTP route exposes per-job cancel — shutdown uses
+   * `cancelAll`.
+   */
+  async cancelCurrent(): Promise<void> {
+    const run = this.activeRun;
+    if (!run || this.current === undefined) return;
+    this.controller?.abort();
+    this.runner.cancel();
+    await run.catch(() => undefined);
   }
 
   /** Absolute path for a completed download; throws when it is not ready. */
@@ -277,33 +335,55 @@ export class ExportQueue {
     job.startedAt = new Date(this.now()).toISOString();
     const controller = new AbortController();
     this.controller = controller;
-    this.logger?.info?.({ id: job.id }, 'export started');
+    this.logger?.info?.(
+      { id: job.id, channel: job.channel, start: job.start, end: job.end },
+      'export started',
+    );
 
+    const running = this.execute(job, controller);
+    this.activeRun = running;
     try {
-      await mkdir(this.config.EXPORT_DIR, { recursive: true });
-      const downloader = this.downloader;
-      const playbackUri = job.playbackUri;
-      let result: { bytes: number };
-
-      if (downloader && playbackUri) {
-        // Prefer the download path when the client supplied a playback URI.
-        // Recorded RTSP returns 401 on this firmware, so probing it first would
-        // spend a failed device authentication on every export.
-        try {
-          result = await this.runDownloaded(job, downloader, playbackUri, controller.signal);
-        } catch (error) {
-          if (error instanceof ExportCanceledError || controller.signal.aborted) throw error;
-          if (error instanceof ExportRequestError) throw error;
-          this.logger?.warn?.(
-            { id: job.id, reason: redactRtsp(messageOf(error)) },
-            'download export failed; falling back to RTSP',
-          );
-          await unlink(job.filePath).catch(() => undefined);
-          result = await this.runRtsp(job, controller.signal);
-        }
-      } else {
-        result = await this.runRtsp(job, controller.signal);
+      await running;
+    } finally {
+      if (this.activeRun === running) this.activeRun = undefined;
+      if (this.current === job) this.current = undefined;
+      if (this.controller === controller) this.controller = undefined;
+      try {
+        this.onIdle?.();
+      } catch (error) {
+        this.logger?.warn?.(
+          { id: job.id, reason: redactRtsp(messageOf(error)) },
+          'export idle hook failed',
+        );
       }
+      // The next job starts only here, after the runner has settled.
+      void this.pump();
+    }
+  }
+
+  private async execute(job: ExportJobRecord, controller: AbortController): Promise<void> {
+    try {
+      try {
+        await this.beforeRun?.(controller.signal);
+      } catch (error) {
+        // Cancellation is a decision, not a hook failure: honor it.
+        if (error instanceof ExportCanceledError || controller.signal.aborted) throw error;
+        this.logger?.warn?.(
+          { id: job.id, reason: redactRtsp(messageOf(error)) },
+          'export beforeRun hook failed',
+        );
+      }
+      if (controller.signal.aborted) throw new ExportCanceledError();
+      await mkdir(this.config.EXPORT_DIR, { recursive: true });
+      // IMKH-only: ContentMgmt/download does not consume the recorded RTSP
+      // slot, so exports run alongside playback instead of contending for
+      // (or failing on) it. No RTSP attempt is made.
+      const result = await this.runDownloaded(
+        job,
+        this.downloader,
+        job.playbackUri,
+        controller.signal,
+      );
 
       if (result.bytes > this.maxBytes) {
         await unlink(job.filePath).catch(() => undefined);
@@ -317,7 +397,10 @@ export class ExportQueue {
       job.progress = 100;
       job.bytes = result.bytes;
       job.finishedAt = new Date(this.now()).toISOString();
-      this.logger?.info?.({ id: job.id, bytes: result.bytes }, 'export finished');
+      this.logger?.info?.(
+        { id: job.id, channel: job.channel, bytes: result.bytes },
+        'export finished',
+      );
     } catch (error) {
       await unlink(job.filePath).catch(() => undefined);
       job.finishedAt = new Date(this.now()).toISOString();
@@ -327,44 +410,36 @@ export class ExportQueue {
       } else {
         job.status = 'failed';
         job.error = redactRtsp(error instanceof Error ? error.message : String(error));
-        this.logger?.warn?.({ id: job.id, reason: job.error }, 'export failed');
+        this.logger?.warn?.(
+          { id: job.id, channel: job.channel, reason: job.error },
+          'export failed',
+        );
       }
-    } finally {
-      if (this.current === job) this.current = undefined;
-      if (this.controller === controller) this.controller = undefined;
-      void this.pump();
     }
-  }
-
-  private async runRtsp(job: ExportJobRecord, signal: AbortSignal): Promise<{ bytes: number }> {
-    const source = playbackSourceFor(this.config, {
-      channel: job.channel,
-      start: job.start,
-      end: job.end,
-    });
-    return this.runner.run({
-      source,
-      durationSeconds: job.durationSeconds,
-      outputPath: job.filePath,
-      input: 'rtsp',
-      signal,
-      onProgress: ({ percent }) => {
-        if (job.status === 'running') job.progress = Math.min(99, Math.max(0, percent));
-      },
-    });
   }
 
   private async runDownloaded(
     job: ExportJobRecord,
     downloader: SegmentDownloader,
-    playbackUri: string,
+    playbackUri: string | undefined,
     signal: AbortSignal,
   ): Promise<{ bytes: number }> {
     const downloadedPath = `${job.filePath}.imkh`;
     try {
-      const expectedBytes = sizeFromPlaybackUri(playbackUri);
+      const expectedBytes = playbackUri ? sizeFromPlaybackUri(playbackUri) : undefined;
+      // Route through the shared builder. With a search playbackUri, its
+      // name/size are kept and starttime is substituted with the segment
+      // start. Without one, the builder falls back to starttime=job.start
+      // on the plain tracks path; whether the device honors starttime
+      // without name/size is verified in the P36-06 device gate (D3).
+      const downloadUri = devicePlaybackUriFor(this.config, {
+        channel: job.channel,
+        start: job.start,
+        end: job.end,
+        ...(playbackUri ? { playbackUri } : {}),
+      });
       const downloaded = await downloader.download({
-        playbackUri,
+        playbackUri: downloadUri,
         outputPath: downloadedPath,
         ...(expectedBytes ? { expectedBytes } : {}),
         signal,

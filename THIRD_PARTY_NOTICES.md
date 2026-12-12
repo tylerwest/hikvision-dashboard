@@ -39,10 +39,10 @@ SOFTWARE.
 The image installs Debian's `ffmpeg` package. Debian builds ffmpeg with
 GPL-licensed components, so the distributed binaries are covered by the GNU
 General Public License, version 2 or later. The image contains an unmodified
-package from Debian bookworm.
+package from Debian trixie.
 
 - Source: <https://ffmpeg.org/download.html>
-- Debian source package: <https://packages.debian.org/source/bookworm/ffmpeg>
+- Debian source package: <https://packages.debian.org/source/trixie/ffmpeg>
 - License text: `/usr/share/common-licenses/GPL-2` in the image
 
 ## s6-overlay

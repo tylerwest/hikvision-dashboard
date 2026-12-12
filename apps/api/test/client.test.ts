@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { Response, type RequestInit } from 'undici';
 import { IsapiClient } from '../src/isapi/client.js';
 import {
@@ -26,6 +26,10 @@ function headersOf(init: RequestInit | undefined): Record<string, string> {
 function makeClient(
   fetchImpl: (url: string, init?: RequestInit) => Promise<Response>,
   nonceCache = new NonceCache(),
+  extra: {
+    logger?: ConstructorParameters<typeof IsapiClient>[0]['logger'];
+    slowRequestMs?: number;
+  } = {},
 ): IsapiClient {
   return new IsapiClient({
     host: '192.0.2.10',
@@ -34,7 +38,16 @@ function makeClient(
     pass: 'test-password',
     fetchImpl,
     nonceCache,
+    ...extra,
   });
+}
+
+function fakeLogger() {
+  return {
+    debug: vi.fn(),
+    info: vi.fn(),
+    warn: vi.fn(),
+  };
 }
 
 describe('IsapiClient', () => {
@@ -300,5 +313,218 @@ describe('IsapiClient', () => {
     expect(binary.contentType).toBe('image/jpeg');
     expect(Buffer.concat(chunks).equals(Buffer.from([0xff, 0xd8, 0xff]))).toBe(true);
     expect(signal).toBeUndefined();
+  });
+
+  it('aborts a hanging binary request on the caller signal (no timeout applies)', async () => {
+    const cache = new NonceCache();
+    cache.set({ realm: 'DVRNVRDVS', nonce: 'nonce-1', qop: 'auth', algorithm: 'MD5' });
+    let fetchSignal: AbortSignal | undefined;
+    const client = makeClient(
+      (_url, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          fetchSignal = init?.signal;
+          init?.signal?.addEventListener('abort', () => {
+            const error = new Error('aborted');
+            error.name = 'AbortError';
+            reject(error);
+          });
+        }),
+      cache,
+    );
+    const controller = new AbortController();
+
+    const pending = client.postBinary(
+      '/ISAPI/ContentMgmt/download',
+      '<downloadRequest/>',
+      controller.signal,
+    );
+    for (let attempt = 0; attempt < 100 && !fetchSignal; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    expect(fetchSignal).toBeInstanceOf(AbortSignal);
+    controller.abort();
+
+    // No timeout is configured for binary requests, so the caller abort is
+    // the only signal; it surfaces through the existing abort mapping.
+    await expect(pending).rejects.toBeInstanceOf(IsapiTimeoutError);
+    await expect(pending).rejects.toMatchObject({ code: 'timeout', requestDispatched: true });
+  });
+
+  it('rejects a queued binary request promptly on caller abort, without dispatching it', async () => {
+    const cache = new NonceCache();
+    cache.set({ realm: 'DVRNVRDVS', nonce: 'nonce-1', qop: 'auth', algorithm: 'MD5' });
+    let calls = 0;
+    let releaseFirst!: (response: Response) => void;
+    const client = makeClient((_url, init) => {
+      calls += 1;
+      if (calls === 1) {
+        return new Promise<Response>((resolve, reject) => {
+          releaseFirst = resolve;
+          init?.signal?.addEventListener('abort', () => {
+            const error = new Error('aborted');
+            error.name = 'AbortError';
+            reject(error);
+          });
+        });
+      }
+      return Promise.resolve(
+        new Response(new Uint8Array([0xff, 0xd8]), {
+          status: 200,
+          headers: { 'content-type': 'image/jpeg' },
+        }),
+      );
+    }, cache);
+
+    const firstController = new AbortController();
+    const first = client.getBinary('/ISAPI/first', firstController.signal);
+    for (let attempt = 0; attempt < 100 && calls === 0; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    expect(calls).toBe(1);
+
+    const secondController = new AbortController();
+    const second = client.getBinary('/ISAPI/second', secondController.signal);
+    secondController.abort();
+
+    // Rejects while the first request is still hanging, ahead of it in the
+    // queue: proof the abort raced the queue wait, not the predecessor.
+    await expect(second).rejects.toBeInstanceOf(IsapiTimeoutError);
+    await expect(second).rejects.toMatchObject({ code: 'timeout', requestDispatched: false });
+    expect(calls).toBe(1);
+
+    // The first request is untouched by the queued abort and still completes.
+    releaseFirst(
+      new Response(new Uint8Array([0xff, 0xd8, 0xff]), {
+        status: 200,
+        headers: { 'content-type': 'image/jpeg' },
+      }),
+    );
+    const binary = await first;
+    const chunks: Buffer[] = [];
+    for await (const chunk of binary.stream) {
+      chunks.push(Buffer.from(chunk as Buffer));
+    }
+    expect(Buffer.concat(chunks).equals(Buffer.from([0xff, 0xd8, 0xff]))).toBe(true);
+
+    // When the queue reaches the aborted request it must skip dispatch.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(calls).toBe(1);
+
+    // The queue is healthy afterwards.
+    const third = await client.getBinary('/ISAPI/third');
+    expect(third.contentType).toBe('image/jpeg');
+    expect(calls).toBe(2);
+  });
+
+  it('rejects a queued request promptly on caller abort when a timeout also applies', async () => {
+    const cache = new NonceCache();
+    cache.set({ realm: 'DVRNVRDVS', nonce: 'nonce-1', qop: 'auth', algorithm: 'MD5' });
+    let calls = 0;
+    const client = makeClient((_url, init) => {
+      calls += 1;
+      if (calls === 1) {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            const error = new Error('aborted');
+            error.name = 'AbortError';
+            reject(error);
+          });
+        });
+      }
+      return Promise.resolve(new Response(DEVICE_INFO_XML, { status: 200 }));
+    }, cache);
+
+    const firstController = new AbortController();
+    const first = client.get('/ISAPI/first', { signal: firstController.signal });
+    for (let attempt = 0; attempt < 100 && calls === 0; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    expect(calls).toBe(1);
+
+    const secondController = new AbortController();
+    const second = client.get('/ISAPI/second', {
+      timeoutMs: 5_000,
+      signal: secondController.signal,
+    });
+    secondController.abort();
+
+    // The caller signal wins while queued, long before the 5 s timeout and
+    // before the hanging first request settles.
+    await expect(second).rejects.toBeInstanceOf(IsapiTimeoutError);
+    await expect(second).rejects.toMatchObject({ code: 'timeout', requestDispatched: false });
+    expect(calls).toBe(1);
+
+    // The first request remains cleanly cancellable afterwards.
+    firstController.abort();
+    await expect(first).rejects.toBeInstanceOf(IsapiTimeoutError);
+    await expect(first).rejects.toMatchObject({ code: 'timeout', requestDispatched: true });
+
+    // The aborted queued request never dispatches once the queue reaches it.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(calls).toBe(1);
+
+    const recovered = await client.get<{ DeviceInfo: { model: string } }>(
+      '/ISAPI/System/deviceInfo',
+    );
+    expect(recovered.DeviceInfo.model).toBe('TEST-NVR-MODEL');
+    expect(calls).toBe(2);
+  });
+
+  it('warns with queue wait on timeout and slow requests', async () => {
+    const logger = fakeLogger();
+    const slow = makeClient(
+      async () => {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        return new Response(DEVICE_INFO_XML, { status: 200 });
+      },
+      new NonceCache(),
+      { logger, slowRequestMs: 10 },
+    );
+    await slow.get('/ISAPI/System/deviceInfo');
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ path: '/ISAPI/System/deviceInfo', status: 200 }),
+      'isapi request slow',
+    );
+
+    const timingOut = makeClient(
+      async (_url, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            const error = new Error('aborted');
+            error.name = 'AbortError';
+            reject(error);
+          });
+        }),
+      new NonceCache(),
+      { logger },
+    );
+    await expect(
+      timingOut.get('/ISAPI/System/deviceInfo', { timeoutMs: 10 }),
+    ).rejects.toBeInstanceOf(IsapiTimeoutError);
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ code: 'timeout', timeoutMs: 10 }),
+      'isapi request timed out',
+    );
+  });
+
+  it('warns on network failure with the OS cause code and no credentials', async () => {
+    const logger = fakeLogger();
+    const client = makeClient(
+      async () => {
+        const error = new Error('fetch failed', {
+          cause: Object.assign(new Error('connect refused'), { code: 'ECONNREFUSED' }),
+        });
+        throw error;
+      },
+      new NonceCache(),
+      { logger },
+    );
+
+    await expect(client.get('/ISAPI/System/deviceInfo')).rejects.toBeInstanceOf(Error);
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ code: 'network_error', causeCode: 'ECONNREFUSED' }),
+      'isapi request failed',
+    );
+    expect(JSON.stringify(logger.warn.mock.calls)).not.toContain('test-password');
   });
 });

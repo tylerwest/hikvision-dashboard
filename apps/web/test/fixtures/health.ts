@@ -11,6 +11,7 @@ export interface HealthFixtureOptions {
   warnings?: string[];
   media?: { reachable: boolean; checkedAt: string } | null;
   accountLock?: { retryAfterSeconds: number } | null;
+  networkRxBytesPerSecond?: number | null;
 }
 
 export function healthDocument(options: HealthFixtureOptions = {}) {
@@ -39,6 +40,8 @@ export function healthDocument(options: HealthFixtureOptions = {}) {
       { id: 4, name: 'Camera 4', online: false },
     ],
     media: options.media ?? { reachable: true, checkedAt },
+    networkRxBytesPerSecond:
+      'networkRxBytesPerSecond' in options ? options.networkRxBytesPerSecond : 12_500_000,
     warnings: options.warnings ?? [],
   };
 }

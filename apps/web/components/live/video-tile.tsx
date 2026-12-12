@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { useToast } from '@/components/shell/toast-provider';
 import { useIdleVisibility } from '@/hooks/use-visible';
 import { useLivePlayer } from '@/hooks/use-live-player';
 import { downloadSnapshot } from '@/lib/snapshot';
@@ -13,8 +14,9 @@ export interface VideoTileProps {
   focused: boolean;
   /** False when a 1×1 layout has another focused channel in the slot. */
   slotVisible: boolean;
+  /** Increments when the device recovers; the tile reattaches without a click. */
+  recoveryKey?: number;
   onFocus: () => void;
-  onToast: (message: string, tone: 'error' | 'info') => void;
 }
 
 export function VideoTile({
@@ -22,13 +24,14 @@ export function VideoTile({
   media,
   focused,
   slotVisible,
+  recoveryKey = 0,
   onFocus,
-  onToast,
 }: VideoTileProps) {
+  const { notify } = useToast();
   const containerRef = useRef<HTMLElement | null>(null);
   const [fullscreen, setFullscreen] = useState(false);
   const [stopped, setStopped] = useState(false);
-  const { active } = useIdleVisibility(containerRef, {
+  const { active, visible } = useIdleVisibility(containerRef, {
     timeoutMs: 30_000,
     enabled: slotVisible,
   });
@@ -39,8 +42,34 @@ export function VideoTile({
     source,
     media,
     enabled: !stopped && active && slotVisible,
-    onError: (message) => onToast(`${channel.name}: ${message}`, 'error'),
+    onError: (message) => notify(`${channel.name}: ${message}`, 'error'),
   });
+
+  // After the device comes back, attach again even if the tile had already
+  // exhausted its reconnect budget and was waiting for a manual Retry.
+  const seenRecoveryKey = useRef(recoveryKey);
+  const retry = player.retry;
+  const playerState = player.state;
+  const playerStalled = player.stalled;
+  useEffect(() => {
+    if (recoveryKey === seenRecoveryKey.current) return;
+    // A tile that is playing and progressing needs no recovery nudge.
+    if (playerState === 'playing' && !playerStalled) {
+      seenRecoveryKey.current = recoveryKey;
+      return;
+    }
+    // A manually stopped tile must not wake a stream just because the
+    // device recovered; Start connects it again.
+    if (stopped) {
+      seenRecoveryKey.current = recoveryKey;
+      return;
+    }
+    // Hidden tab or offscreen tile: leave the key unconsumed so regaining
+    // visibility retries the exhausted tile (this effect reruns then).
+    if (!visible || document.visibilityState !== 'visible') return;
+    seenRecoveryKey.current = recoveryKey;
+    retry();
+  }, [recoveryKey, stopped, retry, playerState, playerStalled, visible]);
 
   useEffect(() => {
     const onFullscreenChange = () => {
@@ -62,7 +91,7 @@ export function VideoTile({
       if (document.fullscreenElement) await document.exitFullscreen();
       await element.requestFullscreen();
     } catch (error) {
-      onToast(
+      notify(
         `Fullscreen is unavailable: ${error instanceof Error ? error.message : 'unknown error'}`,
         'error',
       );
@@ -72,9 +101,9 @@ export function VideoTile({
   const handleSnapshot = async () => {
     try {
       const filename = await downloadSnapshot(channel);
-      onToast(`Downloaded ${filename}`, 'info');
+      notify(`Downloaded ${filename}`, 'info');
     } catch (error) {
-      onToast(
+      notify(
         error instanceof Error ? error.message : 'Snapshot failed. The tile is still playing.',
         'error',
       );
@@ -93,7 +122,8 @@ export function VideoTile({
   };
 
   const idle = !active && !stopped;
-  const label = stateLabel(player.state, { stopped, idle });
+  const showStalled = player.state === 'playing' && player.stalled && !idle && !stopped;
+  const label = stateLabel(player.state, { stopped, idle, stalled: showStalled });
   const showOverlay = player.state !== 'playing' || idle;
 
   return (
@@ -122,13 +152,19 @@ export function VideoTile({
 
       <header className="tile-header">
         <span
-          className={`status-dot ${player.state === 'playing' ? 'online' : 'pending'}`}
+          className={`status-dot ${
+            player.state === 'playing' ? (showStalled ? 'warning' : 'online') : 'pending'
+          }`}
           aria-hidden="true"
         />
         <span className="tile-name">{channel.name}</span>
         <span className="tile-channel-id">CH {channel.id}</span>
         <span className="tile-stream">{sourceKind === 'main' ? 'Main' : 'Sub'}</span>
-        <span className={`tile-state tile-state-${player.state}`}>{label}</span>
+        <span
+          className={`tile-state tile-state-${player.state}${showStalled ? ' tile-state-stalled' : ''}`}
+        >
+          {label}
+        </span>
       </header>
 
       {showOverlay ? (
@@ -160,7 +196,7 @@ export function VideoTile({
           ) : player.state === 'error' ? (
             <>
               <p className="tile-overlay-title">Stream unavailable</p>
-              <p className="muted small">Check the media server, then retry the tile.</p>
+              <p className="muted small">The device or media server is not answering.</p>
               <button type="button" className="button primary" onClick={player.retry}>
                 Retry
               </button>

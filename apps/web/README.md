@@ -7,9 +7,10 @@ download), the read-only system pages (system, time, network, storage, channels,
 users), the editors and audit log, and the Events page. Live
 video uses WebRTC/WHEP first, then MSE, then HLS (`hls.js`), with snapshots,
 fullscreen, reconnect, and idle teardown. Recorded playback uses the API's
-IMKH-to-MSE bridge because the NVR rejects recorded RTSP with `401`; exports use
-the same IMKH fallback. System pages render live device data behind a shared warning
-banner, and the app ships a PWA manifest plus an offline shell.
+MSE bridge over recorded RTSP; exports download the segment over
+`ContentMgmt/download` and remux it server-side. System pages render live
+device data behind a shared warning banner, and the app ships a PWA manifest
+plus an offline shell.
 
 ## Deployment model
 
@@ -55,25 +56,25 @@ the Fastify service so cookies and CSRF stay same-origin:
 
 ## Routes
 
-| Route                   | Purpose                                                           |
-| ----------------------- | ----------------------------------------------------------------- |
-| `/login`                | Credential form; generic failure message; returns to `?next=`.    |
-| `/setup`                | First-run NVR connection wizard; public only while unconfigured.  |
-| `/`                     | Authenticated dashboard with the live grid and health strip.      |
-| `/playback`             | Calendar, newest-first segments, timeline player, download.       |
-| `/events`               | Polled recent recordings with the documented delay.               |
-| `/channels`             | All channels plus admin-only name/stream/plan/geometry editing.   |
-| `/system`               | Device identity, CPU/memory, uptime, warnings.                    |
-| `/system/configuration` | Stored NVR connection, preview retention, deployment facts.       |
-| `/system/time`          | Device local time, time-zone editor, and NTP server config.       |
-| `/system/network`       | IP/mask/gateway, DNS servers, MAC address, and an UPnP toggle.    |
-| `/system/storage`       | Disk health, capacity, free space, rolling work mode.             |
-| `/system/users`         | Admin-only device account list.                                   |
-| `/system/audit`         | Admin-only write audit log with a change summary.                 |
-| `/system/logs`          | Device log search by major/minor type and time range, CSV export. |
-| `/system/tasks`         | Background timeline-preview task, queue, and storage summary.     |
-| `/offline`              | Cached PWA shell shown when the network is unavailable.           |
-| `/logout`               | Client-side logout action; also available from the user menu.     |
+| Route                   | Purpose                                                               |
+| ----------------------- | --------------------------------------------------------------------- |
+| `/login`                | Credential form; generic failure message; returns to `?next=`.        |
+| `/setup`                | First-run NVR connection wizard; public only while unconfigured.      |
+| `/`                     | Authenticated dashboard with the live grid and health strip.          |
+| `/playback`             | Calendar, newest-first segments, timeline player, download.           |
+| `/events`               | Polled recent recordings with the documented delay.                   |
+| `/channels`             | All channels plus admin-only name/stream/plan/geometry editing.       |
+| `/system`               | Device identity, CPU/memory, uptime, warnings.                        |
+| `/system/configuration` | Stored NVR connection, preview retention/bandwidth, deployment facts. |
+| `/system/time`          | Device local time, time-zone editor, and NTP server config.           |
+| `/system/network`       | IP/mask/gateway, DNS servers, MAC address, and an UPnP toggle.        |
+| `/system/storage`       | Disk health, capacity, free space, rolling work mode.                 |
+| `/system/users`         | Admin-only device account list.                                       |
+| `/system/audit`         | Admin-only write audit log with a change summary.                     |
+| `/system/logs`          | Device log search by major/minor type and time range, CSV export.     |
+| `/system/tasks`         | Background timeline-preview task, queue, and storage summary.         |
+| `/offline`              | Cached PWA shell shown when the network is unavailable.               |
+| `/logout`               | Client-side logout action; also available from the user menu.         |
 
 ## Live view
 
@@ -81,8 +82,14 @@ the Fastify service so cookies and CSRF stay same-origin:
   placeholders, and focus state.
 - `components/live/video-tile.tsx` — transport player, focus, fullscreen,
   snapshot, stop/retry, and status overlays.
-- `hooks/use-live-player.ts` — WebRTC → MSE → HLS selection, last-working
+- `hooks/use-live-player.ts` - WebRTC → MSE → HLS selection, last-working
   transport remembered per browser, and 1/2/4/8/16/30 s reconnect backoff.
+  A live tile whose playhead stops advancing shows **Reconnecting** after 4 s
+  and reconnects through the same backoff at 10 s; the reconnect budget
+  resets only after 30 s of continuous progress. The first healthy health
+  poll after a degraded one retries every tile that had exhausted it. This
+  is what makes an NVR reboot a non-event: the tile freezes for a few
+  seconds instead of claiming Live.
 - Firefox fails WebRTC ICE on this host and plays through MSE; stopping an MSE
   tile aborts its fetch so go2rtc releases the producer.
 - `hooks/use-visible.ts` — releases a source after 30 s hidden or offscreen.
@@ -130,7 +137,12 @@ second timer.
   blank password keeps the saved one; a save restarts the API and signs the
   operator out. It also sets preview retention (`1`–`30` days, default `1`):
   saving asks for confirmation because the scheduler deletes older previews.
-  NTP is configured on the Time page.
+  A Bandwidth section caps background preview downloads (default: 70% of
+  18 MB/s total from the NVR); the footer status bar shows the live
+  inbound rate, polled every 2 s from container counters only.
+  A Device section restarts the NVR (confirmed, audited); live view and
+  playback recover on their own when it returns. NTP is configured on the
+  Time page.
 - `components/shell/setup-gate.tsx` redirects a signed-in dashboard to `/setup`
   only when the API explicitly reports that configuration is missing or invalid.
 - `components/system/warning-banner.tsx` is shared by every system page. It
@@ -210,16 +222,19 @@ second timer.
   device-clock window so archive timestamps align. Rows are de-duplicated by
   playback URI.
 - `/playback` is one player and one recording at a time. The device's current day
-  is selected on first load and its newest segment is selected, but the device
-  download waits for Play so timeline previews stay fast. If that day has no
+  is selected on first load and its newest segment is selected and waiting;
+  press Play to open it. If that day has no
   footage, the newest recorded day in the month is selected. Event links carry
   `channel`, `start`, `end`, and `autoplay=1` and open the exact segment. The
   Latest jump searches back up to 12 months and shows an explicit empty-archive
   action when nothing is found. Segments are filtered to the selected day and
-  listed newest first; each row can
-  download the whole segment, which stops the player first because the recorder
-  rejects a download while a playback stream is open. Clicking the timeline seeks
-  to that time; dragging shows the playhead timestamp so the user can release at
+  listed newest first; each row can save the whole segment — a player that is
+  already playing keeps playing during the download. Clicking the timeline
+  seeks to that time; a seek landing inside the already-buffered range moves
+  locally without reopening the recording.
+  Recorded opening gets one long
+  attempt with an elapsed timer and Cancel; failure shows a manual Retry.
+  Dragging shows the playhead timestamp so the user can release at
   the time they want. Hovering or dragging also shows a preview card from the
   server's background index; the card's clock is the frame's own source time,
   and a miss reads "Preview not ready" rather than showing a frame from another
@@ -228,9 +243,10 @@ second timer.
   buffer so a long segment does not restart the player when the browser quota is
   reached.
 - `/system/tasks` shows the **Timeline previews** background task: the active
-  segment and progress, waiting queue, last result, live-view pause, playback
-  pause, and retention/storage summary. It polls while open and can pause or
-  resume the task.
+  segment and progress, waiting queue, last result, device-busy pause,
+  and retention/storage summary. It polls while open and can pause or
+  resume the task. Previews start paused; **Resume** on this page starts
+  them.
 - `public/manifest.webmanifest` and `public/sw.js` provide the installable PWA.
   The worker precaches the shell and excludes every `/api/` and `/ws/` request,
   so device data and credentials are never cached. `pwa-register.tsx` registers
@@ -321,16 +337,17 @@ REQUIRE_LIVE=1 pnpm --filter web test
 On PowerShell: `$env:REQUIRE_LIVE='1'; pnpm --filter web test`.
 
 `test/live-behavior.spec.ts` covers the grid, stop/start, idle
-teardown, reconnect backoff, snapshot error handling, and the health strip with
-a mocked media stack.
+teardown, reconnect backoff, frozen-stream recovery, reattach after device
+recovery, snapshot error handling, and the health strip with a mocked media
+stack.
 
 The playback suite (`test/playback.spec.ts`) mocks the recording, playback, and
 export APIs plus the media transport. It covers the calendar month view and
 recording-day marks, the timeline's segments/gaps and click/drag/wheel seek,
 play/pause, frame step, rate selection, snapshot download, and export job
 polling and download. The player prefers a session `mediaPath` (fragmented MP4
-over MSE from `GET /api/playback/:stream/media`) because recorded RTSP returns
-`401` on the reference firmware; the mocked suite exercises the mocked WebRTC
+over MSE from `GET /api/playback/:stream/media`, remuxed by the API from
+recorded RTSP); the mocked suite exercises the mocked WebRTC
 transport, so the direct-MSE branch is covered by the live suite instead.
 
 `test/live-playback.spec.ts` is the live counterpart (Chromium only). It derives

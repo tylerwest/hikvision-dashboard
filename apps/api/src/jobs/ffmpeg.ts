@@ -1,6 +1,72 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { stat, unlink } from 'node:fs/promises';
-import { redactRtsp } from '../lib/playback.js';
+import { isRecordedAuthFailure, isRecordedOpenRetryable, redactRtsp } from '../lib/playback.js';
+
+const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Retry-relevant facts about a failed attempt that the truncated error
+ * message cannot carry: whether any output/progress was produced, whether
+ * stderr ever showed an auth verdict, and whether ffmpeg never started.
+ */
+interface RecordedFailureMeta {
+  recordedPreOutput?: boolean;
+  recordedAuthFailure?: boolean;
+  recordedSpawnFailure?: boolean;
+}
+
+function tagRecordedFailure(error: Error, meta: RecordedFailureMeta): Error {
+  Object.assign(error, meta);
+  return error;
+}
+
+function recordedMeta(error: unknown): RecordedFailureMeta {
+  return error instanceof Error ? (error as Error & RecordedFailureMeta) : {};
+}
+
+/** Grace between SIGTERM and SIGKILL when a child will not exit. */
+const KILL_GRACE_MS = 5_000;
+
+/**
+ * Escalate a child kill: SIGTERM first (ffmpeg can exit cleanly), then
+ * SIGKILL after the grace window. Resolves once the child has closed — or
+ * the second grace expires, which cannot happen for a real SIGKILLed
+ * process and only bounds fake/hung children — so callers never settle
+ * while ffmpeg may still be running.
+ */
+async function terminateChild(
+  child: ChildProcess,
+  closed: Promise<void>,
+  graceMs: number,
+): Promise<void> {
+  try {
+    child.kill();
+  } catch {
+    return;
+  }
+  if (await raceClosed(closed, graceMs)) return;
+  try {
+    child.kill('SIGKILL');
+  } catch {
+    return;
+  }
+  await raceClosed(closed, graceMs);
+}
+
+function raceClosed(closed: Promise<void>, ms: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(false), ms);
+    timer.unref?.();
+    void closed.then(() => {
+      clearTimeout(timer);
+      resolve(true);
+    });
+  });
+}
 
 export interface ExportProgress {
   percent: number;
@@ -39,8 +105,19 @@ export class ExportCanceledError extends Error {
   }
 }
 
+export interface FfmpegLogger {
+  debug: (fields: object, message?: string) => void;
+  info: (fields: object, message?: string) => void;
+  warn: (fields: object, message?: string) => void;
+}
+
 export interface FfmpegExportRunnerOptions {
   ffmpegPath: string;
+  logger?: FfmpegLogger;
+  /** Grace between SIGTERM and SIGKILL on cancel/timeout. Test seam. */
+  killGraceMs?: number;
+  /** Test seam; defaults to `child_process.spawn`. */
+  spawnImpl?: typeof spawn;
 }
 
 /**
@@ -49,25 +126,41 @@ export interface FfmpegExportRunnerOptions {
  */
 export class FfmpegExportRunner implements ExportRunner {
   private readonly ffmpegPath: string;
+  private readonly logger: FfmpegLogger | undefined;
+  private readonly killGraceMs: number;
+  private readonly spawnImpl: typeof spawn;
   private active: ChildProcess | null = null;
+  /** Escalating cancel for the in-flight attempt; settled runs clear it. */
+  private cancelActive: (() => void) | undefined;
 
   constructor(options: FfmpegExportRunnerOptions) {
     this.ffmpegPath = options.ffmpegPath;
+    this.logger = options.logger;
+    this.killGraceMs = options.killGraceMs ?? KILL_GRACE_MS;
+    this.spawnImpl = options.spawnImpl ?? spawn;
   }
 
   cancel(): void {
-    this.active?.kill();
-    this.active = null;
+    this.cancelActive?.();
   }
 
   async run(options: ExportRunOptions): Promise<{ bytes: number }> {
+    const startedAt = Date.now();
     try {
       await this.runAttempt(options, 'copy');
     } catch (error) {
       if (error instanceof ExportCanceledError) throw error;
+      this.logger?.warn(
+        { mode: 'copy', reason: redactRtsp(messageOf(error)) },
+        'ffmpeg copy failed; trying transcode',
+      );
       await safeUnlink(options.outputPath);
       await this.runAttempt(options, 'transcode');
     }
+    this.logger?.debug(
+      { input: options.input ?? 'rtsp', durationMs: Date.now() - startedAt },
+      'ffmpeg export attempt finished',
+    );
 
     const info = await stat(options.outputPath);
     if (info.size === 0) {
@@ -79,17 +172,27 @@ export class FfmpegExportRunner implements ExportRunner {
   }
 
   private runAttempt(options: ExportRunOptions, mode: 'copy' | 'transcode'): Promise<void> {
+    this.logger?.debug(
+      { mode, input: options.input ?? 'rtsp', durationSeconds: options.durationSeconds },
+      'ffmpeg attempt started',
+    );
     const duration = Math.max(0.1, options.durationSeconds);
     const args = ['-hide_banner', '-nostdin', '-y'];
     if (options.input !== 'file') {
-      args.push('-rtsp_transport', 'tcp', '-rw_timeout', '30000000');
+      args.push('-rtsp_transport', 'tcp', '-timeout', '30000000');
     }
     args.push('-i', options.source, '-t', duration.toFixed(3));
+    if (options.input !== 'file') {
+      // Recorded RTSP advertises an audio track with no usable codec;
+      // mapping video only keeps copy/transcode from failing on it.
+      args.push('-map', '0:v:0');
+    }
 
     if (mode === 'copy') {
       args.push('-c', 'copy');
     } else {
-      args.push('-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-c:a', 'aac');
+      args.push('-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23');
+      if (options.input === 'file') args.push('-c:a', 'aac');
     }
     args.push('-movflags', '+faststart', '-progress', 'pipe:1', '-nostats', options.outputPath);
 
@@ -99,31 +202,47 @@ export class FfmpegExportRunner implements ExportRunner {
         return;
       }
 
-      const child = spawn(this.ffmpegPath, args, {
+      const child = this.spawnImpl(this.ffmpegPath, args, {
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
       });
       this.active = child;
       let stderr = '';
       let settled = false;
+      let terminating = false;
+      let resolveClosed!: () => void;
+      const closed = new Promise<void>((resolveClosedPromise) => {
+        resolveClosed = resolveClosedPromise;
+      });
 
       const finish = (error?: Error) => {
         if (settled) return;
         settled = true;
         options.signal?.removeEventListener('abort', onAbort);
         if (this.active === child) this.active = null;
+        if (this.cancelActive === requestCancel) this.cancelActive = undefined;
         if (error) reject(error);
         else resolve();
       };
 
-      const onAbort = () => {
-        child.kill();
-        finish(new ExportCanceledError());
+      // Cancel escalates SIGTERM -> SIGKILL and settles only after the
+      // child has closed, so the queue never pumps the next job while this
+      // ffmpeg is still running.
+      const requestCancel = () => {
+        if (settled || terminating) return;
+        terminating = true;
+        void (async () => {
+          await terminateChild(child, closed, this.killGraceMs);
+          finish(new ExportCanceledError());
+        })();
       };
+      this.cancelActive = requestCancel;
+
+      const onAbort = () => requestCancel();
       options.signal?.addEventListener('abort', onAbort, { once: true });
 
-      child.stdout.setEncoding('utf8');
-      child.stdout.on('data', (chunk: string) => {
+      child.stdout?.setEncoding('utf8');
+      child.stdout?.on('data', (chunk: string) => {
         for (const line of chunk.split(/\r?\n/)) {
           const seconds = progressSeconds(line);
           if (seconds !== undefined) {
@@ -135,18 +254,22 @@ export class FfmpegExportRunner implements ExportRunner {
         }
       });
 
-      child.stderr.setEncoding('utf8');
-      child.stderr.on('data', (chunk: string) => {
+      child.stderr?.setEncoding('utf8');
+      child.stderr?.on('data', (chunk: string) => {
         stderr = `${stderr}${chunk}`.slice(-4_000);
       });
 
       child.on('error', (error) => {
+        resolveClosed();
+        if (terminating) return;
         finish(
           new Error(`ffmpeg could not start (${this.ffmpegPath}): ${redactRtsp(error.message)}`),
         );
       });
 
       child.on('close', (code) => {
+        resolveClosed();
+        if (terminating || settled) return;
         if (code === 0) {
           finish();
           return;
@@ -163,20 +286,73 @@ export class FfmpegExportRunner implements ExportRunner {
   }
 }
 
+/** Gap between snapshot open retries. */
+const FRAME_RETRY_MS = 1_000;
+
 export class FfmpegFrameExtractor implements FrameExtractor {
   private readonly ffmpegPath: string;
+  private readonly logger: FfmpegLogger | undefined;
+  private readonly killGraceMs: number;
+  private readonly spawnImpl: typeof spawn;
 
   constructor(options: FfmpegExportRunnerOptions) {
     this.ffmpegPath = options.ffmpegPath;
+    this.logger = options.logger;
+    this.killGraceMs = options.killGraceMs ?? KILL_GRACE_MS;
+    this.spawnImpl = options.spawnImpl ?? spawn;
   }
 
-  extract(options: FrameExtractOptions): Promise<Buffer> {
-    const timeoutMs = options.timeoutMs ?? 30_000;
+  async extract(options: FrameExtractOptions): Promise<Buffer> {
+    const startedAt = Date.now();
+    const deadline = startedAt + (options.timeoutMs ?? 30_000);
+    let attempts = 0;
+    for (;;) {
+      attempts += 1;
+      try {
+        const frame = await this.extractOnce(options, Math.max(1_000, deadline - Date.now()));
+        this.logger?.debug(
+          { bytes: frame.length, attempts, durationMs: Date.now() - startedAt },
+          'ffmpeg snapshot extracted',
+        );
+        return frame;
+      } catch (error) {
+        // Same classification as the other recorded consumers: pre-output
+        // failures retry by default until the snapshot deadline; spawn
+        // failures, auth verdicts, and oversize output fail fast.
+        const meta = recordedMeta(error);
+        if (
+          meta.recordedSpawnFailure === true ||
+          meta.recordedAuthFailure === true ||
+          meta.recordedPreOutput === false ||
+          !isRecordedOpenRetryable(messageOf(error)) ||
+          Date.now() >= deadline
+        ) {
+          this.logger?.warn(
+            { attempts, durationMs: Date.now() - startedAt, reason: redactRtsp(messageOf(error)) },
+            'ffmpeg snapshot failed',
+          );
+          throw error;
+        }
+        if (attempts === 1) {
+          this.logger?.debug({ attempts }, 'ffmpeg snapshot open failed; retrying');
+        }
+        await delay(FRAME_RETRY_MS);
+      }
+    }
+  }
+
+  private extractOnce(options: FrameExtractOptions, timeoutMs: number): Promise<Buffer> {
     const args = [
       '-hide_banner',
       '-nostdin',
+      '-analyzeduration',
+      '10000000',
+      '-probesize',
+      '10000000',
       '-rtsp_transport',
       'tcp',
+      '-timeout',
+      '30000000',
       '-i',
       options.source,
       '-frames:v',
@@ -189,14 +365,20 @@ export class FfmpegFrameExtractor implements FrameExtractor {
     ];
 
     return new Promise<Buffer>((resolve, reject) => {
-      const child = spawn(this.ffmpegPath, args, {
+      const child = this.spawnImpl(this.ffmpegPath, args, {
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
       });
       const chunks: Buffer[] = [];
       let bytes = 0;
       let stderr = '';
+      let authFailureSeen = false;
       let settled = false;
+      let terminating = false;
+      let resolveClosed!: () => void;
+      const closed = new Promise<void>((resolveClosedPromise) => {
+        resolveClosed = resolveClosedPromise;
+      });
 
       const finish = (error?: Error) => {
         if (settled) return;
@@ -206,43 +388,70 @@ export class FfmpegFrameExtractor implements FrameExtractor {
         else resolve(Buffer.concat(chunks));
       };
 
+      // Timeout and oversize escalate SIGTERM -> SIGKILL and settle only
+      // after the child closes, so the slot is really free afterwards.
+      const terminateAndFinish = (error: Error) => {
+        if (settled || terminating) return;
+        terminating = true;
+        void (async () => {
+          await terminateChild(child, closed, this.killGraceMs);
+          finish(
+            tagRecordedFailure(error, {
+              // Byte count, not buffered chunks: the oversize chunk is
+              // rejected before buffering but is still produced output.
+              recordedPreOutput: bytes === 0,
+              recordedAuthFailure: authFailureSeen,
+            }),
+          );
+        })();
+      };
+
       const timer = setTimeout(() => {
-        child.kill();
-        finish(new Error('ffmpeg snapshot timed out'));
+        terminateAndFinish(new Error('ffmpeg snapshot timed out'));
       }, timeoutMs);
       timer.unref?.();
 
-      child.stdout.on('data', (chunk: Buffer) => {
+      child.stdout?.on('data', (chunk: Buffer) => {
         bytes += chunk.length;
         if (bytes > 20 * 1024 * 1024) {
-          child.kill();
-          finish(new Error('ffmpeg snapshot produced too much data'));
+          terminateAndFinish(new Error('ffmpeg snapshot produced too much data'));
           return;
         }
         chunks.push(chunk);
       });
 
-      child.stderr.setEncoding('utf8');
-      child.stderr.on('data', (chunk: string) => {
+      child.stderr?.setEncoding('utf8');
+      child.stderr?.on('data', (chunk: string) => {
+        if (!authFailureSeen && isRecordedAuthFailure(chunk)) authFailureSeen = true;
         stderr = `${stderr}${chunk}`.slice(-4_000);
       });
 
       child.on('error', (error) => {
+        resolveClosed();
+        if (terminating) return;
         finish(
-          new Error(`ffmpeg could not start (${this.ffmpegPath}): ${redactRtsp(error.message)}`),
+          tagRecordedFailure(
+            new Error(`ffmpeg could not start (${this.ffmpegPath}): ${redactRtsp(error.message)}`),
+            { recordedSpawnFailure: true, recordedPreOutput: false },
+          ),
         );
       });
 
       child.on('close', (code) => {
+        resolveClosed();
+        if (terminating || settled) return;
         if (code === 0 && chunks.length > 0) {
           finish();
           return;
         }
         finish(
-          new Error(
-            `ffmpeg snapshot failed: ${redactRtsp(
-              stderr.trim().split(/\r?\n/).slice(-3).join(' ') || `exit ${code ?? 'unknown'}`,
-            )}`,
+          tagRecordedFailure(
+            new Error(
+              `ffmpeg snapshot failed: ${redactRtsp(
+                stderr.trim().split(/\r?\n/).slice(-3).join(' ') || `exit ${code ?? 'unknown'}`,
+              )}`,
+            ),
+            { recordedPreOutput: bytes === 0, recordedAuthFailure: authFailureSeen },
           ),
         );
       });

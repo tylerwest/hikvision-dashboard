@@ -8,4 +8,4 @@ PGID="${PGID:-100}"
 
 chown -R "$PUID:$PGID" /data 2>/dev/null || true
 chown -R "$PUID:$PGID" /app/web/.next /app/apps/api 2>/dev/null || true
-chown -R "$PUID:$PGID" /var/log/s6 2>/dev/null || true
+chown -R "$PUID:$PGID" "${LOG_DIR:-/data/logs}" 2>/dev/null || true
