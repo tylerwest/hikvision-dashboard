@@ -225,9 +225,6 @@ Pull requests and pushes to `main` run:
 A numeric version tag such as `0.2.0` runs the same checks first, then verifies
 the tag against `package.json` and publishes. Live-device tests never run in CI.
 
-Documentation-only pull requests still run the full gate; there is no path
-filter that skips CI.
-
 ## Manual publish
 
 Use **Actions → Publish image → Run workflow** only to rebuild an existing tag

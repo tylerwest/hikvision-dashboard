@@ -66,12 +66,60 @@ An [Unraid template](deploy/unraid/README.md) is included.
 ### Requirements
 
 - A Hikvision NVR reachable over HTTP and RTSP.
-- Ports `3001`, `1984`, and `8555` TCP/UDP, reachable by the browser.
+- `linux/amd64` only: the published image is not built for other architectures.
+- Ports `3001` and `1984` TCP, and `8555` TCP/UDP, reachable by the browser.
 - A persistent `/data` volume. It holds the NVR password, session secret, audit
   log, service logs, go2rtc config, and exports, so treat it as a secret and
   back it up.
-- No environment variables are required. Optional overrides are listed in the
-  [deployment guide](deploy/unraid/README.md).
+- No environment variables are required for a normal run.
+
+### Configuration
+
+Image defaults; override only when needed.
+
+| Group       | Variable                  | Default                         | Notes                                                                 |
+| ----------- | ------------------------- | ------------------------------- | --------------------------------------------------------------------- |
+| Ports       | `PORT`                    | `3000`                          | Port the API listens on inside the container, 1-65535.                |
+|             | `WEB_PORT`                | `3001`                          | Port the web app listens on inside the container.                     |
+|             | `API_ORIGIN`              | `http://127.0.0.1:3000`         | Address the web app uses to reach the API inside the container.       |
+| Logging     | `LOG_LEVEL`               | `info`                          | One of fatal, error, warn, info, debug, trace, silent.                |
+|             | `GO2RTC_LOG_LEVEL`        | unset                           | One of trace, debug, info, warn, error; invalid values are ignored. Sticks in `/data/go2rtc.yaml` once set. |
+|             | `LOG_DIR`                 | `/data/logs`                    | Service log directory.                                                |
+| Media       | `GO2RTC_URL`              | `http://127.0.0.1:1984`         | Address the API uses to reach go2rtc inside the container.            |
+|             | `GO2RTC_PUBLIC_URL`       | unset                           | Browser-facing go2rtc origin; unset derives it from the request host. |
+|             | `GO2RTC_CONFIG`           | `/data/go2rtc.yaml`             | go2rtc config file path.                                              |
+|             | `WEBRTC_CANDIDATES`       | unset                           | Comma-separated `host:8555` candidates for browsers. Sticks in `/data/go2rtc.yaml` once set. |
+|             | `FFMPEG_PATH`             | `/usr/bin/ffmpeg`               | ffmpeg binary path.                                                   |
+| Exports     | `EXPORT_DIR`              | `/data/exports`                 | Export directory.                                                     |
+|             | `EXPORT_MAX_MINUTES`      | `60`                            | Maximum export length, 1-1440 minutes.                                |
+|             | `EXPORT_MAX_BYTES`        | `5368709120`                    | Maximum export size, minimum 1048576 bytes.                           |
+|             | `EXPORT_TTL_MS`           | `3600000`                       | Export retention, minimum 60000 ms.                                   |
+| Previews    | `THUMBNAIL_DIR`           | `/data/thumbnails`              | Timeline preview directory.                                           |
+|             | `THUMBNAIL_CACHE_BYTES`   | `536870912`                     | Preview cache size cap, minimum 0.                                    |
+|             | `THUMBNAIL_POLL_SECONDS`  | `300`                           | Preview scan interval, minimum 60 seconds.                            |
+| Audit       | `AUDIT_LOG_PATH`          | `/data/audit.jsonl`             | Audit log path.                                                       |
+|             | `AUDIT_MAX_BYTES`         | `5242880`                       | Audit log rotation size, minimum 65536 bytes.                         |
+| Device/seed | `HEALTH_POLL_SECONDS`     | `0`                             | `0` is on demand only; otherwise `10` to `3600`.                      |
+|             | `NTP_SERVER`              | `pool.ntp.org`                  | Suggested NTP server on the time page.                                |
+|             | `NTP_PORT`                | `123`                           | Suggested NTP port, 1-65535.                                          |
+|             | `NVR_HOST`                | unset                           | Seed only; creates `CONFIG_PATH` when it is missing.                  |
+|             | `NVR_USER`                | unset                           | Seed only; defaults to `admin` when seeding.                          |
+|             | `NVR_PASS`                | unset                           | Seed only; required with `NVR_HOST` to seed.                          |
+|             | `NVR_HTTP_PORT`           | `80`                            | Seed only, 1-65535.                                                   |
+|             | `NVR_RTSP_PORT`           | `554`                           | Seed only, 1-65535.                                                   |
+| Container   | `COOKIE_SECURE`           | `false`                         | `true` or `false`; use `true` only behind an HTTPS proxy.             |
+|             | `LOGIN_IP_LIMIT`          | `5`                             | Login attempts per client IP per minute, 1-1000.                      |
+|             | `CONFIG_PATH`             | `/data/config.json`             | Stored NVR settings path.                                             |
+|             | `PUID`                    | `99`                            | Owner user id for `/data` and the services.                           |
+|             | `PGID`                    | `100`                           | Owner group id for `/data` and the services.                          |
+|             | `SESSION_SECRET`          | generated on first start        | Stored in `/data/session-secret`; an explicit value wins, minimum 16 characters. |
+|             | `NEXT_PUBLIC_APP_VERSION` | web package version at build    | Build-time only, not a runtime variable.                              |
+
+Changing `PORT` also needs `API_ORIGIN` updated. The image healthcheck probes
+ports `3000` and `3001` directly, so change either port (`PORT` or `WEB_PORT`)
+only if you build your own image. The browser must reach `1984` and `8555`
+directly; if `1984` is remapped or behind a proxy, set `GO2RTC_PUBLIC_URL`
+(and `WEBRTC_CANDIDATES` when the host LAN address is hidden).
 
 ## How it works
 
@@ -90,11 +138,12 @@ container image ships Node 26.
 
 ```bash
 pnpm install
-cp .env.example .env   # set SESSION_SECRET and NVR_*
+cp .env.example .env   # fill in SESSION_SECRET; NVR_* is an optional one-shot seed
 pnpm dev
 ```
 
-The dashboard runs at `http://localhost:3001` and the API at
+Fill in `SESSION_SECRET` in `.env` before `pnpm dev`; the API refuses to boot
+without it. The dashboard runs at `http://localhost:3001` and the API at
 `http://localhost:3000`. See [CONTRIBUTING.md](CONTRIBUTING.md) for checks and
 tests, and the [web](apps/web/README.md) and [API](apps/api/README.md) READMEs
 for app details. The branch, release, and GHCR procedure is in
