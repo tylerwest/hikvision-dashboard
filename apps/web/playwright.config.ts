@@ -59,6 +59,11 @@ export default defineConfig({
     baseURL: WEB_URL,
     trace: 'retain-on-failure',
     screenshot: 'only-on-failure',
+    // The image registers the PWA service worker; once it controls the page,
+    // page.route() no longer sees its fetches. Block it so the mocked flows
+    // behave the same against dev servers and the shipped container. The PWA
+    // spec opts back in because it exercises the worker itself.
+    serviceWorkers: 'block',
   },
   webServer: externalServer
     ? undefined
