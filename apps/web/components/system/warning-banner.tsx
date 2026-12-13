@@ -74,6 +74,20 @@ export function WarningBanner({ data, pending, error, onRetry }: WarningBannerPr
     persist([]);
   };
 
+  // Derived from warnings minus visible, so duplicate keys hide together.
+  const hiddenCount = Array.isArray(warnings) ? warnings.length - visible.length : 0;
+  const hidden =
+    hiddenCount > 0 ? (
+      <>
+        <p>
+          {hiddenCount} warning{hiddenCount === 1 ? '' : 's'} hidden.
+        </p>
+        <button className="button subtle" type="button" onClick={showAll}>
+          Show
+        </button>
+      </>
+    ) : null;
+
   if (!error && pending && !data) {
     return (
       <section className="panel warning-panel" aria-live="polite">
@@ -93,16 +107,10 @@ export function WarningBanner({ data, pending, error, onRetry }: WarningBannerPr
     );
   }
 
-  const hiddenCount = warnings.length - visible.length;
   if (visible.length === 0 && hiddenCount > 0) {
     return (
       <section className="panel warning-panel" role="status">
-        <p>
-          {hiddenCount} warning{hiddenCount === 1 ? '' : 's'} hidden.
-        </p>
-        <button className="button subtle" type="button" onClick={showAll}>
-          Show
-        </button>
+        {hidden}
         {incomplete ? (
           <>
             <p className="muted small">Some checks could not be read.</p>
@@ -158,6 +166,7 @@ export function WarningBanner({ data, pending, error, onRetry }: WarningBannerPr
           </li>
         ))}
       </ul>
+      {hiddenCount > 0 ? <div role="status">{hidden}</div> : null}
       {incomplete ? (
         <>
           <p className="muted small">Some checks could not be read.</p>

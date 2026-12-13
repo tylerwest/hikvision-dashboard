@@ -618,7 +618,7 @@ test.describe('Read-only system pages (mocked device)', () => {
     await expect(panel).toContainText('Could not read device warnings.');
     await expect(panel.getByRole('button', { name: 'Try again' })).toBeVisible();
     await expect(panel).not.toContainText('No warnings');
-    await expect(panel).not.toContainText('look healthy');
+    await expect(panel).not.toHaveClass(/warning-clear/);
   });
 
   test('shows derived warnings plus an incomplete line without a healthy claim', async ({
@@ -651,7 +651,7 @@ test.describe('Read-only system pages (mocked device)', () => {
     await expect(panel).toContainText('Some checks could not be read.');
     await expect(panel.getByRole('button', { name: 'Try again' })).toBeVisible();
     await expect(panel).not.toContainText('No warnings');
-    await expect(panel).not.toContainText('look healthy');
+    await expect(panel).not.toHaveClass(/warning-clear/);
   });
 
   test('shows a short healthy line for a complete empty warnings feed', async ({ page }) => {
@@ -709,7 +709,7 @@ test.describe('Read-only system pages (mocked device)', () => {
     await expect(panel).toContainText('Could not read device warnings.');
     await expect(panel.getByRole('button', { name: 'Try again' })).toBeVisible();
     await expect(panel).not.toContainText('No warnings');
-    await expect(panel).not.toContainText('look healthy');
+    await expect(panel).not.toHaveClass(/warning-clear/);
   });
 
   test('derives incomplete from unavailable alone', async ({ page }) => {
@@ -727,7 +727,79 @@ test.describe('Read-only system pages (mocked device)', () => {
     const panel = page.locator('.warning-panel');
     await expect(panel).toContainText('Some checks could not be read.');
     await expect(panel).not.toContainText('No warnings');
-    await expect(panel).not.toContainText('look healthy');
+    await expect(panel).not.toHaveClass(/warning-clear/);
+  });
+
+  test('shows the hidden count beside the list when some warnings are dismissed', async ({
+    page,
+  }) => {
+    await installSystemMocks(page);
+    await page.goto('/system');
+
+    await expect(page.locator('.warning-item')).toHaveCount(3);
+    await page.getByRole('button', { name: /Dismiss warning: UPnP is enabled/ }).click();
+
+    const panel = page.locator('.warning-panel');
+    await expect(page.locator('.warning-item')).toHaveCount(2);
+    await expect(panel).toContainText('1 warning hidden.');
+    await expect(panel).not.toContainText('No warnings.');
+
+    await panel.getByRole('button', { name: 'Show' }).click();
+    await expect(page.locator('.warning-item')).toHaveCount(3);
+    await expect(panel).not.toContainText('hidden.');
+    await expect(panel.getByRole('button', { name: 'Show' })).toHaveCount(0);
+  });
+
+  test('orders list, hidden count, then incomplete line when 1 of 3 is dismissed', async ({
+    page,
+  }) => {
+    await installSystemMocks(page);
+    await page.route('**/api/warnings', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          warnings: [
+            {
+              id: 'clock',
+              severity: 'warn',
+              message: 'The device clock is off by 305 seconds.',
+              href: '/system/time',
+            },
+            {
+              id: 'upnp',
+              severity: 'warn',
+              message: 'UPnP is enabled. Disable it unless the device must map its own ports.',
+              href: '/system/network',
+            },
+            { id: 'offline', severity: 'info', message: '2 channels offline.', href: '/channels' },
+          ],
+          incomplete: true,
+          unavailable: ['network'],
+        }),
+      }),
+    );
+
+    await page.goto('/system');
+    await expect(page.locator('.warning-item')).toHaveCount(3);
+    await page.getByRole('button', { name: /Dismiss warning: UPnP is enabled/ }).click();
+
+    const panel = page.locator('.warning-panel');
+    await expect(page.locator('.warning-item')).toHaveCount(2);
+    await expect(panel).toContainText('1 warning hidden.');
+    await expect(panel).toContainText('Some checks could not be read.');
+    await expect(panel.getByRole('button', { name: 'Show' })).toBeVisible();
+    await expect(panel.getByRole('button', { name: 'Try again' })).toBeVisible();
+    await expect(panel).not.toContainText('No warnings');
+    await expect(panel).not.toHaveClass(/warning-clear/);
+
+    const text = (await panel.textContent()) ?? '';
+    expect(text.indexOf('The device clock is off by 305 seconds.')).toBeLessThan(
+      text.indexOf('1 warning hidden.'),
+    );
+    expect(text.indexOf('1 warning hidden.')).toBeLessThan(
+      text.indexOf('Some checks could not be read.'),
+    );
   });
 
   test('reports hidden warnings instead of healthy when all are dismissed', async ({ page }) => {
@@ -746,7 +818,7 @@ test.describe('Read-only system pages (mocked device)', () => {
     const panel = page.locator('.warning-panel');
     await expect(panel).toContainText('3 warnings hidden.');
     await expect(panel).not.toContainText('No warnings');
-    await expect(panel).not.toContainText('look healthy');
+    await expect(panel).not.toHaveClass(/warning-clear/);
 
     await panel.getByRole('button', { name: 'Show' }).click();
     await expect(page.locator('.warning-item')).toHaveCount(3);
@@ -782,7 +854,7 @@ test.describe('Read-only system pages (mocked device)', () => {
     await expect(panel.getByRole('button', { name: 'Show' })).toBeVisible();
     await expect(panel.getByRole('button', { name: 'Try again' })).toBeVisible();
     await expect(panel).not.toContainText('No warnings');
-    await expect(panel).not.toContainText('look healthy');
+    await expect(panel).not.toHaveClass(/warning-clear/);
   });
 
   test('shows could-not-read after dismissal when the feed then fails', async ({ page }) => {
@@ -815,7 +887,7 @@ test.describe('Read-only system pages (mocked device)', () => {
     await expect(panel).toContainText('Could not read device warnings.');
     await expect(panel).not.toContainText('warnings hidden');
     await expect(panel).not.toContainText('No warnings');
-    await expect(panel).not.toContainText('look healthy');
+    await expect(panel).not.toHaveClass(/warning-clear/);
   });
 
   test('reports a degraded device and a failed API without the same label', async ({ page }) => {
@@ -851,7 +923,8 @@ test.describe('Read-only system pages (mocked device)', () => {
     await page.goto('/system');
 
     await expect(page.locator('.connection-label')).toHaveText('Some checks failed');
-    await expect(page.getByRole('status')).toContainText('storage');
+    await expect(page.getByRole('status')).toContainText('Some device checks did not respond.');
+    await expect(page.getByRole('status')).not.toContainText('storage');
   });
 
   test('shows when the view was last checked', async ({ page }) => {

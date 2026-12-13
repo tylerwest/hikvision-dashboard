@@ -118,7 +118,7 @@ export function useConnectionState(): ConnectionSummary {
     return {
       state: 'degraded',
       label: 'Some checks failed',
-      detail: `Some device checks failed: ${data?.warnings.join(', ')}.`,
+      detail: 'Some device checks did not respond.',
       tone: 'warning',
       clockLabel,
     };
