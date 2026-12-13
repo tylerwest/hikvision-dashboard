@@ -2,12 +2,14 @@
 
 import Link from 'next/link';
 import { useEffect, useMemo, useState } from 'react';
-import type { SystemWarning } from '@/lib/system';
+import type { SystemWarning, WarningsResponse } from '@/lib/system';
 
 export interface WarningBannerProps {
-  warnings: SystemWarning[] | undefined;
+  /** The `GET /api/warnings` response; absent while pending or failed. */
+  data?: WarningsResponse;
   pending?: boolean;
   error?: boolean;
+  onRetry?: () => void;
 }
 
 const STORAGE_KEY = 'nvr.warnings.dismissed';
@@ -31,9 +33,13 @@ function readDismissed(): string[] {
 }
 
 /** Shared warning list used by every read-only system page. */
-export function WarningBanner({ warnings, pending, error }: WarningBannerProps) {
+export function WarningBanner({ data, pending, error, onRetry }: WarningBannerProps) {
   const [dismissed, setDismissed] = useState<string[]>([]);
   const [loaded, setLoaded] = useState(false);
+  const warnings = data?.warnings;
+  // Derive completeness from both fields so a drifted payload that drops
+  // `incomplete` (or only fills `unavailable`) still cannot read as complete.
+  const incomplete = (data?.incomplete ?? false) || (data?.unavailable?.length ?? 0) > 0;
 
   useEffect(() => {
     setDismissed(readDismissed());
@@ -41,7 +47,7 @@ export function WarningBanner({ warnings, pending, error }: WarningBannerProps) 
   }, []);
 
   useEffect(() => {
-    if (!loaded || !warnings) return;
+    if (!loaded || !Array.isArray(warnings)) return;
     const present = new Set(warnings.map(warningKey));
     const pruned = dismissed.filter((key) => present.has(key));
     if (pruned.length === dismissed.length) return;
@@ -50,22 +56,25 @@ export function WarningBanner({ warnings, pending, error }: WarningBannerProps) 
   }, [warnings, dismissed, loaded]);
 
   const visible = useMemo(
-    () => (warnings ?? []).filter((warning) => !dismissed.includes(warningKey(warning))),
+    () =>
+      (Array.isArray(warnings) ? warnings : []).filter(
+        (warning) => !dismissed.includes(warningKey(warning)),
+      ),
     [warnings, dismissed],
   );
 
-  if (error) {
-    return (
-      <div className="banner banner-info" role="status">
-        <span className="banner-icon" aria-hidden="true">
-          i
-        </span>
-        <p>Warnings are unavailable while the dashboard API is unreachable.</p>
-      </div>
-    );
-  }
+  const retry = onRetry ? (
+    <button className="button subtle" type="button" onClick={onRetry}>
+      Try again
+    </button>
+  ) : null;
 
-  if (pending && !warnings) {
+  const showAll = () => {
+    setDismissed([]);
+    persist([]);
+  };
+
+  if (!error && pending && !data) {
     return (
       <section className="panel warning-panel" aria-live="polite">
         <p className="muted">Checking device warnings…</p>
@@ -73,11 +82,50 @@ export function WarningBanner({ warnings, pending, error }: WarningBannerProps) 
     );
   }
 
-  if (!warnings || visible.length === 0) {
+  // Failed request, missing payload, or a drifted shape whose `warnings`
+  // is not an array: none of these may read as "no warnings".
+  if (error || !data || !Array.isArray(warnings)) {
+    return (
+      <section className="panel warning-panel" role="alert">
+        <p>Could not read device warnings.</p>
+        {retry}
+      </section>
+    );
+  }
+
+  const hiddenCount = warnings.length - visible.length;
+  if (visible.length === 0 && hiddenCount > 0) {
+    return (
+      <section className="panel warning-panel" role="status">
+        <p>
+          {hiddenCount} warning{hiddenCount === 1 ? '' : 's'} hidden.
+        </p>
+        <button className="button subtle" type="button" onClick={showAll}>
+          Show
+        </button>
+        {incomplete ? (
+          <>
+            <p className="muted small">Some checks could not be read.</p>
+            {retry}
+          </>
+        ) : null}
+      </section>
+    );
+  }
+
+  if (visible.length === 0) {
+    if (incomplete) {
+      return (
+        <section className="panel warning-panel" role="status">
+          <p>Some checks could not be read.</p>
+          {retry}
+        </section>
+      );
+    }
     return (
       <section className="panel warning-panel warning-clear" role="status">
         <p>
-          <strong>No warnings.</strong> Time, storage, media, and channels look healthy.
+          <strong>No warnings.</strong>
         </p>
       </section>
     );
@@ -110,6 +158,12 @@ export function WarningBanner({ warnings, pending, error }: WarningBannerProps) 
           </li>
         ))}
       </ul>
+      {incomplete ? (
+        <>
+          <p className="muted small">Some checks could not be read.</p>
+          {retry}
+        </>
+      ) : null}
     </section>
   );
 }

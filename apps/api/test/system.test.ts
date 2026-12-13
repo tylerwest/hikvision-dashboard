@@ -396,6 +396,41 @@ describe('system routes', () => {
     await app.close();
   });
 
+  it('reports incomplete when health itself reports a failed probe', async () => {
+    // HealthService.get() never rejects for one failed device probe: the
+    // storage read fails, so the health document carries
+    // `warnings: ['storage']` and `storage: null` at 200. The route probes
+    // all resolve, so `unavailable` stays empty, but the derived list is
+    // still partial and must not read as complete.
+    const client = new StubClient(documents(), new Set([ENDPOINTS.storage]));
+    const built = buildTestApp({
+      client,
+      systemService: new SystemService(client),
+      healthService: new HealthService(client),
+      authenticate: async () => true,
+    });
+    const { app } = built;
+    const { sid } = await login(app);
+    if (!sid) throw new Error('login failed');
+
+    const response = await app.inject({
+      method: 'GET',
+      url: '/api/warnings',
+      cookies: { sid },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as {
+      warnings: Array<{ id: string }>;
+      incomplete: boolean;
+      unavailable: string[];
+    };
+    expect(body.incomplete).toBe(true);
+    expect(body.unavailable).toEqual([]);
+    expect(body.warnings.map((warning) => warning.id)).toEqual(['ntp', 'clock', 'upnp', 'offline']);
+    await app.close();
+  });
+
   it('returns 503 when every warnings probe fails', async () => {
     const client = new StubClient({});
     const health = new HealthService(client);

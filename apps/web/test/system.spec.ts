@@ -113,21 +113,25 @@ const TASKS_DOC = {
   updatedAt: '2026-12-09T12:00:00Z',
 };
 
-const WARNINGS_DOC = [
-  {
-    id: 'ntp',
-    severity: 'warn',
-    message: 'The device is in NTP mode but no NTP server is configured.',
-    href: '/system/time',
-  },
-  {
-    id: 'upnp',
-    severity: 'warn',
-    message: 'UPnP is enabled. Disable it unless the device must map its own ports.',
-    href: '/system/network',
-  },
-  { id: 'offline', severity: 'info', message: '2 channels offline.', href: '/channels' },
-];
+const WARNINGS_DOC = {
+  warnings: [
+    {
+      id: 'ntp',
+      severity: 'warn',
+      message: 'The device is in NTP mode but no NTP server is configured.',
+      href: '/system/time',
+    },
+    {
+      id: 'upnp',
+      severity: 'warn',
+      message: 'UPnP is enabled. Disable it unless the device must map its own ports.',
+      href: '/system/network',
+    },
+    { id: 'offline', severity: 'info', message: '2 channels offline.', href: '/channels' },
+  ],
+  incomplete: false,
+  unavailable: [] as string[],
+};
 
 const TIMEZONES_DOC = [
   {
@@ -514,9 +518,11 @@ test.describe('Read-only system pages (mocked device)', () => {
     await expect(
       page.getByRole('heading', { name: 'System information unavailable' }),
     ).toBeVisible();
-    await expect(page.getByText(/Warnings are unavailable/)).toBeVisible();
+    await expect(page.getByText(/Could not read device warnings/)).toBeVisible();
     await expect(page.getByRole('link', { name: 'Time', exact: true })).toBeVisible();
-    await expect(page.getByRole('button', { name: 'Try again' })).toBeVisible();
+    await expect(
+      page.locator('.warning-panel').getByRole('button', { name: 'Try again' }),
+    ).toBeVisible();
   });
 
   test('shows serial, MAC, and device address on the system card', async ({ page }) => {
@@ -557,14 +563,18 @@ test.describe('Read-only system pages (mocked device)', () => {
       route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify([
-          {
-            id: 'clock',
-            severity: 'warn',
-            message: 'The device clock is off by 305 seconds.',
-            href: '/system/time',
-          },
-        ]),
+        body: JSON.stringify({
+          warnings: [
+            {
+              id: 'clock',
+              severity: 'warn',
+              message: 'The device clock is off by 305 seconds.',
+              href: '/system/time',
+            },
+          ],
+          incomplete: false,
+          unavailable: [],
+        }),
       }),
     );
 
@@ -577,6 +587,235 @@ test.describe('Read-only system pages (mocked device)', () => {
       'href',
       '/system/time',
     );
+  });
+
+  test('shows the wrong device clock in the header', async ({ page }) => {
+    await installSystemMocks(page);
+    await page.goto('/system');
+
+    await expect(page.getByRole('link', { name: 'Clock 1970' })).toHaveAttribute(
+      'href',
+      '/system/time',
+    );
+  });
+
+  test('does not claim healthy when the warnings feed is unavailable', async ({ page }) => {
+    await installSystemMocks(page);
+    await page.route('**/api/warnings', (route) =>
+      route.fulfill({
+        status: 503,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          error: 'warnings_unavailable',
+          message: 'The dashboard could not read device warnings.',
+        }),
+      }),
+    );
+
+    await page.goto('/system');
+
+    const panel = page.locator('.warning-panel');
+    await expect(panel).toContainText('Could not read device warnings.');
+    await expect(panel.getByRole('button', { name: 'Try again' })).toBeVisible();
+    await expect(panel).not.toContainText('No warnings');
+    await expect(panel).not.toContainText('look healthy');
+  });
+
+  test('shows derived warnings plus an incomplete line without a healthy claim', async ({
+    page,
+  }) => {
+    await installSystemMocks(page);
+    await page.route('**/api/warnings', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          warnings: [
+            {
+              id: 'clock',
+              severity: 'warn',
+              message: 'The device clock is off by 305 seconds.',
+              href: '/system/time',
+            },
+          ],
+          incomplete: true,
+          unavailable: ['network'],
+        }),
+      }),
+    );
+
+    await page.goto('/system');
+
+    const panel = page.locator('.warning-panel');
+    await expect(panel).toContainText('The device clock is off by 305 seconds.');
+    await expect(panel).toContainText('Some checks could not be read.');
+    await expect(panel.getByRole('button', { name: 'Try again' })).toBeVisible();
+    await expect(panel).not.toContainText('No warnings');
+    await expect(panel).not.toContainText('look healthy');
+  });
+
+  test('shows a short healthy line for a complete empty warnings feed', async ({ page }) => {
+    await installSystemMocks(page);
+    await page.route('**/api/warnings', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ warnings: [], incomplete: false, unavailable: [] }),
+      }),
+    );
+
+    await page.goto('/system');
+
+    await expect(page.locator('.warning-panel')).toContainText('No warnings.');
+    await expect(page.locator('.warning-panel')).not.toContainText('hidden');
+  });
+
+  test('does not show a clock link when the device clock is healthy', async ({ page }) => {
+    await installSystemMocks(page);
+    await page.route('**/api/health', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          ...HEALTH_DOC,
+          clock: {
+            deviceTime: '2026-12-01T12:00:00.000Z',
+            serverTime: '2026-12-01T12:00:00.000Z',
+            skewSeconds: 0,
+            ok: true,
+          },
+        }),
+      }),
+    );
+
+    await page.goto('/system');
+
+    await expect(page.getByRole('link', { name: /^Clock / })).toHaveCount(0);
+  });
+
+  test('treats a drifted warnings shape as could-not-read, not healthy', async ({ page }) => {
+    await installSystemMocks(page);
+    await page.route('**/api/warnings', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ warnings: 'not-an-array', incomplete: false, unavailable: [] }),
+      }),
+    );
+
+    await page.goto('/system');
+
+    const panel = page.locator('.warning-panel');
+    await expect(panel).toContainText('Could not read device warnings.');
+    await expect(panel.getByRole('button', { name: 'Try again' })).toBeVisible();
+    await expect(panel).not.toContainText('No warnings');
+    await expect(panel).not.toContainText('look healthy');
+  });
+
+  test('derives incomplete from unavailable alone', async ({ page }) => {
+    await installSystemMocks(page);
+    await page.route('**/api/warnings', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ warnings: [], incomplete: false, unavailable: ['network'] }),
+      }),
+    );
+
+    await page.goto('/system');
+
+    const panel = page.locator('.warning-panel');
+    await expect(panel).toContainText('Some checks could not be read.');
+    await expect(panel).not.toContainText('No warnings');
+    await expect(panel).not.toContainText('look healthy');
+  });
+
+  test('reports hidden warnings instead of healthy when all are dismissed', async ({ page }) => {
+    await installSystemMocks(page);
+    await page.goto('/system');
+
+    await expect(page.locator('.warning-item')).toHaveCount(3);
+    for (const name of [
+      /Dismiss warning: The device is in NTP mode/,
+      /Dismiss warning: UPnP is enabled/,
+      /Dismiss warning: 2 channels offline/,
+    ]) {
+      await page.getByRole('button', { name }).click();
+    }
+
+    const panel = page.locator('.warning-panel');
+    await expect(panel).toContainText('3 warnings hidden.');
+    await expect(panel).not.toContainText('No warnings');
+    await expect(panel).not.toContainText('look healthy');
+
+    await panel.getByRole('button', { name: 'Show' }).click();
+    await expect(page.locator('.warning-item')).toHaveCount(3);
+  });
+
+  test('keeps the incomplete line when the only warning is dismissed', async ({ page }) => {
+    await installSystemMocks(page);
+    await page.route('**/api/warnings', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          warnings: [
+            {
+              id: 'clock',
+              severity: 'warn',
+              message: 'The device clock is off by 305 seconds.',
+              href: '/system/time',
+            },
+          ],
+          incomplete: true,
+          unavailable: ['network'],
+        }),
+      }),
+    );
+
+    await page.goto('/system');
+    await page.getByRole('button', { name: /Dismiss warning: The device clock/ }).click();
+
+    const panel = page.locator('.warning-panel');
+    await expect(panel).toContainText('1 warning hidden.');
+    await expect(panel).toContainText('Some checks could not be read.');
+    await expect(panel.getByRole('button', { name: 'Show' })).toBeVisible();
+    await expect(panel.getByRole('button', { name: 'Try again' })).toBeVisible();
+    await expect(panel).not.toContainText('No warnings');
+    await expect(panel).not.toContainText('look healthy');
+  });
+
+  test('shows could-not-read after dismissal when the feed then fails', async ({ page }) => {
+    await installSystemMocks(page);
+    await page.goto('/system');
+    await expect(page.locator('.warning-item')).toHaveCount(3);
+    for (const name of [
+      /Dismiss warning: The device is in NTP mode/,
+      /Dismiss warning: UPnP is enabled/,
+      /Dismiss warning: 2 channels offline/,
+    ]) {
+      await page.getByRole('button', { name }).click();
+    }
+    await expect(page.locator('.warning-panel')).toContainText('3 warnings hidden.');
+
+    await page.unroute('**/api/warnings');
+    await page.route('**/api/warnings', (route) =>
+      route.fulfill({
+        status: 503,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          error: 'warnings_unavailable',
+          message: 'The dashboard could not read device warnings.',
+        }),
+      }),
+    );
+    await page.reload();
+
+    const panel = page.locator('.warning-panel');
+    await expect(panel).toContainText('Could not read device warnings.');
+    await expect(panel).not.toContainText('warnings hidden');
+    await expect(panel).not.toContainText('No warnings');
+    await expect(panel).not.toContainText('look healthy');
   });
 
   test('reports a degraded device and a failed API without the same label', async ({ page }) => {
@@ -641,15 +880,19 @@ test.describe('Read-only system pages (mocked device)', () => {
       route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify([
-          ...WARNINGS_DOC.filter((warning) => warning.id !== 'upnp'),
-          {
-            id: 'upnp',
-            severity: 'warn',
-            message: 'UPnP was re-enabled on the device.',
-            href: '/system/network',
-          },
-        ]),
+        body: JSON.stringify({
+          warnings: [
+            ...WARNINGS_DOC.warnings.filter((warning) => warning.id !== 'upnp'),
+            {
+              id: 'upnp',
+              severity: 'warn',
+              message: 'UPnP was re-enabled on the device.',
+              href: '/system/network',
+            },
+          ],
+          incomplete: false,
+          unavailable: [],
+        }),
       }),
     );
     await page.reload();

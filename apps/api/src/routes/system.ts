@@ -86,14 +86,18 @@ export function registerSystemRoutes(
     }
 
     reply.header('Cache-Control', WARNING_CACHE);
+    const healthDocument = fulfilled(healthResult);
     const body: WarningsResponse = {
       warnings: buildWarnings({
-        health: fulfilled(healthResult),
+        health: healthDocument,
         network: fulfilled<SystemNetwork>(networkResult),
         time: fulfilled<SystemTime>(timeResult),
         nowMs: Date.now(),
       }),
-      incomplete: unavailable.length > 0,
+      // A fulfilled health read can still be partial: one failed device
+      // probe lands in `health.warnings` (200, storage/clock null) instead
+      // of rejecting, and buildWarnings emits nothing for the gap.
+      incomplete: unavailable.length > 0 || (healthDocument?.warnings.length ?? 0) > 0,
       unavailable,
     };
     return reply.send(body);

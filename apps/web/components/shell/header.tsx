@@ -1,5 +1,6 @@
 'use client';
 
+import Link from 'next/link';
 import { useConnectionState } from '@/hooks/use-connection';
 import { useHealth, useSession } from '@/lib/query';
 import { UserMenu } from './user-menu';
@@ -22,6 +23,12 @@ export function Header() {
           </div>
           <p className="topbar-device-meta">
             {device?.firmware ? `Firmware ${device.firmware}` : 'Firmware unavailable'}
+            {connection.clockLabel ? (
+              <>
+                {' · '}
+                <Link href="/system/time">{connection.clockLabel}</Link>
+              </>
+            ) : null}
           </p>
         </div>
       </div>

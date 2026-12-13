@@ -237,7 +237,7 @@ both. The web app rewrites `/api/*` to the API (`API_ORIGIN`, default
 | `GET /api/system/users`               | session                       | Device user list.                                                        |
 | `GET /api/system/logs`                | session                       | Paged device log filtered by major/minor type and time range.            |
 | `GET /api/system/logs/export`         | session                       | The same filter as a CSV download, capped at 1,000 entries.              |
-| `GET /api/warnings`                   | session                       | Derived NTP, clock, storage, UPnP, media, offline warnings.              |
+| `GET /api/warnings`                   | session                       | Derived warnings; 503 `warnings_unavailable` when unreadable.            |
 | `GET                                  | POST /api/system/diagnostics` | session                                                                  | Troubleshooting bundle; POST body `{deviceLogs:true}` adds device logs. |
 | `POST /api/client-events`             | session+CSRF                  | Browser player/page events, scrubbed and rate-limited.                   |
 | `GET /api/streams`                    | session                       | Public go2rtc base URL and WHEP/MSE/HLS paths.                           |
@@ -427,7 +427,17 @@ The live view routes are verified against the reference NVR.
   `test/log-routes.test.ts`.
 - `GET /api/warnings` is a pure projection of health plus system reads. It emits
   missing NTP server, clock skew, rolling-storage, UPnP, media-plane, and
-  offline-channel warnings, each with a `href` the UI can link to.
+  offline-channel warnings, each with a `href` the UI can link to. A successful
+  read returns 200 `{warnings, incomplete, unavailable}` with
+  `Cache-Control: private, max-age=10`: `unavailable` names the route-level
+  failed probes in the fixed source order `health`, `network`, `time`, and
+  `incomplete` is true when any route probe failed **or** the fulfilled health
+  document itself reports failed device probes (`health.warnings` non-empty —
+  a single failed probe degrades the health read at 200 instead of rejecting,
+  so `incomplete` can be true with `unavailable: []`), so a partial list is
+  never presented as complete. When all three probes fail it returns 503
+  `{error: 'warnings_unavailable', message: 'The dashboard could not read device warnings.'}`
+  with `Cache-Control: no-store`.
 - The read-only routes are `GET`; the audited writes are described below.
 
 The reference firmware reports `workMode=quota` and `freeSpace=0` with a valid

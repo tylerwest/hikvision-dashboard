@@ -9,8 +9,8 @@ import type {
   SystemThroughput,
   SystemTime,
   SystemUser,
-  SystemWarning,
   TimezonePreset,
+  WarningsResponse,
 } from '../lib/system';
 
 export const systemQueryKeys = {
@@ -103,7 +103,7 @@ export function useSystemUsers(enabled = true) {
 export function useWarnings() {
   return useQuery({
     queryKey: systemQueryKeys.warnings,
-    queryFn: () => apiFetch<SystemWarning[]>('/api/warnings'),
+    queryFn: () => apiFetch<WarningsResponse>('/api/warnings'),
     refetchInterval: 30_000,
     staleTime: 10_000,
     retry: 1,
