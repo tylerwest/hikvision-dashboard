@@ -204,6 +204,139 @@ describe('recording search contracts', () => {
     expect(client.posts).toHaveLength(3);
   });
 
+  it('evicts the earliest-expiry entry when the cache is full', async () => {
+    const itemB = {
+      ...ITEM_A,
+      uri: 'rtsp://192.0.2.10/Streaming/tracks/101/?starttime=19700512T010000Z&endtime=19700512T020000Z&name=2&size=3',
+      start: '1970-05-12T01:00:00Z',
+      end: '1970-05-12T02:00:00Z',
+    };
+    const itemC = {
+      ...ITEM_A,
+      uri: 'rtsp://192.0.2.10/Streaming/tracks/101/?starttime=19700513T010000Z&endtime=19700513T020000Z&name=3&size=4',
+      start: '1970-05-13T01:00:00Z',
+      end: '1970-05-13T02:00:00Z',
+    };
+    const windowA: [number, string, string] = [1, '1970-05-11T00:00:00Z', '1970-05-11T23:59:59Z'];
+    const windowB: [number, string, string] = [1, '1970-05-12T00:00:00Z', '1970-05-12T23:59:59Z'];
+    const windowC: [number, string, string] = [1, '1970-05-13T00:00:00Z', '1970-05-13T23:59:59Z'];
+    const client = new StubRecordingClient();
+    client.responses.push(
+      searchDocument('OK', [ITEM_A]),
+      searchDocument('OK', [itemB]),
+      searchDocument('OK', [itemC]),
+    );
+    let now = 1_000_000;
+    const service = new RecordingsService({ client, cacheMaxEntries: 2, now: () => now });
+
+    const resultA = await service.search(...windowA);
+    now += 1;
+    const resultB = await service.search(...windowB);
+    now += 1;
+    const resultC = await service.search(...windowC);
+
+    expect(resultA.items.map((item) => item.playbackUri)).toEqual([ITEM_A.uri]);
+    expect(resultB.items.map((item) => item.playbackUri)).toEqual([itemB.uri]);
+    expect(resultC.items.map((item) => item.playbackUri)).toEqual([itemC.uri]);
+    expect(client.posts).toHaveLength(3);
+
+    // B and C survived; A was evicted by C's write and must be re-fetched.
+    expect((await service.search(...windowB)).items[0]?.playbackUri).toBe(itemB.uri);
+    expect((await service.search(...windowC)).items[0]?.playbackUri).toBe(itemC.uri);
+    expect(client.posts).toHaveLength(3);
+
+    client.responses.push(searchDocument('OK', []));
+    const refetchedA = await service.search(...windowA);
+    expect(client.posts).toHaveLength(4);
+    expect(refetchedA.items).toEqual([]);
+  });
+
+  it('sweeps expired entries on the next write', async () => {
+    let now = 1_000_000;
+    const client = new StubRecordingClient();
+    client.responses.push(searchDocument('OK', [ITEM_A]));
+    const service = new RecordingsService({ client, now: () => now });
+
+    await service.search(1, '1970-05-11T00:00:00Z', '1970-05-11T23:59:59Z');
+    expect(client.posts).toHaveLength(1);
+
+    // At A's TTL, writing B must sweep A rather than leave it in the map.
+    now += 30_000;
+    client.responses.push(searchDocument('OK', []));
+    await service.search(1, '1970-05-12T00:00:00Z', '1970-05-12T23:59:59Z');
+    expect(client.posts).toHaveLength(2);
+
+    // Rewinding into A's original TTL proves A was removed on B's write:
+    // a merely expired-but-retained entry would be served from cache here.
+    now = 1_001_000;
+    client.responses.push(searchDocument('OK', []));
+    const refetchedA = await service.search(1, '1970-05-11T00:00:00Z', '1970-05-11T23:59:59Z');
+    expect(client.posts).toHaveLength(3);
+    expect(refetchedA.items).toEqual([]);
+  });
+
+  it('does not cache when cacheMaxEntries is 0 or negative', async () => {
+    for (const cacheMaxEntries of [0, -1]) {
+      const client = new StubRecordingClient();
+      client.responses.push(searchDocument('OK', [ITEM_A]));
+      const service = new RecordingsService({ client, cacheMaxEntries });
+
+      const first = await service.search(1, '1970-05-11T00:00:00Z', '1970-05-11T23:59:59Z');
+      expect(first.items.map((item) => item.playbackUri)).toEqual([ITEM_A.uri]);
+      expect(client.posts).toHaveLength(1);
+
+      client.responses.push(searchDocument('OK', []));
+      const second = await service.search(1, '1970-05-11T00:00:00Z', '1970-05-11T23:59:59Z');
+      expect(client.posts).toHaveLength(2);
+      expect(second.items).toEqual([]);
+    }
+  });
+
+  it('falls back to the default cap for a non-finite cacheMaxEntries', async () => {
+    for (const cacheMaxEntries of [Number.NaN, Number.POSITIVE_INFINITY]) {
+      const client = new StubRecordingClient();
+      const service = new RecordingsService({ client, cacheMaxEntries });
+
+      for (let channel = 1; channel <= 65; channel += 1) {
+        client.responses.push(searchDocument('OK', []));
+        await service.search(channel, '1970-05-11T00:00:00Z', '1970-05-11T23:59:59Z');
+      }
+      expect(client.posts).toHaveLength(65);
+
+      // The 65th write evicted the first under the default cap of 64.
+      await service.search(65, '1970-05-11T00:00:00Z', '1970-05-11T23:59:59Z');
+      expect(client.posts).toHaveLength(65);
+
+      client.responses.push(searchDocument('OK', []));
+      await service.search(1, '1970-05-11T00:00:00Z', '1970-05-11T23:59:59Z');
+      expect(client.posts).toHaveLength(66);
+    }
+  });
+
+  it('invalidate() empties a filled cache', async () => {
+    const client = new StubRecordingClient();
+    client.responses.push(
+      searchDocument('OK', [ITEM_A]),
+      dailyDocument([{ id: 11, record: true }]),
+    );
+    const service = new RecordingsService({ client });
+
+    await service.search(1, '1970-05-11T00:00:00Z', '1970-05-11T23:59:59Z');
+    await service.days(1, 1970, 5);
+    await service.search(1, '1970-05-11T00:00:00Z', '1970-05-11T23:59:59Z');
+    await service.days(1, 1970, 5);
+    expect(client.posts).toHaveLength(2);
+
+    service.invalidate();
+
+    client.responses.push(searchDocument('OK', []), dailyDocument([]));
+    const search = await service.search(1, '1970-05-11T00:00:00Z', '1970-05-11T23:59:59Z');
+    const days = await service.days(1, 1970, 5);
+    expect(client.posts).toHaveLength(4);
+    expect(search.items).toEqual([]);
+    expect(days.days).toEqual([]);
+  });
+
   it('caps a runaway MORE loop at 2,000 results', async () => {
     const client = new StubRecordingClient();
     for (let page = 0; page < 60; page += 1) {
