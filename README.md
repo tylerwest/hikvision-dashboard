@@ -115,9 +115,10 @@ Image defaults; override only when needed.
 |             | `SESSION_SECRET`          | generated on first start        | Stored in `/data/session-secret`; an explicit value wins, minimum 16 characters. |
 |             | `NEXT_PUBLIC_APP_VERSION` | web package version at build    | Build-time only, not a runtime variable.                              |
 
-Changing `PORT` also needs `API_ORIGIN` updated. The image healthcheck probes
-ports `3000` and `3001` directly, so change either port (`PORT` or `WEB_PORT`)
-only if you build your own image. The browser must reach `1984` and `8555`
+Changing `WEB_PORT` still needs that port published; changing `PORT` only
+needs `API_ORIGIN` updated to match. The image healthcheck follows `PORT` and
+`WEB_PORT`, and the port in `GO2RTC_URL` if go2rtc was moved, so it stays
+healthy after those changes. The browser must reach `1984` and `8555`
 directly; if `1984` is remapped or behind a proxy, set `GO2RTC_PUBLIC_URL`
 (and `WEBRTC_CANDIDATES` when the host LAN address is hidden).
 
