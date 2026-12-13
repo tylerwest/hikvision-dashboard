@@ -9,6 +9,7 @@ import {
   SESSION_COOKIE_NAME,
   sessionCookieOptions,
 } from '../auth/session.js';
+import { DeviceUnreachableError } from '../auth/device-auth.js';
 import { sessionExpiresAt, type SessionStore } from '../auth/session-store.js';
 import { IsapiLockedError } from '../isapi/errors.js';
 import { CSRF_COOKIE_NAME } from '../plugins/security.js';
@@ -26,6 +27,8 @@ export interface SessionRouteDependencies {
   /** Artificial delay after a failed login; slows brute force. */
   failureDelayMs?: number;
   sleep?: (ms: number) => Promise<void>;
+  /** Injectable clock for the remembered device-lock deadline (tests). */
+  now?: () => number;
 }
 
 export function registerSessionRoutes(
@@ -35,6 +38,12 @@ export function registerSessionRoutes(
   const { store, config, authenticate, limiter } = dependencies;
   const failureDelayMs = dependencies.failureDelayMs ?? 300;
   const sleep = dependencies.sleep ?? defaultSleep;
+  const now = dependencies.now ?? Date.now;
+  // The device lock gate lives on each one-shot IsapiClient, so a lock seen
+  // on one login attempt would be forgotten on the next. Remember the
+  // deadline here (per process) and refuse to contact the device until it
+  // passes, so retrying cannot extend the lockout.
+  let lockedUntil = 0;
 
   app.post('/api/session', async (request, reply) => {
     noStore(reply);
@@ -46,6 +55,15 @@ export function registerSessionRoutes(
 
     const { username, password } = body.data;
     const ip = request.ip;
+
+    const lockRemaining = lockedRemainingSeconds(lockedUntil, now());
+    if (lockRemaining !== null) {
+      request.log.warn({ ip, retryAfterSeconds: lockRemaining }, 'device account locked');
+      return reply
+        .header('Retry-After', String(lockRemaining))
+        .code(423)
+        .send({ error: 'device_locked', retryAfterSeconds: lockRemaining });
+    }
 
     const decision = limiter.check(ip, username);
     limiter.recordAttempt(ip);
@@ -62,6 +80,7 @@ export function registerSessionRoutes(
       valid = await authenticate(username, password);
     } catch (error) {
       if (error instanceof IsapiLockedError) {
+        lockedUntil = now() + error.retryAfterSeconds * 1_000;
         request.log.warn(
           { ip, retryAfterSeconds: error.retryAfterSeconds },
           'device account locked',
@@ -71,8 +90,29 @@ export function registerSessionRoutes(
           .code(423)
           .send({ error: 'device_locked', retryAfterSeconds: error.retryAfterSeconds });
       }
-      // The authenticator already treats device failures as invalid. Keep the
-      // response generic even if an unexpected error escapes.
+      if (error instanceof DeviceUnreachableError) {
+        // The device never judged the credentials: do not record a
+        // credential failure (the IP attempt is still counted) and do not
+        // apply the failure delay.
+        request.log.warn({ ip }, 'device unreachable');
+        return reply.code(502).send({
+          error: 'device_unreachable',
+          message:
+            'The NVR did not complete the sign-in check. Check that the device is reachable, then try again.',
+        });
+      }
+      // Keep the response generic even if an unexpected error escapes.
+      // Log name/code only — never credentials or headers.
+      request.log.error(
+        {
+          name: error instanceof Error ? error.name : 'unknown',
+          code:
+            typeof error === 'object' && error !== null && 'code' in error
+              ? String((error as { code: unknown }).code)
+              : 'unknown',
+        },
+        'login check failed',
+      );
       valid = false;
     }
 
@@ -124,6 +164,12 @@ export function registerSessionRoutes(
     request.log.info('logout');
     return reply.code(204).send();
   });
+}
+
+/** Whole seconds of lock remaining, or null when the deadline has passed. */
+function lockedRemainingSeconds(lockedUntil: number, currentMs: number): number | null {
+  if (lockedUntil <= currentMs) return null;
+  return Math.max(1, Math.ceil((lockedUntil - currentMs) / 1_000));
 }
 
 function noStore(reply: FastifyReply): void {

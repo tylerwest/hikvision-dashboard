@@ -1,5 +1,6 @@
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import { z } from 'zod';
+import { DeviceUnreachableError } from '../auth/device-auth.js';
 import type { BaseConfig } from '../config.js';
 import { publicDeviceConfig } from '../config-store.js';
 import { IsapiLockedError } from '../isapi/errors.js';
@@ -51,6 +52,13 @@ function sendError(reply: FastifyReply, error: unknown) {
     return reply.code(401).send({
       error: 'invalid_credentials',
       message: 'The NVR rejected these credentials. Check the address, user, and password.',
+    });
+  }
+  if (error instanceof DeviceUnreachableError) {
+    return reply.code(502).send({
+      error: 'device_unreachable',
+      message:
+        'The NVR did not complete the sign-in check. Check that the device is reachable, then try again.',
     });
   }
   return reply.code(500).send({
