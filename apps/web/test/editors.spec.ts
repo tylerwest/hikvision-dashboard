@@ -26,6 +26,23 @@ const CHANNELS_DOC = [
   },
 ];
 
+const CHANNELS_WITHOUT_STREAM_PARAMS = [
+  {
+    ...CHANNELS_DOC[0],
+    streamParams: { main: null, sub: null },
+  },
+];
+
+const CHANNELS_WITH_KNOWN_STREAM_PARAMS = [
+  {
+    ...CHANNELS_DOC[0],
+    streamParams: {
+      main: { codec: 'H.264', width: 2560, height: 1440, bitrateKbps: 4096, frameRate: 25 },
+      sub: { codec: 'H.264', width: 640, height: 480, bitrateKbps: 512, frameRate: 25 },
+    },
+  },
+];
+
 const TIME_DOC = {
   timeMode: 'NTP',
   localTime: '1970-05-12T00:23:18-07:00',
@@ -166,7 +183,11 @@ interface Mocks {
   writes: Array<{ method: string; path: string; body: unknown }>;
 }
 
-async function installEditorMocks(page: Page): Promise<Mocks> {
+async function installEditorMocks(
+  page: Page,
+  channelsDoc: unknown = CHANNELS_DOC,
+  options: { failStreamWrite?: boolean } = {},
+): Promise<Mocks> {
   const writes: Mocks['writes'] = [];
 
   await page.context().addCookies([
@@ -213,6 +234,14 @@ async function installEditorMocks(page: Page): Promise<Mocks> {
 
     const body = request.postDataJSON();
     writes.push({ method: request.method(), path, body });
+
+    if (options.failStreamWrite && path.startsWith('/api/channels/1/streams/')) {
+      return json(
+        route,
+        { error: 'stream_write_failed', message: 'The device rejected the stream change.' },
+        500,
+      );
+    }
 
     if (path === '/api/system/time/zone') {
       return json(route, {
@@ -270,8 +299,16 @@ async function installEditorMocks(page: Page): Promise<Mocks> {
   await page.route('**/api/system/throughput', (route) =>
     json(route, { networkRxBytesPerSecond: 12_500_000, sampledAt: new Date().toISOString() }),
   );
-  await page.route('**/api/channels', (route) => json(route, CHANNELS_DOC));
-  await page.route('**/api/warnings', (route) => json(route, []));
+  await page.route(/\/api\/channels(\?.*)?$/, async (route) => {
+    if (new URL(route.request().url()).searchParams.get('refresh') === '1') {
+      // Hold the response briefly so the Checking… state is observable.
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+    return json(route, channelsDoc);
+  });
+  await page.route('**/api/warnings', (route) =>
+    json(route, { warnings: [], incomplete: false, unavailable: [] }),
+  );
   await page.route('**/api/audit**', (route) => json(route, AUDIT_DOC));
   await page.route('**/api/channels/1/snapshot', (route) =>
     route.fulfill({ status: 404, body: '' }),
@@ -602,6 +639,104 @@ test.describe('Safe writes and editors (mocked device)', () => {
         expect.objectContaining({ day: 'Monday', startTime: '08:00:00', endTime: '18:00:00' }),
       ]),
     });
+  });
+
+  test('does not offer a stream form when stream settings are not reported', async ({ page }) => {
+    const channelRequests: string[] = [];
+    page.on('request', (request) => {
+      const url = new URL(request.url());
+      if (request.method() === 'GET' && url.pathname === '/api/channels') {
+        channelRequests.push(request.url());
+      }
+    });
+    const { writes } = await installEditorMocks(page, CHANNELS_WITHOUT_STREAM_PARAMS);
+    await page.goto('/channels');
+
+    await page.getByRole('button', { name: 'Edit channel' }).click();
+    await page.getByRole('tab', { name: 'Main stream' }).click();
+
+    await expect(
+      page.getByText('Stream settings are not available from the device.'),
+    ).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Save stream' })).toHaveCount(0);
+    await expect(page.getByLabel('Bitrate (kbps)')).toHaveCount(0);
+    await expect(page.getByLabel('Frame rate (fps)')).toHaveCount(0);
+
+    const refreshRequestsBefore = channelRequests.filter((url) => url.includes('refresh=1')).length;
+    await page.getByRole('button', { name: 'Try again' }).click();
+    await expect(page.getByRole('button', { name: 'Checking…' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Checking…' })).toBeDisabled();
+    await expect(page.getByRole('button', { name: 'Try again' })).toBeVisible();
+    await expect(
+      page.getByText('Stream settings are not available from the device.'),
+    ).toBeVisible();
+    expect(channelRequests.filter((url) => url.includes('refresh=1')).length).toBeGreaterThan(
+      refreshRequestsBefore,
+    );
+    expect(channelRequests.some((url) => url.includes('/api/channels?refresh=1'))).toBe(true);
+    expect(writes.filter((entry) => entry.path.includes('/streams/'))).toEqual([]);
+  });
+
+  test('marks unreported stream fields and disables save', async ({ page }) => {
+    const { writes } = await installEditorMocks(page);
+    await page.goto('/channels');
+
+    await page.getByRole('button', { name: 'Edit channel' }).click();
+    await page.getByRole('tab', { name: 'Main stream' }).click();
+
+    await expect(page.getByLabel('Resolution')).toHaveValue('2560x1440');
+    await expect(page.getByLabel('Bitrate (kbps)')).toHaveValue('4096');
+    await expect(
+      page.locator('.channel-editor').getByText('Not reported', { exact: true }),
+    ).toBeVisible();
+    await expect(page.getByLabel('Frame rate (fps)')).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Save stream' })).toBeDisabled();
+    await expect(page.getByRole('button', { name: 'Try again' })).toBeVisible();
+    expect(writes.filter((entry) => entry.path.includes('/streams/'))).toEqual([]);
+  });
+
+  test('saves the stream when every setting is reported', async ({ page }) => {
+    const { writes } = await installEditorMocks(page, CHANNELS_WITH_KNOWN_STREAM_PARAMS);
+    await page.goto('/channels');
+
+    await page.getByRole('button', { name: 'Edit channel' }).click();
+    await page.getByRole('tab', { name: 'Main stream' }).click();
+    await page.getByRole('button', { name: 'Save stream' }).click();
+
+    await expect(page.getByText('Stream saved and verified.')).toBeVisible();
+    const write = writes.find((entry) => entry.path === '/api/channels/1/streams/main');
+    expect(write?.method).toBe('PUT');
+    expect(write?.body).toEqual({
+      width: 2560,
+      height: 1440,
+      bitrateKbps: 4096,
+      frameRate: 25,
+    });
+  });
+
+  test('rolls the stream fields back to the device values when the write fails', async ({
+    page,
+  }) => {
+    const { writes } = await installEditorMocks(page, CHANNELS_WITH_KNOWN_STREAM_PARAMS, {
+      failStreamWrite: true,
+    });
+    await page.goto('/channels');
+
+    await page.getByRole('button', { name: 'Edit channel' }).click();
+    await page.getByRole('tab', { name: 'Main stream' }).click();
+    await page.getByLabel('Bitrate (kbps)').fill('2048');
+    await page.getByRole('button', { name: 'Save stream' }).click();
+
+    await expect(page.locator('.channel-editor').getByRole('alert')).toHaveText(
+      'The device rejected the stream change.',
+    );
+    await expect(page.getByText('Stream saved and verified.')).toHaveCount(0);
+    await expect(page.getByLabel('Resolution')).toHaveValue('2560x1440');
+    await expect(page.getByLabel('Bitrate (kbps)')).toHaveValue('4096');
+    await expect(page.getByLabel('Frame rate (fps)')).toHaveValue('25');
+    const write = writes.find((entry) => entry.path === '/api/channels/1/streams/main');
+    expect(write?.method).toBe('PUT');
+    expect(write?.body).toMatchObject({ bitrateKbps: 2048 });
   });
 
   test('renders the admin audit log with a change summary', async ({ page }) => {
