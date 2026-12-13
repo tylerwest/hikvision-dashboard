@@ -7,6 +7,8 @@ const password = process.env.NVR_PASS;
 const webUrl = process.env.WEB_URL ?? 'http://127.0.0.1:3001';
 const webHost = new URL(webUrl).hostname;
 const credentialsMissing = !username || !password;
+const MISSING_CONFIG_COPY =
+  'The saved NVR configuration is missing or invalid. Fix or delete /data/config.json, then restart the container.';
 
 // This suite exercises the signed-out login flow, so it must not inherit the
 // shared session that the other projects reuse.
@@ -33,6 +35,32 @@ async function submitLogin(page: Page) {
   await page.getByLabel('Password').fill('wrong');
   await page.getByRole('button', { name: 'Sign in' }).click();
 }
+
+async function mockSetupStatus(page: Page, body: string) {
+  await page.route('**/api/setup', (route) =>
+    route.fulfill({ status: 200, contentType: 'application/json', body }),
+  );
+}
+
+test('redirects to /setup when setup is genuinely required (mocked API)', async ({ page }) => {
+  await mockSetupStatus(page, '{"required":true,"reason":"missing"}');
+
+  await page.goto('/login');
+  await expect(page).toHaveURL(/\/setup$/);
+});
+
+test('stays on login with blocking copy when a ready app lost its config (mocked API)', async ({
+  page,
+}) => {
+  // A ready app returns `{required: true}` with no reason; the wizard is not
+  // mounted there, so login must block in place instead of redirecting.
+  await mockSetupStatus(page, '{"required":true}');
+
+  await page.goto('/login');
+  await expect(page.getByText(MISSING_CONFIG_COPY)).toBeVisible();
+  await expect(page).toHaveURL(/\/login$/);
+  await expect(page.getByRole('button', { name: 'Sign in' })).toHaveCount(0);
+});
 
 test('shows the device lock wait time instead of invalid credentials (mocked API)', async ({
   page,

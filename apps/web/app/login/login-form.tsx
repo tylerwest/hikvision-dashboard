@@ -3,6 +3,7 @@
 import { useQueryClient } from '@tanstack/react-query';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { Suspense, useEffect, useMemo, useState, type FormEvent } from 'react';
+import { MISSING_CONFIG_MESSAGE } from '@/components/shell/setup-gate';
 import { ApiError, apiFetch } from '@/lib/api';
 import { login, safeNextPath } from '@/lib/auth';
 import { fetchSetupStatus } from '@/lib/setup';
@@ -49,14 +50,19 @@ function LoginFormInner({ hasSessionCookie }: { hasSessionCookie: boolean }) {
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [pending, setPending] = useState(false);
   const [hydrated, setHydrated] = useState(false);
+  const [missingConfig, setMissingConfig] = useState(false);
 
   // A fresh container has no NVR settings yet. Send the operator to the
   // first-run wizard instead of accepting a password that cannot be checked.
+  // Only genuine setup mode carries a `reason`; a ready app that lost its
+  // config blocks in place below instead of detouring through /setup.
   useEffect(() => {
     let active = true;
     fetchSetupStatus()
       .then((status) => {
-        if (active && status.required) router.replace('/setup');
+        if (!active) return;
+        if (status.required && status.reason) router.replace('/setup');
+        else if (status.required && !status.reason) setMissingConfig(true);
       })
       .catch(() => {
         // The API is starting or restarting; the form stays usable.
@@ -154,6 +160,16 @@ function LoginFormInner({ hasSessionCookie }: { hasSessionCookie: boolean }) {
       setPending(false);
     }
   };
+
+  if (missingConfig) {
+    return (
+      <main className="login-screen">
+        <section className="login-card setup-card" role="alert">
+          <p>{MISSING_CONFIG_MESSAGE}</p>
+        </section>
+      </main>
+    );
+  }
 
   return (
     <main className="login-screen">
