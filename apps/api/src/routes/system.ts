@@ -3,7 +3,12 @@ import type { AppConfig } from '../config.js';
 import type { HealthService } from '../lib/health.js';
 import type { SystemNetwork, SystemService, SystemTime } from '../lib/system.js';
 import { TIMEZONE_PRESETS } from '../lib/timezones.js';
-import { buildWarnings } from '../lib/warnings.js';
+import {
+  buildWarnings,
+  WARNING_SOURCES,
+  type WarningSource,
+  type WarningsResponse,
+} from '../lib/warnings.js';
 
 const CACHE = 'private, max-age=15';
 const WARNING_CACHE = 'private, max-age=10';
@@ -65,15 +70,33 @@ export function registerSystemRoutes(
       system.time(),
     ]);
 
+    // Name failed probes in a stable order so the UI can say the list is
+    // incomplete instead of presenting a partial list as "no warnings".
+    const settled = { health: healthResult, network: networkResult, time: timeResult };
+    const unavailable: WarningSource[] = WARNING_SOURCES.filter(
+      (source) => settled[source].status === 'rejected',
+    );
+
+    if (unavailable.length === WARNING_SOURCES.length) {
+      reply.header('Cache-Control', 'no-store');
+      return reply.code(503).send({
+        error: 'warnings_unavailable',
+        message: 'The dashboard could not read device warnings.',
+      });
+    }
+
     reply.header('Cache-Control', WARNING_CACHE);
-    return reply.send(
-      buildWarnings({
+    const body: WarningsResponse = {
+      warnings: buildWarnings({
         health: fulfilled(healthResult),
         network: fulfilled<SystemNetwork>(networkResult),
         time: fulfilled<SystemTime>(timeResult),
         nowMs: Date.now(),
       }),
-    );
+      incomplete: unavailable.length > 0,
+      unavailable,
+    };
+    return reply.send(body);
   });
 }
 

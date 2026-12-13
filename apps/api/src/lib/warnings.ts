@@ -1,4 +1,4 @@
-import type { HealthDocument } from './health.js';
+import type { ClockHealth, HealthDocument } from './health.js';
 import type { SystemNetwork, SystemTime } from './system.js';
 
 export interface WarningItem {
@@ -6,6 +6,21 @@ export interface WarningItem {
   severity: 'warn' | 'info';
   message: string;
   href: string;
+}
+
+/** Alias matching the `/api/warnings` response wording. */
+export type SystemWarning = WarningItem;
+
+/** Probes the warnings route depends on, in stable reporting order. */
+export const WARNING_SOURCES = ['health', 'network', 'time'] as const;
+
+/** A probe the warnings route depends on; failures are reported, not hidden. */
+export type WarningSource = (typeof WARNING_SOURCES)[number];
+
+export interface WarningsResponse {
+  warnings: SystemWarning[];
+  incomplete: boolean;
+  unavailable: WarningSource[];
 }
 
 /**
@@ -35,7 +50,7 @@ export function buildWarnings(input: {
     warnings.push({
       id: 'clock',
       severity: 'warn',
-      message: `The device clock is off by ${Math.abs(Math.round(clock.skewSeconds))} seconds.`,
+      message: clockMessage(clock),
       href: '/system/time',
     });
   }
@@ -83,4 +98,46 @@ export function buildWarnings(input: {
   }
 
   return warnings;
+}
+
+const ONE_DAY_SECONDS = 24 * 60 * 60;
+const THIRTY_DAYS_SECONDS = 30 * ONE_DAY_SECONDS;
+
+/**
+ * Human-readable clock skew. A wildly wrong calendar (e.g. 1970 after a hard
+ * reboot) is not a minute count; name the device time so the operator can
+ * correct it. Otherwise speak in days/minutes/seconds with the direction.
+ * `skewSeconds` is device time minus server time, so negative means behind.
+ */
+function clockMessage(clock: ClockHealth): string {
+  const deviceYear = deviceYearOf(clock.deviceTime);
+  // Never read "0 seconds ahead" or "NaN seconds ahead" for unreadable input.
+  if (!Number.isFinite(clock.skewSeconds) || !Number.isFinite(deviceYear)) {
+    return 'The dashboard could not read the device clock; set the date and time on the device.';
+  }
+
+  if (deviceYear < 2020 || Math.abs(clock.skewSeconds) > THIRTY_DAYS_SECONDS) {
+    return `The device clock is set to ${clock.deviceTime}; set the date and time on the device.`;
+  }
+
+  const direction = clock.skewSeconds < 0 ? 'behind' : 'ahead';
+  const absSkew = Math.abs(clock.skewSeconds);
+  if (absSkew >= ONE_DAY_SECONDS) {
+    const days = Math.round(absSkew / ONE_DAY_SECONDS);
+    return `The device clock is ${days} day${days === 1 ? '' : 's'} ${direction}.`;
+  }
+  if (absSkew >= 120) {
+    const minutes = Math.round(absSkew / 60);
+    return `The device clock is ${minutes} minutes ${direction}.`;
+  }
+
+  const seconds = Math.abs(Math.round(clock.skewSeconds));
+  return `The device clock is ${seconds} second${seconds === 1 ? '' : 's'} ${direction}.`;
+}
+
+function deviceYearOf(deviceTime: string): number {
+  const leadingYear = /^(\d{4})/.exec(deviceTime.trim());
+  if (leadingYear) return Number(leadingYear[1]);
+  const deviceMs = Date.parse(deviceTime);
+  return Number.isNaN(deviceMs) ? Number.NaN : new Date(deviceMs).getUTCFullYear();
 }
