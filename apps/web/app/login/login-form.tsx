@@ -26,6 +26,16 @@ function LoginFallback() {
   );
 }
 
+function lockDurationText(totalSeconds: number): string {
+  if (totalSeconds < 60) {
+    return `${totalSeconds} second${totalSeconds === 1 ? '' : 's'}`;
+  }
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  const minuteText = `${minutes} minute${minutes === 1 ? '' : 's'}`;
+  return seconds ? `${minuteText} ${seconds} second${seconds === 1 ? '' : 's'}` : minuteText;
+}
+
 function LoginFormInner({ hasSessionCookie }: { hasSessionCookie: boolean }) {
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -35,6 +45,8 @@ function LoginFormInner({ hasSessionCookie }: { hasSessionCookie: boolean }) {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [lockEndsAt, setLockEndsAt] = useState<number | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [pending, setPending] = useState(false);
   const [hydrated, setHydrated] = useState(false);
 
@@ -74,9 +86,34 @@ function LoginFormInner({ hasSessionCookie }: { hasSessionCookie: boolean }) {
     };
   }, [hasSessionCookie, next, router]);
 
+  // Client-side lock countdown only; never poll the API while locked. The
+  // remaining time is re-derived from the absolute deadline on each tick, so
+  // a throttled background tab cannot stay locked past the deadline.
+  useEffect(() => {
+    if (lockEndsAt === null) return;
+    const tick = () => setNowMs(Date.now());
+    tick();
+    const timer = setInterval(tick, 1000);
+    document.addEventListener('visibilitychange', tick);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', tick);
+    };
+  }, [lockEndsAt]);
+
+  useEffect(() => {
+    if (lockEndsAt !== null && nowMs >= lockEndsAt) setLockEndsAt(null);
+  }, [lockEndsAt, nowMs]);
+
+  const lockRemainingSeconds =
+    lockEndsAt === null ? 0 : Math.max(0, Math.ceil((lockEndsAt - nowMs) / 1000));
+  const locked = lockRemainingSeconds > 0;
+
   const onSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (locked) return;
     setError(null);
+    setLockEndsAt(null);
     setPending(true);
 
     try {
@@ -87,16 +124,31 @@ function LoginFormInner({ hasSessionCookie }: { hasSessionCookie: boolean }) {
     } catch (caught) {
       setPassword('');
       if (caught instanceof ApiError && caught.status === 423) {
-        const minutes = Math.max(1, Math.ceil((caught.retryAfterSeconds ?? 60) / 60));
+        const retryAfterSeconds =
+          caught.retryAfterSeconds !== undefined && caught.retryAfterSeconds > 0
+            ? Math.ceil(caught.retryAfterSeconds)
+            : 60;
+        setError(null);
+        setLockEndsAt(Date.now() + retryAfterSeconds * 1000);
+        setNowMs(Date.now());
+      } else if (caught instanceof ApiError && caught.status === 401) {
+        setError('Invalid username or password.');
+      } else if (caught instanceof ApiError && caught.code === 'device_unreachable') {
         setError(
-          `Device account locked. Wait ${minutes} minute${minutes === 1 ? '' : 's'}, then sign in again; do not retry.`,
+          caught.message && caught.message !== caught.code
+            ? caught.message
+            : 'The NVR did not complete the sign-in check. Check that the device is reachable, then try again.',
+        );
+      } else if (caught instanceof ApiError && caught.status === 429) {
+        setError('Too many attempts. Wait a minute and try again.');
+      } else if (caught instanceof ApiError) {
+        setError(
+          `The dashboard's API returned an unexpected error (HTTP ${caught.status}). Try again.`,
         );
       } else {
-        setError(
-          caught instanceof ApiError && caught.status === 429
-            ? 'Too many attempts. Wait a minute and try again.'
-            : 'Invalid username or password.',
-        );
+        // Fetch failures land here; none of them say anything about the
+        // credentials supplied.
+        setError("Could not reach the dashboard's API. Try again.");
       }
     } finally {
       setPending(false);
@@ -141,7 +193,13 @@ function LoginFormInner({ hasSessionCookie }: { hasSessionCookie: boolean }) {
             disabled={pending || !hydrated}
           />
 
-          {error ? (
+          {locked ? (
+            <p className="form-error" role="alert">
+              Device account locked. Wait{' '}
+              <span aria-live="off">{lockDurationText(lockRemainingSeconds)}</span>, then sign in
+              again; do not retry.
+            </p>
+          ) : error ? (
             <p className="form-error" role="alert">
               {error}
             </p>
@@ -150,7 +208,7 @@ function LoginFormInner({ hasSessionCookie }: { hasSessionCookie: boolean }) {
           <button
             className="button primary login-submit"
             type="submit"
-            disabled={pending || !hydrated}
+            disabled={pending || !hydrated || locked}
           >
             {!hydrated ? 'Loading…' : pending ? 'Signing in…' : 'Sign in'}
           </button>
