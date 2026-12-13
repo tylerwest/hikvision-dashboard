@@ -23,8 +23,8 @@ export interface PlaybackPlayerProps {
   videoRef?: RefObject<HTMLVideoElement | null>;
   /** Abort the connecting attempt and stop the session (overlay Cancel). */
   onCancel?: () => void;
-  /** Reopen the recording at the current position (early-end Retry). */
-  onRetryPlayback?: () => void;
+  /** Reopen the recording at the current position (Retry). */
+  onRetryPlayback: () => void;
   /** End of the selected recording; an end well before it is unavailable. */
   recordingEndMs?: number;
   /** Report the connecting state so the page can gate transport controls. */
@@ -209,8 +209,7 @@ export function PlaybackPlayer({
             className="button primary"
             onClick={() => {
               setEarlyEnded(false);
-              if (onRetryPlayback) onRetryPlayback();
-              else player.retry();
+              onRetryPlayback();
             }}
           >
             Retry
@@ -245,7 +244,7 @@ export function PlaybackPlayer({
             <>
               <p className="tile-overlay-title">Playback unavailable</p>
               <p className="muted small">The recording source could not start.</p>
-              <button type="button" className="button primary" onClick={player.retry}>
+              <button type="button" className="button primary" onClick={onRetryPlayback}>
                 Retry
               </button>
             </>

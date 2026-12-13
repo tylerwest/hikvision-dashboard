@@ -360,6 +360,7 @@ export function usePlaybackController() {
 
   /** Reopen the selected recording at the current position, playing. */
   const handleRetryPlayback = () => {
+    if (playback.busy || playerConnecting) return;
     if (!selected) return;
     void startAt(selected, positionMs ?? selectedStartMs, true);
   };

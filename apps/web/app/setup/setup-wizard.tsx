@@ -2,6 +2,7 @@
 
 import { useRouter } from 'next/navigation';
 import { useEffect, useState, type FormEvent } from 'react';
+import { MISSING_CONFIG_MESSAGE } from '@/components/shell/setup-gate';
 import { ApiError } from '@/lib/api';
 import {
   fetchSetupStatus,
@@ -42,6 +43,7 @@ export function SetupWizard() {
   const [phase, setPhase] = useState<'loading' | 'idle' | 'testing' | 'saving' | 'restarting'>(
     'loading',
   );
+  const [blocked, setBlocked] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -52,7 +54,11 @@ export function SetupWizard() {
           router.replace('/login');
           return;
         }
-        if (status.reason === 'invalid_config') {
+        if (!status.reason) {
+          // A ready app mounts only the status route, so setup cannot save
+          // here; block with the recovery steps instead of a form that 404s.
+          setBlocked(true);
+        } else if (status.reason === 'invalid_config') {
           setNotice(status.message ?? 'The saved configuration is invalid. Enter it again.');
         }
         setPhase('idle');
@@ -120,6 +126,16 @@ export function SetupWizard() {
   };
 
   const busy = phase !== 'idle';
+
+  if (blocked) {
+    return (
+      <main className="login-screen">
+        <section className="login-card setup-card" role="alert">
+          <p>{MISSING_CONFIG_MESSAGE}</p>
+        </section>
+      </main>
+    );
+  }
 
   return (
     <main className="login-screen">
