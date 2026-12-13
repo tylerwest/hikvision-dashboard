@@ -15,13 +15,21 @@ interface FormState {
   host: string;
   user: string;
   password: string;
+  httpPort: string;
+  rtspPort: string;
 }
 
 const INITIAL: FormState = {
   host: '',
   user: 'admin',
   password: '',
+  httpPort: '80',
+  rtspPort: '554',
 };
+
+function isValidPort(value: number): boolean {
+  return Number.isInteger(value) && value >= 1 && value <= 65535;
+}
 
 function errorText(error: unknown): string {
   if (error instanceof ApiError) {
@@ -82,12 +90,16 @@ export function SetupWizard() {
     host: form.host.trim(),
     user: form.user.trim(),
     password: form.password,
-    httpPort: 80,
-    rtspPort: 554,
+    httpPort: Number(form.httpPort),
+    rtspPort: Number(form.rtspPort),
   };
-  const valid = Boolean(input.host && input.user && input.password);
+  const httpPortValid = isValidPort(input.httpPort);
+  const rtspPortValid = isValidPort(input.rtspPort);
+  const portsValid = httpPortValid && rtspPortValid;
+  const valid = Boolean(input.host && input.user && input.password && portsValid);
 
   const onTest = async () => {
+    if (!valid) return;
     setError(null);
     setNotice(null);
     setPhase('testing');
@@ -189,6 +201,45 @@ export function SetupWizard() {
               />
             </label>
           </div>
+
+          <div className="setup-grid">
+            <label className="field field-narrow">
+              <span>HTTP port</span>
+              <input
+                type="number"
+                min={1}
+                max={65535}
+                step={1}
+                required
+                value={form.httpPort}
+                onChange={(event) => update('httpPort', event.target.value)}
+                disabled={busy}
+                aria-invalid={!httpPortValid || undefined}
+                aria-describedby={!portsValid ? 'nvr-ports-error' : undefined}
+              />
+            </label>
+            <label className="field field-narrow">
+              <span>RTSP port</span>
+              <input
+                type="number"
+                min={1}
+                max={65535}
+                step={1}
+                required
+                value={form.rtspPort}
+                onChange={(event) => update('rtspPort', event.target.value)}
+                disabled={busy}
+                aria-invalid={!rtspPortValid || undefined}
+                aria-describedby={!portsValid ? 'nvr-ports-error' : undefined}
+              />
+            </label>
+          </div>
+
+          {!portsValid ? (
+            <p className="form-error" role="alert" id="nvr-ports-error">
+              Enter a port between 1 and 65535.
+            </p>
+          ) : null}
 
           {error ? (
             <p className="form-error" role="alert">
