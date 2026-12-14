@@ -33,8 +33,7 @@ If you're curious about the development process and approach, check out the
 
 ## Highlights
 
-- **Live view** over WebRTC, with MSE and HLS fallback; sub-stream grid tiles and
-  main-stream fullscreen.
+- **Live view** over WebRTC; sub-stream grid tiles and main-stream fullscreen.
 - **Playback and export** from the device archive, with a calendar, timeline
   previews, transport controls, snapshots, and MP4 downloads.
 - **System pages** for identity, time and NTP, network, storage, channels, users,
@@ -80,8 +79,8 @@ a Fastify API, and go2rtc. s6-overlay is PID 1, restarts a failed service with
 backoff, and stops the container cleanly. Each process retries its own
 dependencies, so start order is not significant. The API talks to the NVR with
 HTTP Digest, normalizes ISAPI data, and keeps device credentials away from the
-browser. Live video is registered with go2rtc on demand; the browser connects to
-WebRTC or falls back to MSE/HLS.
+browser. Live video is registered with go2rtc on demand and plays over WebRTC;
+recorded playback uses the MSE bridge.
 
 ## Development
 

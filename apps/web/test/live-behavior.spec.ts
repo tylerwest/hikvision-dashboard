@@ -44,7 +44,6 @@ const STREAMS_DOC = {
   publicBase: WEB_URL,
   whepPath: '/media/webrtc',
   msePath: '/media/stream.mp4',
-  hlsPath: '/media/stream.m3u8',
 };
 
 async function installMockBrowserEnvironment(page: Page) {
@@ -315,12 +314,6 @@ test.describe('Live UI behaviors (mocked media)', () => {
             body: 'v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\n',
           });
     await page.route('**/media/webrtc*', media);
-    await page.route('**/media/stream.mp4*', (route) =>
-      route.fulfill({ status: 503, body: 'down' }),
-    );
-    await page.route('**/media/stream.m3u8*', (route) =>
-      route.fulfill({ status: 503, body: 'down' }),
-    );
 
     await page.goto('/');
     const tile1 = page.locator('[data-channel-id="1"]');
@@ -356,12 +349,6 @@ test.describe('Live UI behaviors (mocked media)', () => {
         body: 'v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\n',
       });
     });
-    await page.route('**/media/stream.mp4*', (route) =>
-      route.fulfill({ status: 503, body: 'unavailable' }),
-    );
-    await page.route('**/media/stream.m3u8*', (route) =>
-      route.fulfill({ status: 503, body: 'unavailable' }),
-    );
 
     await page.goto('/');
 

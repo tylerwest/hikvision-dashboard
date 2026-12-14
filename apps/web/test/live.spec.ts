@@ -7,9 +7,9 @@ const go2rtcUrl = (process.env.GO2RTC_PUBLIC_URL ?? 'http://127.0.0.1:1984').rep
 const credentialsMissing = !username || !password;
 
 /**
- * Firefox logs an ICE failure while probing WebRTC, then plays through MSE. The
- * fallback is the designed behaviour, so that browser message is not a test
- * failure. Every other console error still is.
+ * Firefox can log an ICE failure while probing WebRTC before a connection
+ * succeeds. That browser message is not a test failure. Every other console
+ * error still is.
  */
 const EXPECTED_CONSOLE_NOISE = [/WebRTC: ICE failed/i];
 
@@ -26,18 +26,8 @@ async function consumersOf(request: APIRequestContext, stream: string): Promise<
   return doc[stream]?.consumers ?? [];
 }
 
-async function browserSupportsVideoTransport(page: Page): Promise<boolean> {
-  return page.evaluate(() => {
-    const video = document.createElement('video');
-    const hasRtc = typeof RTCPeerConnection !== 'undefined';
-    const hasMse =
-      typeof MediaSource !== 'undefined' &&
-      (MediaSource.isTypeSupported('video/mp4; codecs="avc1.640028"') ||
-        MediaSource.isTypeSupported('video/mp4; codecs="avc1.4D001E"') ||
-        MediaSource.isTypeSupported('video/mp4; codecs="avc1.42E01E"'));
-    const hasNativeHls = video.canPlayType('application/vnd.apple.mpegurl') !== '';
-    return hasRtc || hasMse || hasNativeHls;
-  });
+async function browserSupportsWebRTC(page: Page): Promise<boolean> {
+  return page.evaluate(() => typeof RTCPeerConnection !== 'undefined');
 }
 
 async function go2rtcReachable(request: APIRequestContext): Promise<boolean> {
@@ -112,10 +102,7 @@ test('live grid plays both online channels, swaps fullscreen to main, and downlo
   page.on('request', (request) => requestUrls.push(request.url()));
 
   await page.goto('/');
-  test.skip(
-    !(await browserSupportsVideoTransport(page)),
-    'this browser runtime lacks WebRTC, H.264 MediaSource, and native HLS support',
-  );
+  test.skip(!(await browserSupportsWebRTC(page)), 'this browser runtime lacks WebRTC support');
 
   const channels = await page.evaluate(async () => {
     const response = await fetch('/api/channels');
@@ -153,12 +140,12 @@ test('live grid plays both online channels, swaps fullscreen to main, and downlo
 
   await expect(page.getByRole('heading', { name: 'Live view' })).toHaveCount(1);
 
-  // Both online tiles must reach a playing transport.
+  // Both online tiles must reach playing over WebRTC.
   for (const channel of online.slice(0, 2)) {
     const tile = page.locator(`[data-channel-id="${channel.id}"]`);
     await expect(tile).toHaveAttribute('data-state', 'playing', { timeout: 30_000 });
     await expect(tile).toHaveAttribute('data-source', 'sub');
-    await expect(tile).toHaveAttribute('data-transport', /webrtc|mse|hls/);
+    await expect(tile).toHaveAttribute('data-transport', 'webrtc');
 
     await expect
       .poll(() => currentTime(page, channel.id), {
@@ -206,7 +193,7 @@ test('live grid plays both online channels, swaps fullscreen to main, and downlo
   const dimensions = jpegDimensions(buffer);
   expect(dimensions).toEqual({ width: 1920, height: 1080 });
 
-  await expect(page.getByRole('status')).toContainText('Downloaded');
+  await expect(page.getByRole('status').filter({ hasText: 'Downloaded' })).toBeVisible();
 
   // Stopping a tile releases the go2rtc consumer backing its active transport;
   // starting resumes live playback. Firefox leaves a failed WebRTC probe's
@@ -254,24 +241,29 @@ test('live grid plays both online channels, swaps fullscreen to main, and downlo
   }
 
   // No browser plugin, CSP, transport, or uncaught runtime errors. The only
-  // tolerated message is the browser's own WebRTC ICE warning after the
-  // deliberate fallback probe.
+  // tolerated message is the browser's own WebRTC ICE warning while probing.
   const unexpectedConsoleErrors = consoleErrors.filter(
     (message) => !EXPECTED_CONSOLE_NOISE.some((pattern) => pattern.test(message)),
   );
   expect(unexpectedConsoleErrors).toEqual([]);
 });
 
-test('falls back to MSE and then HLS when WebRTC is blocked', async ({
-  page,
-  request,
-  browserName,
-}) => {
+test('does not fall back when WebRTC is blocked', async ({ page, request, browserName }) => {
   requireLiveOrSkip(!credentialsMissing, 'NVR_USER and NVR_PASS are required for the live test');
-  test.skip(browserName !== 'chromium', 'Fallback transports are verified on Chromium');
+  test.skip(browserName !== 'chromium', 'WebRTC-only behaviour is verified on Chromium');
 
   const go2rtcReady = await go2rtcReachable(request);
   requireLiveOrSkip(go2rtcReady, `go2rtc is not reachable at ${go2rtcUrl}`);
+
+  const webrtcAttempts: string[] = [];
+  const fallbackMediaUrls: string[] = [];
+  page.on('request', (browserRequest) => {
+    const pathname = new URL(browserRequest.url()).pathname;
+    if (pathname === '/api/webrtc') webrtcAttempts.push(browserRequest.url());
+    if (pathname === '/api/stream.mp4' || pathname.endsWith('.m3u8')) {
+      fallbackMediaUrls.push(browserRequest.url());
+    }
+  });
 
   await page.route(
     (url) => url.pathname === '/api/webrtc',
@@ -279,10 +271,7 @@ test('falls back to MSE and then HLS when WebRTC is blocked', async ({
   );
 
   await page.goto('/');
-  test.skip(
-    !(await browserSupportsVideoTransport(page)),
-    'this browser runtime lacks WebRTC, H.264 MediaSource, and native HLS support',
-  );
+  test.skip(!(await browserSupportsWebRTC(page)), 'this browser runtime lacks WebRTC support');
 
   const channels = await page.evaluate(async () => {
     const response = await fetch('/api/channels');
@@ -291,39 +280,35 @@ test('falls back to MSE and then HLS when WebRTC is blocked', async ({
   const online = channels.filter((channel) => channel.online);
   requireLiveOrSkip(online.length > 0, 'the reference live test needs an online channel');
 
-  const first = online[0]!;
-  const tile = page.locator(`[data-channel-id="${first.id}"]`);
+  const tile = page.locator(`[data-channel-id="${online[0]!.id}"]`);
+  await expect(tile).toBeVisible();
 
-  await expect(tile).toHaveAttribute('data-transport', 'mse', { timeout: 30_000 });
-  await expect(tile).toHaveAttribute('data-state', 'playing', { timeout: 30_000 });
+  // Wait for the first blocked attempt, then observe through the first
+  // reconnect backoffs (1 s, 2 s, 4 s) without waiting for the error state.
   await expect
-    .poll(() => currentTime(page, first.id), {
-      message: 'MSE should advance the video clock',
+    .poll(() => webrtcAttempts.length, {
+      message: 'Live should attempt WebRTC',
       timeout: 30_000,
     })
     .toBeGreaterThan(0);
+
+  const transportsSeen = new Set<string>();
+  const observedUntil = Date.now() + 10_000;
+  while (Date.now() < observedUntil) {
+    const transports = await page
+      .locator('[data-transport]')
+      .evaluateAll((tiles) => tiles.map((element) => element.getAttribute('data-transport')));
+    for (const transport of transports) {
+      if (transport) transportsSeen.add(transport);
+    }
+    await page.waitForTimeout(250);
+  }
+
+  expect([...transportsSeen]).not.toContain('mse');
+  expect([...transportsSeen]).not.toContain('hls');
+  expect(fallbackMediaUrls).toEqual([]);
+  expect(webrtcAttempts.length).toBeGreaterThan(1);
   expect(
     await page.evaluate(() => localStorage.getItem('hikvision-dashboard:live-transport')),
-  ).toBe('mse');
-
-  // Block MSE too. The stored preference still tries MSE first, then HLS.
-  await page.route(
-    (url) => url.pathname === '/api/stream.mp4',
-    (route) => route.abort('connectionrefused'),
-  );
-  await page.reload();
-  await expect(page.getByRole('heading', { name: 'Live', exact: true })).toBeVisible();
-
-  const hlsTile = page.locator(`[data-channel-id="${first.id}"]`);
-  await expect(hlsTile).toHaveAttribute('data-transport', 'hls', { timeout: 30_000 });
-  await expect(hlsTile).toHaveAttribute('data-state', 'playing', { timeout: 30_000 });
-  await expect
-    .poll(() => currentTime(page, first.id), {
-      message: 'HLS should advance the video clock',
-      timeout: 30_000,
-    })
-    .toBeGreaterThan(0);
-  expect(
-    await page.evaluate(() => localStorage.getItem('hikvision-dashboard:live-transport')),
-  ).toBe('hls');
+  ).toBeNull();
 });

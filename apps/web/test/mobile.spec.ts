@@ -42,7 +42,6 @@ async function installMocks(page: Page) {
         publicBase: 'http://127.0.0.1:19999',
         whepPath: '/api/webrtc',
         msePath: '/api/stream.mp4',
-        hlsPath: '/api/stream.m3u8',
       },
       '/api/events': {
         polledAt: '2026-12-01T12:00:00.000Z',

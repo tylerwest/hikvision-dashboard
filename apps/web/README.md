@@ -5,9 +5,9 @@ shell, device health, the live grid, the playback page
 (calendar, newest-first segments, timeline, transport, snapshot, segment
 download), the read-only system pages (system, time, network, storage, channels,
 users), the editors and audit log, and the Events page. Live
-video uses WebRTC/WHEP first, then MSE, then HLS (`hls.js`), with snapshots,
-fullscreen, reconnect, and idle teardown. Recorded playback uses the API's
-MSE bridge over recorded RTSP; exports download the segment over
+video uses WebRTC/WHEP only, with snapshots, fullscreen, reconnect, and idle
+teardown. Recorded playback uses the API's MSE bridge over recorded RTSP;
+exports download the segment over
 `ContentMgmt/download` and remux it server-side. System pages render live
 device data behind a shared warning banner, and the app ships a PWA manifest
 plus an offline shell.
@@ -82,16 +82,14 @@ the Fastify service so cookies and CSRF stay same-origin:
   placeholders, and focus state.
 - `components/live/video-tile.tsx` — transport player, focus, fullscreen,
   snapshot, stop/retry, and status overlays.
-- `hooks/use-live-player.ts` - WebRTC → MSE → HLS selection, last-working
-  transport remembered per browser, and 1/2/4/8/16/30 s reconnect backoff.
+- `hooks/use-live-player.ts` - WebRTC playback with 1/2/4/8/16/30 s reconnect
+  backoff.
   A live tile whose playhead stops advancing shows **Reconnecting** after 4 s
   and reconnects through the same backoff at 10 s; the reconnect budget
   resets only after 30 s of continuous progress. The first healthy health
   poll after a degraded one retries every tile that had exhausted it. This
   is what makes an NVR reboot a non-event: the tile freezes for a few
   seconds instead of claiming Live.
-- Firefox fails WebRTC ICE on this host and plays through MSE; stopping an MSE
-  tile aborts its fetch so go2rtc releases the producer.
 - `hooks/use-visible.ts` — releases a source after 30 s hidden or offscreen.
 - Snapshots download through the API proxy as `<channel>_<timestamp>.jpg`.
 - Fullscreen switches the tile from the sub-stream to the main stream and back.

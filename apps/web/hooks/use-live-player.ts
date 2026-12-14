@@ -4,10 +4,7 @@ import { useCallback, useEffect, useRef, useState, type RefObject } from 'react'
 import {
   MAX_RECONNECT_ATTEMPTS,
   RECONNECT_DELAYS,
-  readStoredTransport,
-  storeTransport,
   streamUrl,
-  transportOrder,
   type StreamsDocument,
   type TileState,
   type Transport,
@@ -15,7 +12,6 @@ import {
 import { useToast } from '@/components/shell/toast-provider';
 import { reportClientEvent } from '../lib/client-events';
 import { PlayerError, type PlaybackHandle } from './player-types';
-import { useHls } from './use-hls';
 import { useMse } from './use-mse';
 import { useWhep } from './use-whep';
 
@@ -24,8 +20,8 @@ export interface UseLivePlayerOptions {
   media: StreamsDocument | null;
   enabled: boolean;
   /**
-   * Recorded playback: a same-origin fragmented-MP4 URL. When set, MSE is used
-   * directly and WebRTC/HLS are skipped because there is no go2rtc stream.
+   * Recorded playback: a same-origin fragmented-MP4 URL. When set, recorded
+   * playback uses MSE directly.
    */
   directMseUrl?: string | null;
   onError?: (message: string) => void;
@@ -49,7 +45,6 @@ export interface UseLivePlayerResult {
 const TRANSPORT_TIMEOUTS: Record<Transport, number> = {
   webrtc: 20_000,
   mse: 20_000,
-  hls: 25_000,
 };
 
 /**
@@ -77,9 +72,9 @@ const STALL_LIMIT_MS = 10_000;
 const HEALTHY_RESET_MS = 30_000;
 
 /**
- * Transport selector and reconnect loop. Tries WebRTC, then MSE, then HLS,
- * remembers the transport that last worked for this browser, and backs off
- * 1/2/4/8/16/30 s before giving up with a manual retry.
+ * Transport selector and reconnect loop. Live view uses WebRTC only;
+ * recorded playback uses MSE directly. Backs off 1/2/4/8/16/30 s before
+ * giving up with a manual retry.
  */
 export function useLivePlayer({
   source,
@@ -89,7 +84,6 @@ export function useLivePlayer({
   onError,
 }: UseLivePlayerOptions): UseLivePlayerResult {
   const videoRef = useRef<HTMLVideoElement | null>(null);
-  const preferredRef = useRef<Transport | null>(readStoredTransport());
   const onErrorRef = useRef(onError);
   onErrorRef.current = onError;
   const { beginStreamClose, endStreamClose } = useToast();
@@ -107,7 +101,6 @@ export function useLivePlayer({
 
   const startWhep = useWhep();
   const startMse = useMse();
-  const startHls = useHls();
 
   const retry = useCallback(() => {
     suppressedRef.current = false;
@@ -151,6 +144,7 @@ export function useLivePlayer({
     let stallTimer: number | undefined;
     let retryCount = 0;
     let attempting = false;
+    let activeTransport: Transport | null = null;
 
     const stopWatchdog = () => {
       if (stallTimer !== undefined) window.clearInterval(stallTimer);
@@ -197,7 +191,7 @@ export function useLivePlayer({
       const noteStall = () => {
         reportClientEvent({
           type: 'player.stall',
-          ...(preferredRef.current ? { transport: preferredRef.current } : {}),
+          ...(activeTransport ? { transport: activeTransport } : {}),
           message: 'Live stream stalled.',
           data: {
             readyState: video.readyState,
@@ -261,6 +255,7 @@ export function useLivePlayer({
       stopWatchdog();
       handle?.stop();
       handle = undefined;
+      activeTransport = null;
       setStalled(false);
       setConnectStartedAt(null);
 
@@ -304,7 +299,7 @@ export function useLivePlayer({
         return;
       }
 
-      const candidates: Transport[] = directMseUrl ? ['mse'] : transportOrder(preferredRef.current);
+      const candidates: Transport[] = directMseUrl ? ['mse'] : ['webrtc'];
 
       for (const candidate of candidates) {
         if (cancelled) return;
@@ -318,8 +313,7 @@ export function useLivePlayer({
         let timeout: number | undefined;
 
         try {
-          const start =
-            candidate === 'webrtc' ? startWhep : candidate === 'mse' ? startMse : startHls;
+          const start = candidate === 'webrtc' ? startWhep : startMse;
 
           const result = await new Promise<PlaybackHandle>((resolve, reject) => {
             timeout = window.setTimeout(
@@ -371,6 +365,7 @@ export function useLivePlayer({
           }
 
           handle = result;
+          activeTransport = candidate;
           reportClientEvent({
             type: 'player.transport',
             transport: candidate,
@@ -378,10 +373,6 @@ export function useLivePlayer({
             durationMs: Date.now() - attemptStartedAt,
             data: { attempts: retryCount },
           });
-          if (!directMseUrl) {
-            preferredRef.current = candidate;
-            storeTransport(candidate);
-          }
           setTransport(candidate);
           setState('playing');
           setConnectStartedAt(null);
@@ -406,23 +397,15 @@ export function useLivePlayer({
       }
 
       if (!cancelled) {
-        scheduleRetry('No video transport could connect.');
+        scheduleRetry(
+          directMseUrl ? 'The recording could not be opened.' : 'WebRTC could not connect.',
+        );
       }
     };
 
     void connect();
     return cleanup;
-  }, [
-    enabled,
-    source,
-    media,
-    directMseUrl,
-    retryNonce,
-    cancelNonce,
-    startWhep,
-    startMse,
-    startHls,
-  ]);
+  }, [enabled, source, media, directMseUrl, retryNonce, cancelNonce, startWhep, startMse]);
 
   return { videoRef, state, transport, retryIn, stalled, connectStartedAt, retry, cancel };
 }

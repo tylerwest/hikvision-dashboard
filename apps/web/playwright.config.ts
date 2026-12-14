@@ -90,8 +90,7 @@ export default defineConfig({
       dependencies: ['setup'],
       use: {
         ...devices['Desktop Chrome'],
-        // go2rtc returns HLS rather than MP4 for user agents lacking "Chrome/";
-        // match desktop Chrome rather than Playwright's default HeadlessChrome UA.
+        // Match desktop Chrome rather than Playwright's default HeadlessChrome UA.
         userAgent: devices['Desktop Chrome'].userAgent.replace('HeadlessChrome/', 'Chrome/'),
         ...sessionUse,
       },

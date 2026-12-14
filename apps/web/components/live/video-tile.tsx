@@ -190,13 +190,13 @@ export function VideoTile({
               <p className="muted small">
                 {player.retryIn
                   ? `Reconnecting in ${Math.ceil(player.retryIn / 1000)} s`
-                  : 'Trying WebRTC, then MSE, then HLS.'}
+                  : 'Connecting over WebRTC.'}
               </p>
             </>
           ) : player.state === 'error' ? (
             <>
               <p className="tile-overlay-title">Stream unavailable</p>
-              <p className="muted small">The device or media server is not answering.</p>
+              <p className="muted small">WebRTC is unavailable.</p>
               <button type="button" className="button primary" onClick={player.retry}>
                 Retry
               </button>
