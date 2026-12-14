@@ -89,7 +89,6 @@ async function installEventsMocks(page: Page, payloads?: EventsPayload[]) {
       publicBase: WEB_URL,
       whepPath: '/media/webrtc',
       msePath: '/media/stream.mp4',
-      hlsPath: '/media/stream.m3u8',
     }),
   );
   await page.route('**/api/warnings', (route) =>

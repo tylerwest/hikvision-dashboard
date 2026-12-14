@@ -24,9 +24,8 @@ const MSE_MIME_CANDIDATES = [
 ];
 
 /**
- * MSE fallback for networks where WebRTC is blocked. go2rtc serves fragmented
- * MP4 at `/api/stream.mp4`; chunks are appended as they arrive, which keeps
- * latency low without a playlist round-trip.
+ * MSE playback for recorded playback. Chunks are appended as they arrive,
+ * which keeps latency low without a playlist round-trip.
  */
 export function useMse() {
   return useCallback(
@@ -111,8 +110,7 @@ export function useMse() {
 
         // The response is an endless live stream, so the start promise must
         // resolve once the first chunk is appended and keep pumping in the
-        // background. Awaiting the read loop would only time out and force an
-        // unnecessary HLS fallback.
+        // background. Awaiting the read loop would only time out unnecessarily.
         const first = await reader.read();
         if (first.done || !first.value || first.value.byteLength === 0) {
           throw new PlayerError('mse', 'MSE stream ended before playback started');

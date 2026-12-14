@@ -240,7 +240,7 @@ both. The web app rewrites `/api/*` to the API (`API_ORIGIN`, default
 | `GET /api/warnings`                   | session                       | Derived warnings; 503 `warnings_unavailable` when unreadable.            |
 | `GET                                  | POST /api/system/diagnostics` | session                                                                  | Troubleshooting bundle; POST body `{deviceLogs:true}` adds device logs. |
 | `POST /api/client-events`             | session+CSRF                  | Browser player/page events, scrubbed and rate-limited.                   |
-| `GET /api/streams`                    | session                       | Public go2rtc base URL and WHEP/MSE/HLS paths.                           |
+| `GET /api/streams`                    | session                       | Public go2rtc base URL and WHEP/MSE paths.                               |
 | `GET /api/channels/:id/snapshot`      | session                       | Proxied ISAPI JPEG snapshot.                                             |
 | `GET /api/recordings/days`            | session                       | Recording days for a channel/month (`dailyDistribution`).                |
 | `GET /api/recordings`                 | session                       | Recording search with pagination and ±1 day clock window.                |
@@ -359,7 +359,7 @@ the work mode is not the confirmed rolling `quota` mode.
 
 - `GET /api/channels` maps online proxy channels to `chN_main` / `chN_sub`,
   returns all channels, and caches metadata for 10 s.
-- `GET /api/streams` returns the public media base and WHEP/MSE/HLS paths;
+- `GET /api/streams` returns the public media base and WHEP/MSE paths;
   credentials stay server-side.
 - `GET /api/channels/:id/snapshot` proxies the device picture endpoint with a
   private 2 s cache and returns 404 for unknown or offline channels.

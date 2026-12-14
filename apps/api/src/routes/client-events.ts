@@ -22,7 +22,7 @@ const eventSchema = z.object({
     'playback.snapshot',
     'ui.click',
   ]),
-  transport: z.enum(['webrtc', 'mse', 'hls']).optional(),
+  transport: z.enum(['webrtc', 'mse']).optional(),
   message: z.string().max(300).optional(),
   durationMs: z.number().nonnegative().max(600_000).optional(),
   at: z.number().finite().optional(),

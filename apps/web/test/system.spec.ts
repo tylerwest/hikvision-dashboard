@@ -243,7 +243,6 @@ async function installSystemMocks(page: Page) {
         publicBase: WEB_URL,
         whepPath: '/media/webrtc',
         msePath: '/media/stream.mp4',
-        hlsPath: '/media/stream.m3u8',
       }),
     }),
   );

@@ -264,7 +264,6 @@ describe('channel and stream routes', () => {
       publicBase: 'http://localhost:1984',
       whepPath: '/api/webrtc',
       msePath: '/api/stream.mp4',
-      hlsPath: '/api/stream.m3u8',
     });
     expect(response.body).not.toContain(config.NVR_USER);
     expect(response.body).not.toContain(config.NVR_PASS);
