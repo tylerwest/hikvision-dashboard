@@ -126,6 +126,8 @@ describe('PlaybackMediaService', () => {
     expect(service.usesDevice()).toBe(false);
     const args = spawnImpl.mock.calls[0]?.[1] as string[];
     expect(args[args.indexOf('-i') + 1]).toBe('/data/thumbnails/1/123/segment.imkh');
+    // A local file can seek in place, so it must not read from byte 0.
+    expect(args.indexOf('-ss')).toBeLessThan(args.indexOf('-i'));
     expect(args[args.indexOf('-ss') + 1]).toBe('10.000');
 
     child.stdout.write(Buffer.from('mp4-frame'));

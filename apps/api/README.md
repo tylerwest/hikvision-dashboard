@@ -561,17 +561,21 @@ Health carries no capability flags; snapshots are always available.
   `/data/go2rtc.yaml` forever; they are lazy and have no consumers, so they
   are harmless — delete them by hand if they bother you.)
 - The browser plays `GET /api/playback/:stream/media`, not a go2rtc output.
-  That route downloads the segment with `POST /ISAPI/ContentMgmt/download`
-  (keeping the search URI's `name`/`size` pair) and remuxes the `IMKH` stream
-  to fragmented MP4, one session at a time. The recorded RTSP `tracks`
-  playback engine is not used: repeated opens wedge the firmware and the NVR
-  watchdog reboots it. Live streams are unaffected, and the single recorded
-  RTSP slot is only used by snapshots.
-- **Seeking** pipes the download from the segment head and lets ffmpeg
-  discard to the requested offset, so a seek costs about `offset / 40` (a
-  mid-segment 20 min jump takes ~30 s at the device's ~18 MB/s egress).
-  Positions inside the already-buffered MSE range seek locally in the browser
-  instead.
+  When the segment is cached by a preview pass, that route remuxes the local
+  `segment.imkh` and never contacts the device; otherwise it downloads the
+  segment with `POST /ISAPI/ContentMgmt/download` (keeping the search URI's
+  `name`/`size` pair) and remuxes the `IMKH` stream to fragmented MP4, one
+  session at a time. The recorded RTSP `tracks` playback engine is not used:
+  repeated opens wedge the firmware and the NVR watchdog reboots it. Live
+  streams are unaffected, and the single recorded RTSP slot is only used by
+  snapshots.
+- **Seeking a device segment** pipes the download from the segment head and
+  lets ffmpeg discard to the requested offset, so it costs about `offset / 40`
+  (a mid-segment 20 min jump takes ~30 s at the device's ~18 MB/s egress).
+  **Seeking a cached segment** seeks the local file before ffmpeg reads it, so
+  any offset opens in roughly the same time (~0.3 s measured at the start,
+  middle, and 97% of a 38 min segment). Positions inside the already-buffered
+  MSE range seek locally in the browser instead.
 - `GET /api/recordings/snapshot?channel=&at=&end=&playbackUri=` extracts a JPEG
   with ffmpeg from the recorded RTSP stream at `at`; `playbackUri` contributes
   only the track path. Playback does not hold that slot, so a snapshot runs

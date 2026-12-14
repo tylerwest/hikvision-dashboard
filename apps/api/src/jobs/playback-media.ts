@@ -297,7 +297,7 @@ export class PlaybackMediaService {
 
       const child = this.spawnImpl(
         this.ffmpegPath,
-        playbackArguments(offsetSeconds, cacheFile ?? 'pipe:0'),
+        playbackArguments(offsetSeconds, cacheFile ?? 'pipe:0', Boolean(cacheFile)),
         {
           stdio: ['pipe', 'pipe', 'pipe'],
           windowsHide: true,
@@ -615,19 +615,26 @@ function expectedSegmentBytes(request: PlaybackSourceInput): number | null {
  * reached by discarding packets from the segment head, which is exact and
  * costs only the device read time.
  */
-export function playbackArguments(offsetSeconds: number, input = 'pipe:0'): string[] {
+export function playbackArguments(
+  offsetSeconds: number,
+  input = 'pipe:0',
+  seekable = false,
+): string[] {
+  const offset = Math.max(0, offsetSeconds).toFixed(3);
   return [
     '-hide_banner',
     '-nostdin',
     '-loglevel',
     'error',
     '-nostats',
+    // A local cache file can seek in place; a device download is a pipe and
+    // must read from byte 0, so only the seekable input seeks before -i.
+    ...(seekable ? ['-ss', offset] : []),
     '-f',
     'mpeg',
     '-i',
     input,
-    '-ss',
-    Math.max(0, offsetSeconds).toFixed(3),
+    ...(seekable ? [] : ['-ss', offset]),
     '-map',
     '0:v:0',
     '-c',
