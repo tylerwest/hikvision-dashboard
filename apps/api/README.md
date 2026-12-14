@@ -102,10 +102,15 @@ operator setting under **System → Configuration → Timeline previews** (defau
 `1` day, range `1`–`30`), saved to `/data/config.json` and applied without a
 restart: the scheduler deletes older previews on the device clock and stops
 discovering beyond that window.
-`THUMBNAIL_CACHE_BYTES` (default 512 MB, `0` disables pruning) is a secondary
-byte cap; the oldest segment is evicted first, and crash residue without a
-manifest is removed at start-up. The root image bakes
-`THUMBNAIL_DIR=/data/thumbnails`.
+`THUMBNAIL_CACHE_BYTES` (default 4 GiB, `0` disables the cap) is a safety bound
+for the preview directory. The retention window is the primary bound: with a
+trusted device clock the cap never evicts a segment inside the window, so it
+cannot shorten it. The oldest whole segment directory is evicted first when the
+cap does apply (segments outside the window, or an untrusted clock), so previews
+and their cached playback file are always removed together; crash residue without
+a manifest is removed at start-up. A cached segment is roughly 1 GiB per 40
+minutes per channel, so size `/data` for the window (tens of GiB per day per
+channel). The root image bakes `THUMBNAIL_DIR=/data/thumbnails`.
 
 `EXPORT_DIR` (default `./.data/exports`) holds temporary `.imkh` files and
 completed MP4s. The root image bakes `EXPORT_DIR=/data/exports`; do not pass the

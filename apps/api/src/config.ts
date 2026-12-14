@@ -60,8 +60,12 @@ const baseEnvSchema = z.object({
   /** Timeline preview cache. One JPEG per 10 s per recorded segment. */
   THUMBNAIL_DIR: z.string().min(1).default('./.data/thumbnails'),
   /**
-   * Secondary bound; 5-day retention is the primary bound. Covers previews
-   * plus cached playback files (one segment is about 1 GB).
+   * Safety bound for the preview directory. The retention window is the
+   * primary bound: with a trusted device clock this cap never evicts a segment
+   * inside the window, so it cannot shorten the operator's choice. It applies
+   * only to segments outside the window or when the clock is untrusted. A
+   * cached segment is roughly 1 GB per 40 minutes per channel; size `/data` for
+   * the window (tens of GiB per day per channel). `0` disables the cap.
    */
   THUMBNAIL_CACHE_BYTES: z.coerce
     .number()

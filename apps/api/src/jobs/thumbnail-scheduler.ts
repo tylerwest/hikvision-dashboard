@@ -422,9 +422,12 @@ export class ThumbnailScheduler {
           if (progress.corrupt || progress.state === 'corrupt') continue;
           // A manifest built while the device was still recording covers a
           // clipped end; treat it as unfinished so it is extended to the real
-          // end instead of leaving the newest minutes without previews.
+          // end instead of leaving the newest minutes without previews. Even a
+          // manifest that covers the end is unfinished without its playback
+          // cache: previews without a cached copy are backfilled by re-indexing.
           const coversEnd =
             progress.complete &&
+            progress.cachedBytes > 0 &&
             progress.manifestEnd !== null &&
             Date.parse(progress.manifestEnd) === Date.parse(segment.segmentEnd);
           if (coversEnd) continue;

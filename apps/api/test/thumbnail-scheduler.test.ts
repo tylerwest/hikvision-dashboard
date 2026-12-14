@@ -40,6 +40,7 @@ function stubThumbnails(overrides: Partial<Thumbnails> = {}): Thumbnails {
       frames: [],
       complete: false,
       corrupt: false,
+      cachedBytes: 0,
       manifestEnd: null,
     })),
     isCorruptSegment: vi.fn(async () => false),
@@ -54,7 +55,7 @@ function stubThumbnails(overrides: Partial<Thumbnails> = {}): Thumbnails {
     cancel: vi.fn(),
     prune: vi.fn(async () => undefined),
     reconcile: vi.fn(async () => undefined),
-    stats: vi.fn(async () => ({ segments: 0, bytes: 0 })),
+    stats: vi.fn(async () => ({ segments: 0, bytes: 0, cachedBytes: 0 })),
     ...overrides,
   };
 }
@@ -153,6 +154,7 @@ describe('ThumbnailScheduler', () => {
               frames: fakeFrames(1),
               complete: false,
               corrupt: true,
+              cachedBytes: 0,
               manifestEnd: item.segmentEnd,
             }
           : {
@@ -160,6 +162,7 @@ describe('ThumbnailScheduler', () => {
               frames: [],
               complete: false,
               corrupt: false,
+              cachedBytes: 0,
               manifestEnd: null,
             },
       ),
@@ -174,6 +177,66 @@ describe('ThumbnailScheduler', () => {
     const calls = vi.mocked(thumbnails.index).mock.calls.map(([item]) => item.segmentStart);
     expect(calls).toEqual([goodStart]);
     await expect(task.snapshot()).resolves.toMatchObject({ queueCount: 0, state: 'idle' });
+  });
+
+  it('re-discovers a complete segment whose cached copy is missing', async () => {
+    const start = '2026-12-09T10:20:00Z';
+    const thumbnails = stubThumbnails({
+      progress: vi.fn(async (item: ThumbnailSegment) =>
+        item.segmentStart === start
+          ? {
+              state: 'complete' as const,
+              frames: fakeFrames(2),
+              complete: true,
+              corrupt: false,
+              cachedBytes: 0,
+              manifestEnd: item.segmentEnd,
+            }
+          : {
+              state: 'missing' as const,
+              frames: [],
+              complete: false,
+              corrupt: false,
+              cachedBytes: 0,
+              manifestEnd: null,
+            },
+      ),
+    });
+    const task = scheduler(thumbnails, {
+      recordings: {
+        search: async () => ({ items: [segment(start, '2026-12-09T10:30:00Z')] }),
+      },
+    });
+    schedulers.push(task);
+
+    await task.tick();
+    await waitFor(() => vi.mocked(thumbnails.index).mock.calls.length === 1, 'cache backfill pass');
+    const starts = vi.mocked(thumbnails.index).mock.calls.map(([item]) => item.segmentStart);
+    expect(starts).toEqual([start]);
+  });
+
+  it('skips a complete segment that has its cached copy', async () => {
+    const start = '2026-12-09T10:20:00Z';
+    const thumbnails = stubThumbnails({
+      progress: vi.fn(async (item: ThumbnailSegment) => ({
+        state: 'complete' as const,
+        frames: fakeFrames(2),
+        complete: true,
+        corrupt: false,
+        cachedBytes: 64,
+        manifestEnd: item.segmentEnd,
+      })),
+    });
+    const task = scheduler(thumbnails, {
+      recordings: {
+        search: async () => ({ items: [segment(start, '2026-12-09T10:30:00Z')] }),
+      },
+    });
+    schedulers.push(task);
+
+    await task.tick();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(thumbnails.index).not.toHaveBeenCalled();
   });
 
   it('finalizes on the device wall clock, not the ISO offset', async () => {
@@ -450,6 +513,7 @@ describe('ThumbnailScheduler', () => {
               frames: fakeFrames(2),
               complete: true,
               corrupt: false,
+              cachedBytes: 64,
               manifestEnd: item.segmentEnd,
             }
           : {
@@ -457,6 +521,7 @@ describe('ThumbnailScheduler', () => {
               frames: [],
               complete: false,
               corrupt: false,
+              cachedBytes: 0,
               manifestEnd: null,
             },
       ),
@@ -575,6 +640,7 @@ describe('ThumbnailScheduler', () => {
               frames: fakeFrames(2),
               complete: true,
               corrupt: false,
+              cachedBytes: 64,
               manifestEnd: item.segmentEnd,
             }
           : {
@@ -582,6 +648,7 @@ describe('ThumbnailScheduler', () => {
               frames: [],
               complete: false,
               corrupt: false,
+              cachedBytes: 0,
               manifestEnd: null,
             },
       ),
@@ -672,6 +739,7 @@ describe('ThumbnailScheduler', () => {
             frames: fakeFrames(2),
             complete: true,
             corrupt: false,
+            cachedBytes: 64,
             manifestEnd: item.segmentEnd,
           };
         }
@@ -681,6 +749,7 @@ describe('ThumbnailScheduler', () => {
             frames: fakeFrames(2),
             complete: false,
             corrupt: false,
+            cachedBytes: 0,
             manifestEnd: item.segmentEnd,
           };
         }
@@ -689,6 +758,7 @@ describe('ThumbnailScheduler', () => {
           frames: [],
           complete: false,
           corrupt: false,
+          cachedBytes: 0,
           manifestEnd: null,
         };
       }),
@@ -746,6 +816,7 @@ describe('ThumbnailScheduler', () => {
             frames: fakeFrames(2),
             complete: true,
             corrupt: false,
+            cachedBytes: 64,
             manifestEnd: item.segmentEnd,
           };
         }
@@ -755,6 +826,7 @@ describe('ThumbnailScheduler', () => {
             frames: fakeFrames(2),
             complete: false,
             corrupt: false,
+            cachedBytes: 0,
             manifestEnd: item.segmentEnd,
           };
         }
@@ -763,6 +835,7 @@ describe('ThumbnailScheduler', () => {
           frames: [],
           complete: false,
           corrupt: false,
+          cachedBytes: 0,
           manifestEnd: null,
         };
       }),

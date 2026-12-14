@@ -67,6 +67,8 @@ export interface ThumbnailProgress {
   frames: ThumbnailFrame[];
   complete: boolean;
   corrupt: boolean;
+  /** Bytes of the full-segment playback cache on disk; 0 when absent. */
+  cachedBytes: number;
   /** End the stored manifest covers, when one exists. */
   manifestEnd: string | null;
 }
@@ -191,7 +193,7 @@ export interface ThumbnailIndexOptions {
   client: SegmentDownloadClient;
   ffmpegPath: string;
   dir: string;
-  /** Bytes kept under `dir`; 0 disables pruning (tests). */
+  /** Bytes kept under `dir`; 0 disables the cap (tests). */
   cacheBytes?: number;
   /** Days of previews kept, when a device clock is available. */
   retentionDays?: number | (() => number);
@@ -332,12 +334,18 @@ export class ThumbnailIndexService {
       manifest.corrupt !== true &&
       Date.parse(manifest.segmentEnd) === Date.parse(segment.segmentEnd)
     ) {
-      return {
-        outcome: 'complete',
-        frames: manifest.frames.length,
-        complete: true,
-        reason: null,
-      };
+      // A complete manifest still needs its playback cache; a missing or
+      // short cache (older build, evicted file, discarded truncation) is
+      // backfilled by re-downloading the segment instead of trusting previews.
+      const cachedBytes = await this.validCachedFileBytes(segment);
+      if (cachedBytes > 0) {
+        return {
+          outcome: 'complete',
+          frames: manifest.frames.length,
+          complete: true,
+          reason: null,
+        };
+      }
     }
 
     this.activeKey = keyFor(segment);
@@ -386,15 +394,30 @@ export class ThumbnailIndexService {
       const superseded = isSuperseded();
       if (this.activeGeneration === generation) this.clearActive();
       if (!superseded) this.resetActivity();
+      // No previews may outlive their playback cache. A cancelled, failed, or
+      // short pass removes the whole segment directory, so a later scan never
+      // finds frames without a cached copy; the scheduler re-indexes it later.
+      // When a newer pass for this same segment is already running, that pass
+      // owns the directory and enforces the invariant when it finishes.
+      const newerPassRunning =
+        this.activeKey === keyFor(segment) && this.activeGeneration !== generation;
+      if (!newerPassRunning && (await this.validCachedFileBytes(segment)) <= 0) {
+        await rm(this.segmentDir(segment), { recursive: true, force: true }).catch(() => undefined);
+      }
       void this.prune();
     }
   }
 
   async progress(segment: ThumbnailSegment): Promise<ThumbnailProgress> {
     const manifest = await this.readManifest(segment);
+    const cachedBytes = await this.validCachedFileBytes(segment);
     const active = this.activeKey === keyFor(segment);
-    if (active) return progressOf(manifest, 'indexing');
-    return progressOf(manifest, manifest?.complete ? 'complete' : manifest ? 'partial' : 'missing');
+    if (active) return progressOf(manifest, 'indexing', cachedBytes);
+    return progressOf(
+      manifest,
+      manifest?.complete ? 'complete' : manifest ? 'partial' : 'missing',
+      cachedBytes,
+    );
   }
 
   /**
@@ -446,7 +469,8 @@ export class ThumbnailIndexService {
     if (expected !== null && !cacheCoversExpected(bytes, expected)) {
       // The device can end a download cleanly before the advertised segment
       // size. Such a file has no media near the requested seek and would serve
-      // an empty MP4, so drop it and let playback use the device instead.
+      // an empty MP4, so drop the directory with it: the manifest's frames must
+      // never outlive the cached copy. The scheduler re-indexes the segment.
       this.logger?.warn(
         {
           channel: normalized.channel,
@@ -456,7 +480,9 @@ export class ThumbnailIndexService {
         },
         'discarding truncated segment cache',
       );
-      await unlink(this.cachePath(normalized)).catch(() => undefined);
+      await rm(this.segmentDir(normalized), { recursive: true, force: true }).catch(
+        () => undefined,
+      );
       return null;
     }
     return this.cachePath(normalized);
@@ -484,13 +510,13 @@ export class ThumbnailIndexService {
       };
       const manifest = await this.readManifest(segment);
       if (!manifest) continue;
-      const cachedBytes = await this.cachedFileBytes(segment);
+      const cachedBytes = await this.validCachedFileBytes(segment);
       const isActive = this.activeKey === keyFor(segment);
       const state: ThumbnailState = isActive
         ? 'indexing'
         : manifest.corrupt
           ? 'corrupt'
-          : manifest.complete
+          : manifest.complete && cachedBytes > 0
             ? 'complete'
             : manifest.frames.length > 0
               ? 'partial'
@@ -539,7 +565,12 @@ export class ThumbnailIndexService {
           channel: segment.channel,
           segmentStart: segment.segmentStart,
           segmentEnd: segment.segmentEnd,
-          frames: manifest?.frames.length ?? 0,
+          // Frames from this pass stay in a pending manifest until the cache
+          // is published, so include the in-memory count for live progress.
+          frames: Math.max(
+            manifest?.frames.length ?? 0,
+            this.activeResumeFrames + this.activeFramesWritten,
+          ),
           expectedFrames,
           opening: this.activeOpening,
           complete: Boolean(manifest?.complete),
@@ -575,6 +606,9 @@ export class ThumbnailIndexService {
   async nearest(segment: ThumbnailSegment, atMs: number): Promise<ThumbnailHit | null> {
     const manifest = await this.readManifest(segment);
     if (!manifest || manifest.frames.length === 0) return null;
+    // A frame is only served alongside the cached segment it came from; a
+    // preview that has outlived its cache would misrepresent what is playable.
+    if ((await this.validCachedFileBytes(segment)) <= 0) return null;
 
     const frames = manifest.frames;
     let low = 0;
@@ -701,70 +735,87 @@ export class ThumbnailIndexService {
   }
 
   /**
-   * Drop segments older than `retentionDays` using the device clock, then drop
-   * the oldest until the byte cap is met. Age pruning is skipped when the
-   * device clock is unavailable or disagrees with the newest manifest, so a
-   * bad NVR clock never wipes the cache.
+   * Drop segment directories older than `retentionDays` using the device
+   * clock, then apply the byte cap to whatever remains. Age and size evict
+   * previews and the playback cache together, so a retained segment never has
+   * thumbnails without its full cache. The retention window is the primary
+   * bound: a trusted clock protects every segment inside it from the byte cap,
+   * so the cap can never make the window shorter than the operator chose.
+   * Age deletion needs the device clock, so a bad NVR clock never age-wipes the
+   * cache. A pass-end prune falls back to the server clock for the window
+   * guard, so a just-finished segment is not evicted before the next poll.
    */
   async prune(deviceNowMs?: number | null): Promise<void> {
-    const { valid } = await this.listSegments();
-    let items = valid;
+    const { valid: items } = await this.listSegments();
 
     const retentionDays = this.retentionDaysOf();
-    if (retentionDays > 0 && deviceNowMs != null && Number.isFinite(deviceNowMs)) {
+    // A pass-end prune has no device clock. Fall back to the server clock so
+    // the retention window still protects freshly finished segments from the
+    // byte cap; a genuinely bad device clock still fails the trust check below.
+    const clockNowMs = deviceNowMs ?? this.now();
+    let windowCutoff: number | null = null;
+    if (retentionDays > 0 && Number.isFinite(clockNowMs)) {
       const newestEnd = items.reduce(
         (latest, item) => Math.max(latest, Date.parse(item.segmentEnd)),
         -Infinity,
       );
-      if (Number.isFinite(newestEnd) && Math.abs(deviceNowMs - newestEnd) <= CLOCK_TRUST_MS) {
-        const cutoff = deviceNowMs - retentionDays * 86_400_000;
-        const keep: typeof items = [];
-        for (const item of items) {
-          if (Date.parse(item.segmentEnd) < cutoff && item.key !== this.activeKey) {
-            await rm(item.path, { recursive: true, force: true }).catch(() => undefined);
-          } else {
-            keep.push(item);
+      if (Number.isFinite(newestEnd) && Math.abs(clockNowMs - newestEnd) <= CLOCK_TRUST_MS) {
+        windowCutoff = clockNowMs - retentionDays * 86_400_000;
+        // Age deletion needs the device clock; the server clock alone is not
+        // evidence that the recordings' timestamps are trustworthy.
+        if (deviceNowMs != null && Number.isFinite(deviceNowMs)) {
+          for (const item of items) {
+            if (Date.parse(item.segmentEnd) < windowCutoff && item.key !== this.activeKey) {
+              await rm(item.path, { recursive: true, force: true }).catch(() => undefined);
+            }
           }
         }
-        items = keep;
       }
     }
 
     if (this.cacheBytes <= 0) return;
-    let total = items.reduce((sum, item) => sum + item.bytes + item.cachedBytes, 0);
-    // Drop cached playback files first, oldest first. The manifest stays, so
-    // the scheduler still sees the segment as complete and does not download
-    // it again just because its cache file was evicted.
-    for (const item of items) {
-      if (total <= this.cacheBytes) return;
-      if (item.key === this.activeKey || item.cachedBytes <= 0) continue;
-      await unlink(join(item.path, 'segment.imkh')).catch(() => undefined);
-      total -= item.cachedBytes;
-      item.cachedBytes = 0;
+    const { valid } = await this.listSegments();
+    // Never evict a segment inside the trusted retention window to satisfy the
+    // cap. Cached segments are roughly 1 GiB per 40 minutes per channel, so a
+    // day-long window is tens of GiB; a smaller configured cap must not erode
+    // the window the operator asked for.
+    let windowBytes = 0;
+    if (windowCutoff !== null) {
+      windowBytes = valid.reduce(
+        (sum, item) =>
+          Date.parse(item.segmentEnd) >= windowCutoff! ? sum + item.bytes + item.cachedBytes : sum,
+        0,
+      );
     }
-    // Previews alone still over the cap: drop whole directories as before.
-    for (const item of items) {
-      if (total <= this.cacheBytes) break;
+    const capFloor = Math.max(this.cacheBytes, windowBytes);
+    let total = valid.reduce((sum, item) => sum + item.bytes + item.cachedBytes, 0);
+    for (const item of valid) {
+      if (total <= capFloor) return;
       if (item.key === this.activeKey) continue;
+      if (windowCutoff !== null && Date.parse(item.segmentEnd) >= windowCutoff) continue;
       await rm(item.path, { recursive: true, force: true }).catch(() => undefined);
-      total -= item.bytes;
+      total -= item.bytes + item.cachedBytes;
     }
   }
 
   /**
-   * Drop crash residue: a pass that never wrote a manifest leaves a directory
-   * that can never be served, so the cache holds only readable segments across
-   * a restart. Called at start-up, before the first pass.
+   * Drop crash residue and enforce the preview/cache invariant at start-up:
+   * a directory with frames but no playback cache can never be served as a
+   * valid preview set, so it is removed and re-indexed from scratch. A hard
+   * stop mid-pass leaves the cache temp file behind beside a valid manifest;
+   * it is never served, so drop it on boot.
    */
   async reconcile(): Promise<void> {
     const { invalid, valid } = await this.listSegments();
     for (const path of invalid) {
       await rm(path, { recursive: true, force: true }).catch(() => undefined);
     }
-    // A hard stop mid-pass leaves the cache temp file behind beside a valid
-    // manifest; it is never served, so drop it on boot.
     for (const item of valid) {
       await unlink(join(item.path, 'segment.imkh.tmp')).catch(() => undefined);
+      await unlink(join(item.path, 'manifest.json.tmp')).catch(() => undefined);
+      if (item.frames > 0 && item.cachedBytes <= 0) {
+        await rm(item.path, { recursive: true, force: true }).catch(() => undefined);
+      }
     }
   }
 
@@ -877,7 +928,15 @@ export class ThumbnailIndexService {
     };
     const cacheFile = this.cachePath(segment);
     const cacheTmp = `${cacheFile}.tmp`;
-    const hasCache = (await this.cachedFileBytes(segment)) > 0;
+    const expectedBytes = expectedBytesFor(segment);
+    const cachedBytesAtStart = await this.cachedFileBytes(segment);
+    const hasCache =
+      cachedBytesAtStart > 0 && cacheCoversExpected(cachedBytesAtStart, expectedBytes);
+    if (cachedBytesAtStart > 0 && !hasCache) {
+      // A short leftover is not a usable cache; discard it before rewriting.
+      await unlink(cacheFile).catch(() => undefined);
+    }
+    let cacheAvailable = hasCache;
     let cacheSink: ReturnType<typeof createWriteStream> | null = null;
     let cacheError: Error | null = null;
     let cacheWritten = 0;
@@ -985,6 +1044,10 @@ export class ThumbnailIndexService {
             false,
             existing?.corrupt === true,
             () => this.lastStartedGeneration === passGeneration,
+            // Frames stay in a pending manifest until the pass publishes the
+            // playback cache, so no readable preview set ever exists without
+            // its cached segment.
+            false,
           );
         })
         .catch((error) => {
@@ -1144,10 +1207,6 @@ export class ThumbnailIndexService {
     // discarded: a truncated file would misrepresent its length to a seek.
     if (cacheSink) {
       const sink = cacheSink;
-      const expectedBytes =
-        segment.size !== null && segment.size !== undefined && segment.size > 0
-          ? segment.size
-          : null;
       const cacheOk =
         inputCompleted &&
         !downloadFailure.error &&
@@ -1187,6 +1246,7 @@ export class ThumbnailIndexService {
           }
         }
         if (renamed) {
+          cacheAvailable = true;
           this.logger?.debug({
             channel: segment.channel,
             start: segment.segmentStart,
@@ -1240,9 +1300,10 @@ export class ThumbnailIndexService {
       });
     }
     // A cancelled pass ends early; only a pass that reached the end of the
-    // segment is complete, and only when it also covers the start. A corrupt
-    // segment is never complete.
-    const complete = coverageComplete && !corrupt;
+    // segment and left a full playback cache is complete. A corrupt segment is
+    // never complete. Coupling the two means the timeline can never report a
+    // finished segment whose cached copy is missing.
+    const complete = coverageComplete && !corrupt && cacheAvailable;
     // Chain the final manifest onto the same write queue `cancel()` awaits,
     // and recheck the watermark at execution: superseded → write nothing;
     // cancelled but still the latest started pass → write it partial.
@@ -1303,7 +1364,9 @@ export class ThumbnailIndexService {
   /**
    * Write the manifest atomically (tmp + rename, retried for Windows locks).
    * Resolves true only when the rename landed; when `shouldContinue` turns
-   * false the write is abandoned silently and resolves false.
+   * false the write is abandoned silently and resolves false. A `publish` of
+   * false leaves the pending file in place: frames written during a pass are
+   * not readable until the playback cache is published beside them.
    */
   private async writeManifest(
     dir: string,
@@ -1313,6 +1376,7 @@ export class ThumbnailIndexService {
     complete: boolean,
     corrupt: boolean,
     shouldContinue?: () => boolean,
+    publish = true,
   ): Promise<boolean> {
     const manifest: ThumbnailManifest = {
       version: 1,
@@ -1327,6 +1391,11 @@ export class ThumbnailIndexService {
       frames,
     };
     const path = join(dir, 'manifest.json');
+    if (!publish) {
+      if (shouldContinue && !shouldContinue()) return false;
+      await writeFile(`${path}.tmp`, JSON.stringify(manifest));
+      return true;
+    }
     // Windows can hold the manifest briefly (indexer, antivirus), so a rename
     // that would otherwise throw EPERM is retried instead of losing the pass.
     for (let attempt = 0; ; attempt += 1) {
@@ -1372,12 +1441,19 @@ export class ThumbnailIndexService {
     }
   }
 
+  /** Bytes of a cache that matches the advertised segment size; 0 otherwise. */
+  private async validCachedFileBytes(segment: ThumbnailSegment): Promise<number> {
+    const bytes = await this.cachedFileBytes(segment);
+    return bytes > 0 && cacheCoversExpected(bytes, expectedBytesFor(segment)) ? bytes : 0;
+  }
+
   private async listSegments(): Promise<{
     valid: Array<{
       key: string;
       path: string;
       bytes: number;
       cachedBytes: number;
+      frames: number;
       segmentStart: string;
       segmentEnd: string;
     }>;
@@ -1388,6 +1464,7 @@ export class ThumbnailIndexService {
       path: string;
       bytes: number;
       cachedBytes: number;
+      frames: number;
       segmentStart: string;
       segmentEnd: string;
     }> = [];
@@ -1426,6 +1503,7 @@ export class ThumbnailIndexService {
             path,
             bytes: Number.isFinite(manifest.bytes) ? manifest.bytes : info.size,
             cachedBytes: await cachedBytesOf(path),
+            frames: manifest.frames.length,
             segmentStart: manifest.segmentStart,
             segmentEnd: manifest.segmentEnd,
           });
@@ -1485,6 +1563,13 @@ function cacheCoversExpected(actual: number, expected: number | null): boolean {
   if (expected === null) return true;
   const tolerance = Math.min(CACHE_SIZE_TOLERANCE_BYTES, Math.floor(expected * 0.01));
   return actual + tolerance >= expected;
+}
+
+/** Advertised segment size, when the device provided a usable positive value. */
+function expectedBytesFor(segment: ThumbnailSegment): number | null {
+  return segment.size !== null && segment.size !== undefined && segment.size > 0
+    ? segment.size
+    : null;
 }
 
 function isoOrNull(ms: number | null): string | null {
@@ -1562,13 +1647,22 @@ function diagnose(input: {
   return { stalled: false, reason: null, detail: null };
 }
 
-function progressOf(manifest: ThumbnailManifest | null, state: ThumbnailState): ThumbnailProgress {
+function progressOf(
+  manifest: ThumbnailManifest | null,
+  state: ThumbnailState,
+  cachedBytes: number,
+): ThumbnailProgress {
   const corrupt = manifest?.corrupt === true;
+  // A manifest is only complete while its playback cache is on disk; the two
+  // are written and evicted together, so a cacheless complete manifest is
+  // reported as partial (and re-indexed) rather than trusted.
+  const complete = Boolean(manifest?.complete) && cachedBytes > 0;
   return {
-    state: corrupt ? 'corrupt' : state,
+    state: corrupt ? 'corrupt' : state === 'complete' && !complete ? 'partial' : state,
     frames: manifest?.frames ?? [],
-    complete: Boolean(manifest?.complete),
+    complete,
     corrupt,
+    cachedBytes,
     manifestEnd: manifest?.segmentEnd ?? null,
   };
 }
