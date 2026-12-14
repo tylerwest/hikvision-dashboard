@@ -88,13 +88,6 @@ export interface ThumbnailSchedulerOptions {
   pollMs?: number;
   retentionDays?: number | (() => number);
   finalizeGraceMs?: number;
-  /**
-   * Start in the operator-paused state: no discovery or passes until
-   * `resume()`. The shipped wiring sets this so a fresh container stays
-   * quiet at boot instead of adding preview download load on top of live
-   * view.
-   */
-  startPaused?: boolean;
 }
 
 /**
@@ -154,7 +147,6 @@ export class ThumbnailScheduler {
     const retention = options.retentionDays ?? options.config.THUMBNAIL_RETENTION_DAYS;
     this.retentionDaysOf = typeof retention === 'function' ? retention : () => retention;
     this.finalizeGraceMs = options.finalizeGraceMs ?? FINALIZE_GRACE_MS;
-    this.held = options.startPaused ?? false;
   }
 
   /** Start the discovery loop; the first tick runs shortly after boot. */

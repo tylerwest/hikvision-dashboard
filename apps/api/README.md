@@ -607,9 +607,8 @@ Health carries no capability flags; snapshots are always available.
   snapshot, export, or live consumers), retention, and stored bytes for the
   System → Tasks page. `POST /api/scheduled-tasks/pause` and `/resume` control
   it from that page. Both only read or change in-memory scheduler state. The
-  scheduler starts **paused** on every container start (device-stability
-  experiment: a fresh container must not add preview download load on top of
-  live view); resume it from the Tasks page when previews are wanted.
+  scheduler starts with the container and runs discovery once the device is
+  idle for background work; it can be paused from the Tasks page.
 
 ### Export jobs
 

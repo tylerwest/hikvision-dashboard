@@ -332,10 +332,9 @@ export function createServices(
         if (streams?.some((s) => s.consumers > 0)) return true;
         return clientEvents.liveWanted();
       },
-      // Start paused: a fresh container stays quiet at boot instead of
-      // immediately adding preview download load on top of live view. The
-      // operator resumes previews from System → Tasks when they want them.
-      startPaused: true,
+      // Previews run from boot; the operator can pause them from System →
+      // Tasks. Discovery waits for an idle device and a fresh container stays
+      // quiet while live view is wanted.
       retentionDays: () => thumbnailPolicy.retentionDays,
       deviceTime: async () => {
         const document = await health.get();

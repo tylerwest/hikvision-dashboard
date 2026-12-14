@@ -110,10 +110,11 @@ afterEach(() => {
 });
 
 describe('ThumbnailScheduler', () => {
-  it('starts paused when startPaused is set and resumes on demand', async () => {
+  it('pauses discovery on demand and resumes it', async () => {
     const thumbnails = stubThumbnails();
-    const task = scheduler(thumbnails, { startPaused: true });
+    const task = scheduler(thumbnails);
     schedulers.push(task);
+    task.pause();
 
     await task.tick();
     await new Promise((resolve) => setTimeout(resolve, 30));

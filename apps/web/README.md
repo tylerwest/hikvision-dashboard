@@ -243,8 +243,7 @@ second timer.
 - `/system/tasks` shows the **Timeline previews** background task: the active
   segment and progress, waiting queue, last result, device-busy pause,
   and retention/storage summary. It polls while open and can pause or
-  resume the task. Previews start paused; **Resume** on this page starts
-  them.
+  resume the task. Previews run once the device is idle after startup.
 - `public/manifest.webmanifest` and `public/sw.js` provide the installable PWA.
   The worker precaches the shell and excludes every `/api/` and `/ws/` request,
   so device data and credentials are never cached. `pwa-register.tsx` registers
