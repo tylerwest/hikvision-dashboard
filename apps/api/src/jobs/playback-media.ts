@@ -53,7 +53,10 @@ export interface PlaybackMediaServiceOptions {
    * download and no device bandwidth is used while it plays.
    */
   segmentCache?: {
-    cachedFile(segment: { channel: number; segmentStart: string }): Promise<string | null>;
+    cachedFile(
+      segment: { channel: number; segmentStart: string },
+      options?: { expectedBytes?: number | null },
+    ): Promise<string | null>;
   };
   logger?: PlaybackMediaLogger;
   /** Called before a new stream opens; awaited so its ffmpeg exits first. */
@@ -180,7 +183,10 @@ export class PlaybackMediaService {
       const cacheFile =
         (request.segmentStart
           ? await this.segmentCache
-              ?.cachedFile({ channel: request.channel, segmentStart: request.segmentStart })
+              ?.cachedFile(
+                { channel: request.channel, segmentStart: request.segmentStart },
+                { expectedBytes: expectedSegmentBytes(request) },
+              )
               .catch(() => null)
           : null) ?? null;
       if (cacheFile) {
@@ -585,6 +591,22 @@ function offsetWithin(request: PlaybackSourceInput): number {
   const segmentMs = Date.parse(request.segmentStart ?? request.start);
   if (Number.isNaN(startMs) || Number.isNaN(segmentMs)) return 0;
   return Math.max(0, (startMs - segmentMs) / 1_000);
+}
+
+/**
+ * Size the device reported for the segment in its search result. The download
+ * URI carries it as `size`; cached playback uses it to reject a body the device
+ * ended early before serving it as an empty MP4.
+ */
+function expectedSegmentBytes(request: PlaybackSourceInput): number | null {
+  if (!request.playbackUri) return null;
+  try {
+    const raw = new URL(request.playbackUri).searchParams.get('size');
+    const value = raw === null ? Number.NaN : Number(raw);
+    return Number.isFinite(value) && value > 0 ? value : null;
+  } catch {
+    return null;
+  }
 }
 
 /**

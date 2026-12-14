@@ -114,10 +114,13 @@ describe('PlaybackMediaService', () => {
 
     const opened = await service.open(openRequest);
 
-    expect(cachedFile).toHaveBeenCalledWith({
-      channel: 1,
-      segmentStart: '1970-06-03T01:53:29Z',
-    });
+    expect(cachedFile).toHaveBeenCalledWith(
+      {
+        channel: 1,
+        segmentStart: '1970-06-03T01:53:29Z',
+      },
+      { expectedBytes: 816918136 },
+    );
     expect(downloads.calls).toHaveLength(0);
     expect(beforeOpen).not.toHaveBeenCalled();
     expect(service.usesDevice()).toBe(false);
@@ -127,6 +130,38 @@ describe('PlaybackMediaService', () => {
 
     child.stdout.write(Buffer.from('mp4-frame'));
     await new Promise((resolve) => setImmediate(resolve));
+    opened.stop();
+  });
+
+  it('falls back to the device when a cached segment is rejected', async () => {
+    const child = fakeChild();
+    const spawnImpl = vi.fn(() => child) as unknown as typeof spawn;
+    const downloads = fakeDownloads();
+    const beforeOpen = vi.fn();
+    const cachedFile = vi.fn(async () => null);
+    const service = new PlaybackMediaService({
+      config: TEST_CONFIG,
+      ffmpegPath: 'ffmpeg',
+      downloadClient: downloads.client,
+      segmentCache: { cachedFile },
+      spawnImpl,
+      beforeOpen,
+    });
+
+    const opened = await service.open(openRequest);
+
+    expect(cachedFile).toHaveBeenCalledWith(
+      {
+        channel: 1,
+        segmentStart: '1970-06-03T01:53:29Z',
+      },
+      { expectedBytes: 816918136 },
+    );
+    expect(beforeOpen).toHaveBeenCalledTimes(1);
+    expect(downloads.calls).toHaveLength(1);
+    const args = spawnImpl.mock.calls[0]?.[1] as string[];
+    expect(args[args.indexOf('-i') + 1]).toBe('pipe:0');
+    expect(service.usesDevice()).toBe(true);
     opened.stop();
   });
 

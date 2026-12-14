@@ -22,6 +22,12 @@ const DATA_STALL_MS = 25_000;
 const FRAME_STALL_MS = 45_000;
 /** Ignore age pruning if the device clock is this far from the newest manifest. */
 const CLOCK_TRUST_MS = 30 * 86_400_000;
+/**
+ * A clean download can still stop early when the device closes the body above
+ * a short recording. Allow a small tail difference; a missing chunk of minutes
+ * is many megabytes and must not become a cache file.
+ */
+const CACHE_SIZE_TOLERANCE_BYTES = 1024 * 1024;
 
 export interface ThumbnailSegment {
   channel: number;
@@ -425,14 +431,35 @@ export class ThumbnailIndexService {
    * finished downloading that segment. The file lives in the segment
    * directory, so it expires with the previews under the same retention.
    */
-  async cachedFile(segment: { channel: number; segmentStart: string }): Promise<string | null> {
+  async cachedFile(
+    segment: { channel: number; segmentStart: string },
+    options: { expectedBytes?: number | null } = {},
+  ): Promise<string | null> {
     const normalized: ThumbnailSegment = {
       channel: segment.channel,
       segmentStart: segment.segmentStart,
       segmentEnd: segment.segmentStart,
     };
     const bytes = await this.cachedFileBytes(normalized);
-    return bytes > 0 ? this.cachePath(normalized) : null;
+    if (bytes <= 0) return null;
+    const expected = options.expectedBytes ?? null;
+    if (expected !== null && !cacheCoversExpected(bytes, expected)) {
+      // The device can end a download cleanly before the advertised segment
+      // size. Such a file has no media near the requested seek and would serve
+      // an empty MP4, so drop it and let playback use the device instead.
+      this.logger?.warn(
+        {
+          channel: normalized.channel,
+          start: normalized.segmentStart,
+          bytes,
+          expectedBytes: expected,
+        },
+        'discarding truncated segment cache',
+      );
+      await unlink(this.cachePath(normalized)).catch(() => undefined);
+      return null;
+    }
+    return this.cachePath(normalized);
   }
 
   /**
@@ -1117,15 +1144,31 @@ export class ThumbnailIndexService {
     // discarded: a truncated file would misrepresent its length to a seek.
     if (cacheSink) {
       const sink = cacheSink;
+      const expectedBytes =
+        segment.size !== null && segment.size !== undefined && segment.size > 0
+          ? segment.size
+          : null;
       const cacheOk =
         inputCompleted &&
         !downloadFailure.error &&
         !cacheError &&
         cacheWritten > 0 &&
+        cacheCoversExpected(cacheWritten, expectedBytes) &&
         firstBytes.length >= 4 &&
         firstBytes.equals(Buffer.from('IMKH')) &&
         !this.cancelled &&
         this.generation === passGeneration;
+      if (!cacheOk && cacheWritten > 0 && expectedBytes !== null) {
+        this.logger?.debug(
+          {
+            channel: segment.channel,
+            start: segment.segmentStart,
+            bytes: cacheWritten,
+            expectedBytes,
+          },
+          'segment cache download ended short',
+        );
+      }
       if (cacheOk) {
         await new Promise<void>((resolve) => {
           if (sink.destroyed) {
@@ -1411,7 +1454,10 @@ export interface Thumbnails {
   queue(): Promise<ThumbnailQueueSnapshot>;
   nearest(segment: ThumbnailSegment, atMs: number): Promise<ThumbnailHit | null>;
   /** Full-segment playback cache path, when the preview pass cached it. */
-  cachedFile(segment: { channel: number; segmentStart: string }): Promise<string | null>;
+  cachedFile(
+    segment: { channel: number; segmentStart: string },
+    options?: { expectedBytes?: number | null },
+  ): Promise<string | null>;
   /** Timeline overlay: previews, cached segments, and the active pass. */
   coverage(channel: number, startMs: number, endMs: number): Promise<ThumbnailCoverage>;
   cancel(): Promise<void>;
@@ -1432,6 +1478,13 @@ async function cachedBytesOf(dir: string): Promise<number> {
   } catch {
     return 0;
   }
+}
+
+/** True when a cache file size matches the size the device advertised. */
+function cacheCoversExpected(actual: number, expected: number | null): boolean {
+  if (expected === null) return true;
+  const tolerance = Math.min(CACHE_SIZE_TOLERANCE_BYTES, Math.floor(expected * 0.01));
+  return actual + tolerance >= expected;
 }
 
 function isoOrNull(ms: number | null): string | null {

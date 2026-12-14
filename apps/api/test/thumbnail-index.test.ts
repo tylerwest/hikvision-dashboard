@@ -1599,6 +1599,52 @@ describe('ThumbnailIndexService', () => {
     ).resolves.toBeNull();
   });
 
+  it('rejects a cached file shorter than the device-reported segment size', async () => {
+    const dir = await tempDir();
+    dirs.push(dir);
+    const service = new ThumbnailIndexService({
+      config: TEST_CONFIG,
+      client: fakeDownloadClient().client,
+      ffmpegPath: 'ffmpeg',
+      dir,
+    });
+    const segment = { channel: 1, segmentStart: '1970-06-03T02:00:00Z' };
+    const cachePath = join(dir, '1', String(Date.parse(segment.segmentStart)), 'segment.imkh');
+    await mkdir(join(dir, '1', String(Date.parse(segment.segmentStart))), { recursive: true });
+    await writeFile(cachePath, Buffer.alloc(10, 1));
+
+    await expect(service.cachedFile(segment, { expectedBytes: 1024 })).resolves.toBeNull();
+    await expect(access(cachePath)).rejects.toBeTruthy();
+  });
+
+  it('does not publish a clean download that ended short of the segment size', async () => {
+    const dir = await tempDir();
+    dirs.push(dir);
+    const child = fakeChild();
+    const download = fakeDownloadClient();
+    const spawnImpl = vi.fn(() => child) as unknown as typeof spawn;
+    const service = new ThumbnailIndexService({
+      config: TEST_CONFIG,
+      client: download.client,
+      ffmpegPath: 'ffmpeg',
+      dir,
+      spawnImpl,
+    });
+    const segment: ThumbnailSegment = { ...SEGMENT, size: 1024 };
+
+    const running = service.index(segment);
+    await waitForSpawn(spawnImpl);
+    download.streams[0]!.write(Buffer.concat([Buffer.from('IMKH'), Buffer.alloc(60, 1)]));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    download.streams[0]!.end();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    child.emit('close', 0);
+    await running;
+
+    await expect(service.cachedFile(segment)).resolves.toBeNull();
+    await expect(service.stats()).resolves.toMatchObject({ cachedBytes: 0 });
+  });
+
   it('does not publish a partial download as a playback cache', async () => {
     const dir = await tempDir();
     dirs.push(dir);
