@@ -6,8 +6,8 @@ shell, device health, the live grid, the playback page
 download), the read-only system pages (system, time, network, storage, channels,
 users), the editors and audit log, and the Events page. Live
 video uses WebRTC/WHEP only, with snapshots, fullscreen, reconnect, and idle
-teardown. Recorded playback uses the API's MSE bridge over recorded RTSP;
-exports download the segment over
+teardown. Recorded playback uses the API's MSE bridge over the same segment
+download; exports download the segment over
 `ContentMgmt/download` and remux it server-side. System pages render live
 device data behind a shared warning banner, and the app ships a PWA manifest
 plus an offline shell.
@@ -344,8 +344,8 @@ export APIs plus the media transport. It covers the calendar month view and
 recording-day marks, the timeline's segments/gaps and click/drag/wheel seek,
 play/pause, frame step, rate selection, snapshot download, and export job
 polling and download. The player prefers a session `mediaPath` (fragmented MP4
-over MSE from `GET /api/playback/:stream/media`, remuxed by the API from
-recorded RTSP); the mocked suite exercises the mocked WebRTC
+over MSE from `GET /api/playback/:stream/media`, remuxed by the API from the
+segment download); the mocked suite exercises the mocked WebRTC
 transport, so the direct-MSE branch is covered by the live suite instead.
 
 `test/live-playback.spec.ts` is the live counterpart (Chromium only). It derives

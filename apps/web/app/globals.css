@@ -1591,6 +1591,11 @@ h2 {
 
 .timeline-stage {
   position: relative;
+  /* The timeline is one drag control. Without this, dragging over a tick label
+     selects it; a later drag starting on that selection becomes a native text
+     drag, which cancels the pointer gesture and silently drops the seek. */
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .timeline-track {
