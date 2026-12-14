@@ -19,7 +19,7 @@ export interface PlaybackRequest {
    * seeks to `start` directly and ignores this field.
    */
   segmentStart?: string;
-  /** Device playback URI from a search result; credentials are never accepted. */
+  /** Device playback URI from a search result; carries the segment name/size. */
   playbackUri?: string;
 }
 
@@ -29,7 +29,7 @@ export interface PlaybackSession {
   start: string;
   end: string;
   createdAt: string;
-  /** Same-origin MSE stream that remuxes the recorded RTSP feed. */
+  /** Same-origin MSE stream that remuxes the recorded ISAPI download. */
   mediaPath: string;
 }
 
@@ -344,13 +344,6 @@ export function isRecordedAuthFailure(message: string): boolean {
     /\b(?:describe|options|setup|play|method|status(?:\s+code)?|http(?:\/1\.[01])?)\b[^\n]{0,40}\b401\b/i.test(
       text,
     )
-  );
-}
-
-/** RTSP connect/hang shapes a zombie-held slot produces before first frame. */
-export function isRecordedOpenHang(message: string): boolean {
-  return /rtsp timeout|\btimeout\b|timed out|connection refused|connection reset|ECONNREFUSED|ETIMEDOUT|ECONNRESET/i.test(
-    message,
   );
 }
 

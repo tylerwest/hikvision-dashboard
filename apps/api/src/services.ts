@@ -15,7 +15,11 @@ import { IsapiSegmentDownloader } from './jobs/download.js';
 import type { FrameExtractor, ExportRunner } from './jobs/ffmpeg.js';
 import { FfmpegExportRunner, FfmpegFrameExtractor } from './jobs/ffmpeg.js';
 import { ExportQueue } from './jobs/export-queue.js';
-import { PlaybackMediaService, type PlaybackMedia } from './jobs/playback-media.js';
+import {
+  PlaybackMediaService,
+  type PlaybackDownloadClient,
+  type PlaybackMedia,
+} from './jobs/playback-media.js';
 import { ThumbnailIndexService, type Thumbnails } from './jobs/thumbnail-index.js';
 import { ThumbnailScheduler } from './jobs/thumbnail-scheduler.js';
 import { ChannelService, type LiveClient } from './lib/channels.js';
@@ -234,6 +238,7 @@ export function createServices(
     new PlaybackMediaService({
       config,
       ffmpegPath: config.FFMPEG_PATH,
+      downloadClient: downloadClient as unknown as PlaybackDownloadClient,
       logger: app.log.child({ component: 'playback-media' }),
       // Resource policy only: a preview pass must not sit in front of the
       // player's stream. Exports are IMKH and do not use the recorded slot,

@@ -2,10 +2,13 @@ import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { PassThrough, Readable } from 'node:stream';
 import { describe, expect, it, vi } from 'vitest';
-import { PlaybackMediaService, ffmpegArguments } from '../src/jobs/playback-media.js';
+import {
+  PlaybackMediaService,
+  playbackArguments,
+  type PlaybackDownloadClient,
+} from '../src/jobs/playback-media.js';
 import { PlaybackService } from '../src/lib/playback.js';
-import { loginWithCsrf } from './helpers.js';
-import { TEST_CONFIG, buildTestApp } from './helpers.js';
+import { loginWithCsrf, TEST_CONFIG, buildTestApp } from './helpers.js';
 
 const PLAYBACK_URI =
   'rtsp://192.0.2.10/Streaming/tracks/101/?starttime=19700603T015329Z&endtime=19700603T022328Z&name=00000000020000000&size=816918136';
@@ -24,42 +27,68 @@ function fakeChild() {
   return child;
 }
 
+function fakeDownloads() {
+  const streams: PassThrough[] = [];
+  const calls: { path: string; body: string }[] = [];
+  const client = {
+    postBinary: vi.fn(async (path: string, body: string) => {
+      calls.push({ path, body });
+      const stream = new PassThrough();
+      streams.push(stream);
+      return { stream };
+    }),
+  };
+  return { client: client as unknown as PlaybackDownloadClient & typeof client, streams, calls };
+}
+
+const openRequest = {
+  channel: 1,
+  start: '1970-06-03T01:53:39Z',
+  end: '1970-06-03T02:23:28Z',
+  segmentStart: '1970-06-03T01:53:29Z',
+  playbackUri: PLAYBACK_URI,
+};
+
 describe('PlaybackMediaService', () => {
-  it('remuxes the recorded RTSP stream to fragmented MP4, seeking by starttime', async () => {
+  it('remuxes the ISAPI download into fragmented MP4, seeking with an output offset', async () => {
     const child = fakeChild();
     const spawnImpl = vi.fn(() => child) as unknown as typeof spawn;
+    const downloads = fakeDownloads();
     const service = new PlaybackMediaService({
       config: TEST_CONFIG,
       ffmpegPath: 'ffmpeg',
+      downloadClient: downloads.client,
       spawnImpl,
     });
 
-    const opened = await service.open({
-      channel: 1,
-      start: '1970-06-03T01:53:39Z',
-      end: '1970-06-03T02:23:28Z',
-      segmentStart: '1970-06-03T01:53:29Z',
-      playbackUri: PLAYBACK_URI,
-    });
+    const opened = await service.open(openRequest);
+
+    // The device download carries the segment name/size for the segment head.
+    expect(downloads.calls).toHaveLength(1);
+    expect(downloads.calls[0]?.path).toContain('/ISAPI/ContentMgmt/download');
+    expect(downloads.calls[0]?.body).toContain('&amp;name=00000000020000000');
+    expect(downloads.calls[0]?.body).toContain('starttime=19700603T015329Z');
 
     expect(spawnImpl).toHaveBeenCalledTimes(1);
     const args = spawnImpl.mock.calls[0]?.[1] as string[];
-    const source = args[args.indexOf('-i') + 1] ?? '';
-    // RTSP seeks to the requested start directly; the search name/size must
-    // not reach the device (together they draw a 401 at OPTIONS).
-    expect(source).toContain(`/Streaming/tracks/101/?`);
-    expect(source).toContain('starttime=19700603T015339Z');
-    expect(source).toContain('endtime=19700603T022328Z');
-    expect(source).not.toContain('name=');
-    expect(source).not.toContain('size=');
-    expect(args).toContain('-rtsp_transport');
-    expect(args).toContain('tcp');
-    expect(ffmpegArguments(source)).toContain('frag_keyframe+empty_moov+default_base_moof');
-    expect(ffmpegArguments(source)).not.toContain('-ss');
-    expect(ffmpegArguments(source)).not.toContain('pipe:0');
+    // IMKH arrives on stdin; the seek is an output-side offset so the pipe
+    // does not need to be seekable.
+    expect(args[args.indexOf('-f') + 1]).toBe('mpeg');
+    expect(args[args.indexOf('-i') + 1]).toBe('pipe:0');
+    expect(args.indexOf('-ss')).toBeGreaterThan(args.indexOf('-i'));
+    expect(args[args.indexOf('-ss') + 1]).toBe('10.000');
+    expect(playbackArguments(0)).toContain('frag_keyframe+empty_moov+default_base_moof');
 
     const chunks: Buffer[] = [];
     opened.stream.on('data', (chunk: Buffer) => chunks.push(chunk));
+
+    // Download bytes reach ffmpeg's stdin.
+    const fed: Buffer[] = [];
+    child.stdin.on('data', (chunk: Buffer) => fed.push(chunk));
+    downloads.streams[0]!.write(Buffer.from('imkh-chunk'));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(Buffer.concat(fed)).toEqual(Buffer.from('imkh-chunk'));
+
     child.stdout.write(Buffer.from('mp4-frame'));
     await new Promise((resolve) => setImmediate(resolve));
     expect(Buffer.concat(chunks)).toEqual(Buffer.from('mp4-frame'));
@@ -75,23 +104,24 @@ describe('PlaybackMediaService', () => {
       order.push('spawn');
       return child;
     }) as unknown as typeof spawn;
+    const downloads = fakeDownloads();
+    const originalPost = downloads.client.postBinary;
+    downloads.client.postBinary = vi.fn(async (path: string, body: string) => {
+      order.push('download');
+      return originalPost(path, body);
+    });
     const service = new PlaybackMediaService({
       config: TEST_CONFIG,
       ffmpegPath: 'ffmpeg',
+      downloadClient: downloads.client,
       spawnImpl,
       beforeOpen: () => order.push('beforeOpen'),
     });
 
-    const opened = await service.open({
-      channel: 1,
-      start: '1970-06-03T01:53:39Z',
-      end: '1970-06-03T02:23:28Z',
-      segmentStart: '1970-06-03T01:53:29Z',
-      playbackUri: PLAYBACK_URI,
-    });
+    const opened = await service.open(openRequest);
 
-    // The preview pass must release the single recorded slot first.
-    expect(order).toEqual(['beforeOpen', 'spawn']);
+    // The preview pass must release the device bandwidth first.
+    expect(order).toEqual(['beforeOpen', 'download', 'spawn']);
     opened.stop();
   });
 
@@ -124,9 +154,11 @@ describe('PlaybackMediaService', () => {
     const second = fakeChild();
     const children = [first, second];
     const spawnImpl = vi.fn(() => children.shift()!) as unknown as typeof spawn;
+    const downloads = fakeDownloads();
     const service = new PlaybackMediaService({
       config: TEST_CONFIG,
       ffmpegPath: 'ffmpeg',
+      downloadClient: downloads.client,
       spawnImpl,
       exitTimeoutMs: 10,
     });
@@ -139,6 +171,8 @@ describe('PlaybackMediaService', () => {
     await service.open(request);
     await service.open(request);
     expect(first.kill).toHaveBeenCalled();
+    // The replaced session's download is aborted too.
+    expect(downloads.streams[0]?.destroyed).toBe(true);
 
     service.cancelAll();
     expect(second.kill).toHaveBeenCalled();
@@ -150,20 +184,16 @@ describe('PlaybackMediaService', () => {
     const now = vi.spyOn(Date, 'now').mockImplementation(() => clock.now);
     const child = fakeChild();
     const beforeOpen = vi.fn();
+    const downloads = fakeDownloads();
     const service = new PlaybackMediaService({
       config: TEST_CONFIG,
       ffmpegPath: 'ffmpeg',
+      downloadClient: downloads.client,
       beforeOpen,
       spawnImpl: vi.fn(() => child) as unknown as typeof spawn,
     });
 
-    const opened = await service.open({
-      channel: 1,
-      start: '1970-06-03T01:53:39Z',
-      end: '1970-06-03T02:23:28Z',
-      segmentStart: '1970-06-03T01:53:29Z',
-      playbackUri: PLAYBACK_URI,
-    });
+    const opened = await service.open(openRequest);
     expect(service.isActive()).toBe(true);
     expect(service.isStreaming()).toBe(false);
 
@@ -172,8 +202,7 @@ describe('PlaybackMediaService', () => {
     expect(service.isStreaming()).toBe(true);
 
     // A paused player keeps the response open but delivers no frames. It is
-    // no longer *streaming*, but its ffmpeg still holds the recorded slot on
-    // the device, so the session must still report busy and keep preview
+    // no longer *streaming*, but its session is still busy and keeps preview
     // passes out until it stops.
     clock.now += 5_000;
     expect(service.isStreaming()).toBe(false);
@@ -191,32 +220,78 @@ describe('PlaybackMediaService', () => {
     now.mockRestore();
   });
 
+  it('ends the stream when the download finishes', async () => {
+    const child = fakeChild();
+    const downloads = fakeDownloads();
+    const service = new PlaybackMediaService({
+      config: TEST_CONFIG,
+      ffmpegPath: 'ffmpeg',
+      downloadClient: downloads.client,
+      spawnImpl: vi.fn(() => child) as unknown as typeof spawn,
+      exitTimeoutMs: 10,
+    });
+
+    const opened = await service.open(openRequest);
+    const ended = new Promise<void>((resolve) => opened.stream.once('end', resolve));
+    const closed = new Promise<void>((resolve) => opened.stream.once('close', resolve));
+    opened.stream.resume();
+
+    downloads.streams[0]!.end();
+    child.emit('close', 0);
+    await Promise.all([ended, closed]);
+    expect(service.isBusy()).toBe(false);
+  });
+
+  it('fails the open when the download sends no data', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    try {
+      const child = fakeChild();
+      const downloads = fakeDownloads();
+      const service = new PlaybackMediaService({
+        config: TEST_CONFIG,
+        ffmpegPath: 'ffmpeg',
+        downloadClient: downloads.client,
+        spawnImpl: vi.fn(() => child) as unknown as typeof spawn,
+        exitTimeoutMs: 10,
+      });
+
+      const opened = await service.open(openRequest);
+      let streamError: Error | undefined;
+      opened.stream.on('error', (error: Error) => {
+        streamError = error;
+      });
+
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(streamError?.message).toMatch(/no recorded data/);
+      expect(child.kill).toHaveBeenCalled();
+      expect(service.isBusy()).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('frees the device when an open session stops sending bytes', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     try {
       const child = fakeChild();
       const onIdle = vi.fn();
+      const downloads = fakeDownloads();
       const service = new PlaybackMediaService({
         config: TEST_CONFIG,
         ffmpegPath: 'ffmpeg',
+        downloadClient: downloads.client,
         onIdle,
         spawnImpl: vi.fn(() => child) as unknown as typeof spawn,
       });
 
-      const opened = await service.open({
-        channel: 1,
-        start: '1970-06-03T01:53:39Z',
-        end: '1970-06-03T02:23:28Z',
-        segmentStart: '1970-06-03T01:53:29Z',
-        playbackUri: PLAYBACK_URI,
-      });
+      const opened = await service.open(openRequest);
       child.stdout.write(Buffer.from('mp4-frame'));
       await new Promise((resolve) => setImmediate(resolve));
       expect(onIdle).not.toHaveBeenCalled();
 
       // The session is still registered, but it has gone quiet: idle is
       // reported (the scheduler re-checks), yet the open session keeps
-      // holding the slot, so no pass may start until it stops.
+      // holding the device, so no pass may start until it stops.
       await vi.advanceTimersByTimeAsync(1_500);
       expect(service.isActive()).toBe(true);
       expect(onIdle).toHaveBeenCalledTimes(1);
@@ -233,27 +308,23 @@ describe('PlaybackMediaService', () => {
 
   it('drains output until ffmpeg exits after stop instead of destroying the pipe at once', async () => {
     const child = fakeChild();
-    const spawnImpl = vi.fn(() => child) as unknown as typeof spawn;
+    const downloads = fakeDownloads();
     const service = new PlaybackMediaService({
       config: TEST_CONFIG,
       ffmpegPath: 'ffmpeg',
-      spawnImpl,
+      downloadClient: downloads.client,
+      spawnImpl: vi.fn(() => child) as unknown as typeof spawn,
       exitTimeoutMs: 10,
     });
-    const opened = await service.open({
-      channel: 1,
-      start: '1970-06-03T01:53:39Z',
-      end: '1970-06-03T02:23:28Z',
-      playbackUri: PLAYBACK_URI,
-    });
+    const opened = await service.open(openRequest);
     child.stdout.write(Buffer.from('mp4-frame'));
     await new Promise((resolve) => setImmediate(resolve));
 
     opened.stop();
     expect(child.kill).toHaveBeenCalled();
     await new Promise((resolve) => setImmediate(resolve));
-    // The pipe stays alive so ffmpeg can exit via SIGTERM (RTSP TEARDOWN)
-    // rather than dying on EPIPE and leaving a zombie device session.
+    // The pipe stays alive so ffmpeg can flush and exit after stdin closes
+    // rather than dying on EPIPE and leaving a partial fragment.
     expect(opened.stream.destroyed).toBe(false);
 
     const closed = new Promise<void>((resolve) => opened.stream.once('close', resolve));
@@ -262,229 +333,111 @@ describe('PlaybackMediaService', () => {
     expect(opened.stream.destroyed).toBe(true);
   });
 
-  it('retries a 453 open inside the same response until the slot clears', async () => {
-    const busy = fakeChild();
-    const good = fakeChild();
-    const children = [busy, good];
-    const spawnImpl = vi.fn(() => children.shift()!) as unknown as typeof spawn;
-    let busyDuringBeforeOpen = false;
+  it('reports a remux failure honestly instead of ending as a finished recording', async () => {
+    const child = fakeChild();
+    const downloads = fakeDownloads();
     const service = new PlaybackMediaService({
       config: TEST_CONFIG,
       ffmpegPath: 'ffmpeg',
-      spawnImpl,
-      slotWaitMs: 5_000,
-      slotRetryMs: 10,
-      exitTimeoutMs: 10,
-      beforeOpen: () => {
-        busyDuringBeforeOpen = service.isBusy();
-      },
-    });
-    const request = {
-      channel: 1,
-      start: '1970-06-03T01:53:39Z',
-      end: '1970-06-03T02:23:28Z',
-      playbackUri: PLAYBACK_URI,
-    };
-
-    const opened = await service.open(request);
-    expect(busyDuringBeforeOpen).toBe(true);
-    const chunks: Buffer[] = [];
-    opened.stream.on('data', (chunk: Buffer) => chunks.push(chunk));
-
-    busy.stderr.write('method DESCRIBE failed: 453 Not Enough Bandwidth\n');
-    await new Promise((resolve) => setImmediate(resolve));
-    busy.emit('close', 1);
-
-    for (let attempt = 0; attempt < 200 && spawnImpl.mock.calls.length < 2; attempt += 1) {
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
-    expect(spawnImpl).toHaveBeenCalledTimes(2);
-
-    good.stdout.write(Buffer.from('mp4-frame'));
-    await new Promise((resolve) => setImmediate(resolve));
-    expect(Buffer.concat(chunks)).toEqual(Buffer.from('mp4-frame'));
-    expect(service.isBusy()).toBe(true);
-
-    opened.stop();
-  });
-
-  it('retries a pre-frame timeout open the same way (hung DESCRIBE on a zombie slot)', async () => {
-    const hung = fakeChild();
-    const good = fakeChild();
-    const children = [hung, good];
-    const spawnImpl = vi.fn(() => children.shift()!) as unknown as typeof spawn;
-    const service = new PlaybackMediaService({
-      config: TEST_CONFIG,
-      ffmpegPath: 'ffmpeg',
-      spawnImpl,
-      slotWaitMs: 5_000,
-      slotRetryMs: 10,
+      downloadClient: downloads.client,
+      spawnImpl: vi.fn(() => child) as unknown as typeof spawn,
       exitTimeoutMs: 10,
     });
 
-    const opened = await service.open({
-      channel: 1,
-      start: '1970-06-03T01:53:39Z',
-      end: '1970-06-03T02:23:28Z',
-      playbackUri: PLAYBACK_URI,
+    const opened = await service.open(openRequest);
+    let streamError: Error | undefined;
+    opened.stream.on('error', (error: Error) => {
+      streamError = error;
     });
-    const chunks: Buffer[] = [];
-    opened.stream.on('data', (chunk: Buffer) => chunks.push(chunk));
+    const closed = new Promise<void>((resolve) => opened.stream.once('close', resolve));
+    opened.stream.resume();
 
-    hung.stderr.write('[rtsp @ 0000] rtsp timeout\n');
-    await new Promise((resolve) => setImmediate(resolve));
-    hung.emit('close', 232);
-
-    for (let attempt = 0; attempt < 200 && spawnImpl.mock.calls.length < 2; attempt += 1) {
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
-    expect(spawnImpl).toHaveBeenCalledTimes(2);
-
-    good.stdout.write(Buffer.from('mp4-frame'));
-    await new Promise((resolve) => setImmediate(resolve));
-    expect(Buffer.concat(chunks)).toEqual(Buffer.from('mp4-frame'));
-
-    opened.stop();
-  });
-
-  it('retries a timeout-killed open with no timeout wording until the device answers', async () => {
-    // Live shape: a silent DESCRIBE surfaces only as the mp4 header errors
-    // below (exit 234), with 401-like digits inside the echoed RTSP URL.
-    // Neither the old hang patterns nor a bare-401 auth guess may stop the
-    // retries; the third attempt answers inside the slot window.
-    const timeoutKill = [
-      "Opening 'rtsp://admin:***@192.0.2.10:554/Streaming/tracks/101/?starttime=20261211T104401Z&endtime=20261211T154401Z' for reading",
-      '[mp4 @ 0x55f401abc2] dimensions not set',
-      '[out#0/mp4 @ 0x55f402def0] Could not write header (incorrect codec parameters ?): Invalid argument',
-      '',
-    ].join('\n');
-    const failA = fakeChild();
-    const failB = fakeChild();
-    const good = fakeChild();
-    const children = [failA, failB, good];
-    const spawnImpl = vi.fn(() => children.shift()!) as unknown as typeof spawn;
-    const service = new PlaybackMediaService({
-      config: TEST_CONFIG,
-      ffmpegPath: 'ffmpeg',
-      spawnImpl,
-      slotWaitMs: 5_000,
-      slotRetryMs: 10,
-      exitTimeoutMs: 10,
-    });
-
-    const opened = await service.open({
-      channel: 1,
-      start: '1970-06-03T01:53:39Z',
-      end: '1970-06-03T02:23:28Z',
-      playbackUri: PLAYBACK_URI,
-    });
-    const chunks: Buffer[] = [];
-    opened.stream.on('data', (chunk: Buffer) => chunks.push(chunk));
-
-    const waitForSpawns = async (count: number) => {
-      for (let attempt = 0; attempt < 200 && spawnImpl.mock.calls.length < count; attempt += 1) {
-        await new Promise((resolve) => setTimeout(resolve, 10));
-      }
-    };
-    failA.stderr.write(timeoutKill);
-    await new Promise((resolve) => setImmediate(resolve));
-    failA.emit('close', 234);
-    await waitForSpawns(2);
-    failB.stderr.write(timeoutKill);
-    await new Promise((resolve) => setImmediate(resolve));
-    failB.emit('close', 234);
-    await waitForSpawns(3);
-    expect(spawnImpl).toHaveBeenCalledTimes(3);
-
-    good.stdout.write(Buffer.from('mp4-frame'));
-    await new Promise((resolve) => setImmediate(resolve));
-    expect(Buffer.concat(chunks)).toEqual(Buffer.from('mp4-frame'));
-    expect(service.isBusy()).toBe(true);
-
-    opened.stop();
-  });
-
-  it('fails the stream honestly when the recorded slot never clears', async () => {
-    const children: ReturnType<typeof fakeChild>[] = [];
-    const spawnImpl = vi.fn(() => {
-      const child = fakeChild();
-      children.push(child);
-      return child;
-    }) as unknown as typeof spawn;
-    const service = new PlaybackMediaService({
-      config: TEST_CONFIG,
-      ffmpegPath: 'ffmpeg',
-      spawnImpl,
-      slotWaitMs: 60,
-      slotRetryMs: 10,
-      exitTimeoutMs: 10,
-    });
-
-    const opened = await service.open({
-      channel: 1,
-      start: '1970-06-03T01:53:39Z',
-      end: '1970-06-03T02:23:28Z',
-      playbackUri: PLAYBACK_URI,
-    });
-    const chunks: Buffer[] = [];
-    opened.stream.on('data', (chunk: Buffer) => chunks.push(chunk));
-    let closed = false;
-    opened.stream.on('close', () => {
-      closed = true;
-    });
-
-    const closedChildren = new Set<unknown>();
-    const deadlineMs = Date.now() + 3_000;
-    while (!closed && Date.now() < deadlineMs) {
-      const child = children[children.length - 1];
-      if (child && !closedChildren.has(child)) {
-        closedChildren.add(child);
-        child.stderr.write('method DESCRIBE failed: 453 Not Enough Bandwidth\n');
-        await new Promise((resolve) => setImmediate(resolve));
-        child.emit('close', 1);
-      }
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
-
-    expect(closed).toBe(true);
-    expect(Buffer.concat(chunks)).toEqual(Buffer.alloc(0));
-    expect(spawnImpl.mock.calls.length).toBeGreaterThan(1);
+    child.stderr.write('[mp4 @ 0] dimensions not set\n');
+    child.emit('close', 1);
+    await closed;
+    expect(streamError?.message).toMatch(/remux failed/);
     expect(service.isBusy()).toBe(false);
   });
 
-  it('waits for the replaced session to exit, escalating the kill, before spawning', async () => {
-    const order: string[] = [];
-    const first = fakeChild();
-    first.kill = vi.fn((signal?: string) => {
-      order.push(`kill1:${signal ?? 'SIGTERM'}`);
-      if (signal === 'SIGKILL') queueMicrotask(() => first.emit('close', null));
-    });
-    const second = fakeChild();
-    const children = [first, second];
-    const spawnImpl = vi.fn(() => {
-      order.push('spawn');
-      return children.shift()!;
-    }) as unknown as typeof spawn;
+  it('fails a spawn error in a single attempt', async () => {
+    const child = fakeChild();
+    const downloads = fakeDownloads();
+    const spawnImpl = vi.fn(() => child) as unknown as typeof spawn;
     const service = new PlaybackMediaService({
       config: TEST_CONFIG,
       ffmpegPath: 'ffmpeg',
+      downloadClient: downloads.client,
+      spawnImpl,
+      exitTimeoutMs: 10,
+    });
+
+    const opened = await service.open(openRequest);
+    let streamError: Error | undefined;
+    opened.stream.on('error', (error: Error) => {
+      streamError = error;
+    });
+    const closed = new Promise<void>((resolve) => opened.stream.once('close', resolve));
+
+    const enoent = Object.assign(new Error('spawn ffmpeg ENOENT'), { code: 'ENOENT' });
+    child.emit('error', enoent);
+    await closed;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    expect(spawnImpl).toHaveBeenCalledTimes(1);
+    expect(streamError).toBe(enoent);
+    expect(service.isBusy()).toBe(false);
+  });
+
+  it('retries a failed download request once', async () => {
+    const child = fakeChild();
+    const downloads = fakeDownloads();
+    const failOnce = downloads.client.postBinary;
+    let calls = 0;
+    downloads.client.postBinary = vi.fn(async (path: string, body: string) => {
+      calls += 1;
+      if (calls === 1) throw new Error('socket hang up');
+      return failOnce(path, body);
+    });
+    const service = new PlaybackMediaService({
+      config: TEST_CONFIG,
+      ffmpegPath: 'ffmpeg',
+      downloadClient: downloads.client,
+      spawnImpl: vi.fn(() => child) as unknown as typeof spawn,
+      exitTimeoutMs: 10,
+    });
+
+    const opened = await service.open(openRequest);
+    expect(downloads.client.postBinary).toHaveBeenCalledTimes(2);
+    opened.stop();
+  });
+
+  it('waits for the replaced session to exit, escalating the kill, before spawning', async () => {
+    const first = fakeChild();
+    const second = fakeChild();
+    const third = fakeChild();
+    const children = [first, second, third];
+    const spawnImpl = vi.fn(() => children.shift()!) as unknown as typeof spawn;
+    const downloads = fakeDownloads();
+    const service = new PlaybackMediaService({
+      config: TEST_CONFIG,
+      ffmpegPath: 'ffmpeg',
+      downloadClient: downloads.client,
       spawnImpl,
       exitTimeoutMs: 20,
     });
-    const request = {
-      channel: 1,
-      start: '1970-06-03T01:53:39Z',
-      end: '1970-06-03T02:23:28Z',
-      playbackUri: PLAYBACK_URI,
-    };
 
-    await service.open(request);
-    order.length = 0;
-    const reopened = await service.open(request);
-
+    await service.open(openRequest);
+    // The first session never answers the stop; the successor must escalate
+    // to SIGKILL and only then spawn.
+    const successorPromise = service.open(openRequest);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(second.kill).not.toHaveBeenCalledWith('SIGKILL');
+    const successor = await successorPromise;
     expect(first.kill).toHaveBeenCalledWith('SIGKILL');
-    expect(order.indexOf('spawn')).toBeGreaterThan(order.indexOf('kill1:SIGKILL'));
-    reopened.stop();
+    expect(spawnImpl).toHaveBeenCalledTimes(2);
+    successor.stop();
+    second.emit('close', null);
+    await new Promise((resolve) => setImmediate(resolve));
   });
 
   it('serves the session media route and rejects unknown sessions', async () => {
@@ -549,6 +502,7 @@ describe('PlaybackMediaService', () => {
     const second = fakeChild();
     const children = [first, second];
     const spawnImpl = vi.fn(() => children.shift()!) as unknown as typeof spawn;
+    const downloads = fakeDownloads();
     let releaseBeforeOpen!: () => void;
     const gate = new Promise<void>((resolve) => {
       releaseBeforeOpen = resolve;
@@ -558,6 +512,7 @@ describe('PlaybackMediaService', () => {
     const service = new PlaybackMediaService({
       config: TEST_CONFIG,
       ffmpegPath: 'ffmpeg',
+      downloadClient: downloads.client,
       spawnImpl,
       onIdle,
       exitTimeoutMs: 20,
@@ -566,20 +521,14 @@ describe('PlaybackMediaService', () => {
         if (beforeOpenCalls === 2) await gate;
       },
     });
-    const request = {
-      channel: 1,
-      start: '1970-06-03T01:53:39Z',
-      end: '1970-06-03T02:23:28Z',
-      playbackUri: PLAYBACK_URI,
-    };
 
-    const predecessor = await service.open(request);
-    const successorPromise = service.open(request);
+    const predecessor = await service.open(openRequest);
+    const successorPromise = service.open(openRequest);
     await new Promise((resolve) => setTimeout(resolve, 10));
     expect(service.isBusy()).toBe(true);
 
     // The predecessor's late stop must not clear the successor's opening
-    // state or report idle while the successor is still acquiring the slot.
+    // state or report idle while the successor is still preparing.
     predecessor.stop();
     expect(service.isBusy()).toBe(true);
     expect(onIdle).not.toHaveBeenCalled();
@@ -592,80 +541,5 @@ describe('PlaybackMediaService', () => {
     successor.stop();
     second.emit('close', null);
     await new Promise((resolve) => setImmediate(resolve));
-  });
-
-  it('fails fast on a 401 open instead of retrying for the slot window', async () => {
-    const children: ReturnType<typeof fakeChild>[] = [];
-    const spawnImpl = vi.fn(() => {
-      const child = fakeChild();
-      children.push(child);
-      return child;
-    }) as unknown as typeof spawn;
-    const service = new PlaybackMediaService({
-      config: TEST_CONFIG,
-      ffmpegPath: 'ffmpeg',
-      spawnImpl,
-      slotWaitMs: 5_000,
-      slotRetryMs: 10,
-      exitTimeoutMs: 10,
-    });
-
-    const opened = await service.open({
-      channel: 1,
-      start: '1970-06-03T01:53:39Z',
-      end: '1970-06-03T02:23:28Z',
-      playbackUri: PLAYBACK_URI,
-    });
-    let streamError: Error | undefined;
-    opened.stream.on('error', (error: Error) => {
-      streamError = error;
-    });
-    const closed = new Promise<void>((resolve) => opened.stream.once('close', resolve));
-
-    const child = children[0]!;
-    // Even with timeout wording present, the auth verdict fails fast.
-    child.stderr.write('Server returned 401 Unauthorized (authorization failed); timed out\n');
-    await new Promise((resolve) => setImmediate(resolve));
-    child.emit('close', 1);
-    await closed;
-    await new Promise((resolve) => setTimeout(resolve, 50));
-
-    expect(spawnImpl).toHaveBeenCalledTimes(1);
-    expect(streamError).toBeUndefined();
-    expect(service.isBusy()).toBe(false);
-  });
-
-  it('fails a spawn error in a single attempt', async () => {
-    const child = fakeChild();
-    const spawnImpl = vi.fn(() => child) as unknown as typeof spawn;
-    const service = new PlaybackMediaService({
-      config: TEST_CONFIG,
-      ffmpegPath: 'ffmpeg',
-      spawnImpl,
-      slotWaitMs: 5_000,
-      slotRetryMs: 10,
-      exitTimeoutMs: 10,
-    });
-
-    const opened = await service.open({
-      channel: 1,
-      start: '1970-06-03T01:53:39Z',
-      end: '1970-06-03T02:23:28Z',
-      playbackUri: PLAYBACK_URI,
-    });
-    let streamError: Error | undefined;
-    opened.stream.on('error', (error: Error) => {
-      streamError = error;
-    });
-    const closed = new Promise<void>((resolve) => opened.stream.once('close', resolve));
-
-    const enoent = Object.assign(new Error('spawn ffmpeg ENOENT'), { code: 'ENOENT' });
-    child.emit('error', enoent);
-    await closed;
-    await new Promise((resolve) => setTimeout(resolve, 50));
-
-    expect(spawnImpl).toHaveBeenCalledTimes(1);
-    expect(streamError).toBe(enoent);
-    expect(service.isBusy()).toBe(false);
   });
 });

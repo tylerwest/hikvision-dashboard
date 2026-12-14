@@ -70,11 +70,12 @@ export function registerPlaybackRoutes(
 
     try {
       const opened = await media.open(source);
-      // Send headers now, before the first frame: acquiring the recorded
-      // slot can legitimately take over a minute while a killed
-      // predecessor's device session clears, and the browser/proxy must see
-      // an accepted stream waiting, not a request that looks dead (which
-      // Fastify's send(stream) otherwise reports as a 500 with no body).
+      // Send headers now, before the first frame. A seek is served by
+      // discarding packets from the segment head, so a position late in a
+      // 39 min recording can take a while before the picture appears; the
+      // browser/proxy must see an accepted stream waiting, not a request
+      // that looks dead (which Fastify's send(stream) otherwise reports as a
+      // 500 with no body).
       reply.hijack();
       reply.raw.writeHead(200, {
         'Content-Type': 'video/mp4',

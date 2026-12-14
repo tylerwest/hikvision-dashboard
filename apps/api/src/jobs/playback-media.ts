@@ -1,39 +1,30 @@
 import { spawn } from 'node:child_process';
 import { PassThrough, type Readable } from 'node:stream';
 import type { AppConfig } from '../config.js';
-import {
-  isRecordedAuthFailure,
-  isRecordedOpenRetryable,
-  isRecordedSlotBusy,
-  playbackSourceFor,
-  redactRtsp,
-  type PlaybackSourceInput,
-} from '../lib/playback.js';
+import { ENDPOINTS } from '../isapi/endpoints.js';
+import { devicePlaybackUriFor, redactRtsp, type PlaybackSourceInput } from '../lib/playback.js';
+import { segmentDownloadBody } from './download.js';
 
 /**
  * Playback counts as idle once the bridge has not delivered a frame for this
  * long. A paused player keeps its HTTP response open, so wall-clock liveness
  * alone cannot tell a watching user from an abandoned one. Idle is a
- * diagnostic only: an open session still holds the recorded slot.
+ * diagnostic only: an open session still holds the download.
  */
 const PLAYBACK_IDLE_MS = 1_500;
 /**
- * Longest to keep retrying a recorded `tracks` open while the slot clears.
- * Longer than the other consumers' window: a killed predecessor can leave
- * the device session zombie-held for minutes (observed live 2026-12-10:
- * repeated fast `453` rejections past a 90 s window after a bridge ffmpeg
- * was killed), and the route sends response headers as soon as the session
- * opens, so the browser waits on an already-accepted stream rather than a
- * dead request.
+ * An open that has not read a byte from the device by now is dead. The
+ * download answers in well under a second when the device can serve the
+ * file, so waiting longer only delays an honest failure.
  */
-const SLOT_WAIT_MS = 180_000;
-/** Gap between slot-retry attempts. */
-const SLOT_RETRY_MS = 1_000;
+const FIRST_INPUT_MS = 15_000;
+/** How long a stopped session's ffmpeg has to exit before it is forced. */
+const EXIT_GRACE_MS = 5_000;
 
 export interface PlaybackMediaOpenResult {
   /** Fragmented MP4 suitable for `MediaSource`. */
   stream: Readable;
-  /** Kill ffmpeg and release the single session slot. */
+  /** Abort the download and stop ffmpeg. */
   stop: () => void;
 }
 
@@ -43,20 +34,26 @@ export interface PlaybackMediaLogger {
   debug: (fields: object | string, message?: string) => void;
 }
 
+export interface PlaybackDownloadClient {
+  postBinary(
+    path: string,
+    body: string,
+    signal?: AbortSignal,
+  ): Promise<{ stream: Readable; contentLength?: number }>;
+}
+
 export interface PlaybackMediaServiceOptions {
   config: AppConfig;
   ffmpegPath: string;
+  /** ISAPI download client; playback never opens the recorded RTSP slot. */
+  downloadClient: PlaybackDownloadClient;
   logger?: PlaybackMediaLogger;
-  /** Called before a new recorded stream opens; awaited so its ffmpeg exits first. */
+  /** Called before a new stream opens; awaited so its ffmpeg exits first. */
   beforeOpen?: () => void | Promise<void>;
   /** Called when a session stops, so a paused preview can resume. */
   onIdle?: () => void;
   /** How long to wait for a replaced session's ffmpeg to exit before escalating. Test seam. */
   exitTimeoutMs?: number;
-  /** How long to retry opening while the recorded slot clears. Test seam. */
-  slotWaitMs?: number;
-  /** Gap between slot-open retries. Test seam. */
-  slotRetryMs?: number;
   /** Test seam; defaults to `child_process.spawn`. */
   spawnImpl?: typeof spawn;
 }
@@ -69,27 +66,28 @@ interface ActiveSession {
 }
 
 /**
- * Remuxes the recorded RTSP stream into a fragmented MP4 for the browser's
- * MSE player. RTSP seeks to the requested `starttime` on the device, so no
- * segment download or offset trimming is needed.
+ * Turns a recorded segment into a fragmented MP4 for the browser's MSE player.
  *
- * One session is allowed at a time: the device permits a single recorded
- * stream, and the browser only plays one recording per tab, so a second
- * request cancels the first instead of stacking device load. Opening
- * acquires the slot through a bounded retry: a previous session's ffmpeg
- * exit is awaited first, and a `453` respawns inside the same response
- * until the slot window expires, when the stream fails honestly instead of
- * delivering a truncated MP4.
+ * Media comes from `ContentMgmt/download` (the IMKH container), not from the
+ * recorded RTSP `tracks` stream. The device's RTSP playback engine is the
+ * fragile part of this firmware: it serves a position only sometimes, and
+ * repeated opens leave sessions behind until the NVR reboots itself. The
+ * download path answers every time, never occupies the single recorded RTSP
+ * slot, and streams at roughly forty times real time.
+ *
+ * A seek needs no device support: the download always starts at the segment
+ * head and ffmpeg discards packets until the requested offset, so a seek is
+ * accurate to the frame and costs only the time the device needs to send the
+ * media before that offset.
  */
 export class PlaybackMediaService {
   private readonly config: AppConfig;
   private readonly ffmpegPath: string;
+  private readonly downloadClient: PlaybackDownloadClient;
   private readonly logger: PlaybackMediaServiceOptions['logger'];
   private readonly beforeOpen: (() => void | Promise<void>) | undefined;
   private readonly onIdle: (() => void) | undefined;
   private readonly exitTimeoutMs: number;
-  private readonly slotWaitMs: number;
-  private readonly slotRetryMs: number;
   private readonly spawnImpl: typeof spawn;
   private active: ActiveSession | undefined;
   private opening = false;
@@ -97,7 +95,7 @@ export class PlaybackMediaService {
    * Per-open token. `opening` belongs to the newest `open()` call only: a
    * predecessor's late stop/close must never clear a successor's opening
    * state or fire a spurious idle notification while the successor is
-   * still acquiring the slot.
+   * still opening.
    */
   private openSeq = 0;
   private currentOpenId = 0;
@@ -110,12 +108,11 @@ export class PlaybackMediaService {
   constructor(options: PlaybackMediaServiceOptions) {
     this.config = options.config;
     this.ffmpegPath = options.ffmpegPath;
+    this.downloadClient = options.downloadClient;
     this.logger = options.logger;
     this.beforeOpen = options.beforeOpen;
     this.onIdle = options.onIdle;
-    this.exitTimeoutMs = options.exitTimeoutMs ?? 5_000;
-    this.slotWaitMs = options.slotWaitMs ?? SLOT_WAIT_MS;
-    this.slotRetryMs = options.slotRetryMs ?? SLOT_RETRY_MS;
+    this.exitTimeoutMs = options.exitTimeoutMs ?? EXIT_GRACE_MS;
     this.spawnImpl = options.spawnImpl ?? spawn;
   }
 
@@ -125,10 +122,9 @@ export class PlaybackMediaService {
   }
 
   /**
-   * True while a session is opening or open. An open session holds the
-   * device's single recorded slot even when the player is paused (the
-   * ffmpeg process and its RTSP session stay registered), so frame
-   * activity must not free it; only stop/close does.
+   * True while a session is opening or open. An open session keeps its
+   * download running even when the player is paused, so frame activity must
+   * not free it; only stop/close does.
    */
   isBusy(): boolean {
     return this.opening || this.active !== undefined;
@@ -147,20 +143,17 @@ export class PlaybackMediaService {
       throw new Error('playback media is shutting down');
     }
 
-    // Mark opening before any await: the scheduler must see the slot as
+    // Mark opening before any await: the scheduler must see the session as
     // taken for the whole cancel/replace/open sequence, not just after it.
-    // The slot deadline starts here, at entry, so time spent cancelling a
-    // predecessor counts against the same window as the retries.
     const openId = ++this.openSeq;
     this.currentOpenId = openId;
     this.opening = true;
     const openedAt = Date.now();
-    const deadline = openedAt + this.slotWaitMs;
     const isCurrent = () => this.currentOpenId === openId;
     let sessionRef: ActiveSession | undefined;
     try {
-      // Free the recorded slot before opening playback: a preview pass would
-      // otherwise sit in front of the very seek the user wants.
+      // Free the device bandwidth before opening: a preview pass would
+      // otherwise compete with the very media the user is waiting for.
       try {
         await this.beforeOpen?.();
       } catch (error) {
@@ -171,46 +164,44 @@ export class PlaybackMediaService {
       }
 
       // Stop the previous session and wait for its ffmpeg to actually exit
-      // before touching the device, so the NVR never sees two recorded
-      // streams from this bridge and a seek cannot lose the race against
-      // its own predecessor's teardown.
+      // before touching the device, so two downloads never overlap from this
+      // bridge and a seek cannot race its own predecessor's teardown.
       const previous = this.active;
       if (previous) await this.terminate(previous);
 
       // A newer open (or an explicit stop) superseded this one while it was
-      // cancelling its predecessor: never spawn for a stale open.
+      // cancelling its predecessor: never start a stale download.
       if (!isCurrent()) {
         throw new Error('playback open superseded');
       }
 
-      const source = playbackSourceFor(this.config, {
+      const uri = devicePlaybackUriFor(this.config, {
         channel: request.channel,
         start: request.start,
         end: request.end,
+        ...(request.segmentStart ? { segmentStart: request.segmentStart } : {}),
         ...(request.playbackUri ? { playbackUri: request.playbackUri } : {}),
       });
-      this.lastActivityAt = 0;
+      const offsetSeconds = offsetWithin(request);
+      const controller = new AbortController();
+      const response = await this.startDownload(uri, controller.signal);
+      if (!isCurrent()) {
+        controller.abort();
+        response.stream.destroy();
+        throw new Error('playback open superseded');
+      }
 
+      this.lastActivityAt = 0;
       const output = new PassThrough();
       let stopped = false;
       let currentChild: ReturnType<typeof spawn> | undefined;
       let anyOutput = false;
-      // Stderr is retained as a capped tail, so an early auth line can be
-      // truncated away; remember it chunk-wise for the retry decision.
-      let authFailureSeen = false;
-      let attempts = 0;
-      let retryLogged = false;
-      let retryTimer: ReturnType<typeof setTimeout> | undefined;
+      let inputBytes = 0;
 
       let finishDone!: () => void;
       const done = new Promise<void>((resolve) => {
         finishDone = resolve;
       });
-
-      const clearRetry = () => {
-        if (retryTimer !== undefined) clearTimeout(retryTimer);
-        retryTimer = undefined;
-      };
 
       let killTimer: ReturnType<typeof setTimeout> | undefined;
       const clearKillTimer = () => {
@@ -222,29 +213,27 @@ export class PlaybackMediaService {
         if (stopped) return;
         stopped = true;
         this.logger?.debug(
-          { channel: request.channel, attempts, hadOutput: anyOutput },
+          { channel: request.channel, hadOutput: anyOutput, inputBytes },
           'playback media stopped',
         );
         if (isCurrent()) {
           this.clearIdleTimer();
           this.opening = false;
         }
-        clearRetry();
         if (this.active === session) this.active = undefined;
+        controller.abort();
+        response.stream.destroy();
         const child = currentChild;
         if (!child) {
           finishDone();
           output.destroy();
         } else {
-          // Let ffmpeg exit through its SIGTERM handler (which sends RTSP
-          // TEARDOWN and frees the device slot) instead of dying on EPIPE
-          // when the output pipe is destroyed first — a killed session
-          // otherwise lingers zombie-held on the device for minutes.
-          // Drain and discard until the child actually closes, escalating
-          // to SIGKILL if it will not exit.
+          // Close stdin first so ffmpeg flushes what it already has, then ask
+          // it to exit; a wedged child is forced only as a last resort.
+          child.stdin?.end();
           child.kill();
           output.resume();
-          killTimer = setTimeout(() => child.kill('SIGKILL'), 5_000);
+          killTimer = setTimeout(() => child.kill('SIGKILL'), EXIT_GRACE_MS);
           killTimer.unref?.();
         }
         if (isCurrent()) this.notifyIdle();
@@ -257,185 +246,125 @@ export class PlaybackMediaService {
       };
       sessionRef = session;
 
-      const finalClose = (code: number | null, stderr: string) => {
+      const child = this.spawnImpl(this.ffmpegPath, playbackArguments(offsetSeconds), {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+      currentChild = child;
+      // A dead child breaks the pipe; the close handler reports it.
+      child.stdin?.on('error', () => undefined);
+
+      const finishSession = (error?: Error) => {
         if (isCurrent()) {
           this.opening = false;
           this.clearIdleTimer();
         }
         if (this.active === session) this.active = undefined;
         finishDone();
+        if (error) output.destroy(error);
+        else output.end();
+        if (isCurrent()) this.notifyIdle();
+      };
+
+      // A device that accepts the request and then sends nothing must not
+      // hold the player open forever.
+      const watchdog = setTimeout(() => {
+        if (stopped || inputBytes > 0) return;
+        this.logger?.warn(
+          { channel: request.channel, offsetSeconds, ms: Date.now() - openedAt },
+          'playback download sent no data',
+        );
+        stop();
+        output.destroy(new Error('the device sent no recorded data'));
+      }, FIRST_INPUT_MS);
+      watchdog.unref?.();
+
+      response.stream.on('data', (chunk: Buffer) => {
+        inputBytes += chunk.length;
+        if (inputBytes === chunk.length) {
+          this.logger?.info(
+            {
+              channel: request.channel,
+              offsetSeconds,
+              msToFirstByte: Date.now() - openedAt,
+            },
+            'playback download started',
+          );
+        }
+        clearTimeout(watchdog);
+      });
+      response.stream.on('error', (error) => {
+        if (stopped) return;
+        finishSession(
+          new Error(
+            `download failed: ${redactRtsp(error instanceof Error ? error.message : String(error))}`,
+          ),
+        );
+      });
+      response.stream.pipe(child.stdin!);
+
+      child.stdout?.on('data', (chunk: Buffer) => {
+        if (!anyOutput) {
+          this.logger?.info(
+            {
+              channel: request.channel,
+              offsetSeconds,
+              inputBytes,
+              msToFirstFrame: Date.now() - openedAt,
+            },
+            'playback media first frame',
+          );
+        }
+        anyOutput = true;
+        this.onActivity(openId);
+        if (!output.write(chunk)) {
+          child.stdout?.pause();
+          output.once('drain', () => child.stdout?.resume());
+        }
+      });
+
+      child.stderr?.setEncoding('utf8');
+      let stderr = '';
+      child.stderr?.on('data', (chunk: string) => {
+        stderr = `${stderr}${chunk}`.slice(-2_000);
+      });
+
+      child.on('error', (error) => {
+        if (stopped) return;
+        finishSession(error);
+      });
+      child.on('close', (code) => {
+        if (currentChild === child) currentChild = undefined;
+        clearTimeout(watchdog);
+        clearKillTimer();
+        response.stream.destroy();
+        if (stopped) {
+          finishDone();
+          output.destroy();
+          return;
+        }
         if (code && code !== 0) {
-          const tail = redactRtsp(stderr.trim().split(/\r?\n/).slice(-2).join(' '));
           this.logger?.warn(
             {
               channel: request.channel,
+              offsetSeconds,
               exitCode: code,
-              attempts,
+              inputBytes,
               hadOutput: anyOutput,
               durationMs: Date.now() - openedAt,
-              stderrTail: tail,
+              stderrTail: redactRtsp(stderr.trim().split(/\r?\n/).slice(-2).join(' ')),
             },
             'playback ffmpeg exited',
           );
-          output.destroy();
-        } else {
-          output.end();
-        }
-        if (isCurrent()) this.notifyIdle();
-      };
-
-      const onFailure = (error: Error, spawnError = false) => {
-        if (stopped) return;
-        // Pre-output exit failures retry inside the slot window by default:
-        // a timeout-killed open surfaces only as a downstream header error
-        // with no timeout wording. Spawn `error` events (ENOENT and
-        // friends) and positively classified auth failures fail fast.
-        // After output started, or past the deadline, fail honestly below.
-        if (
-          !spawnError &&
-          !anyOutput &&
-          Date.now() < deadline &&
-          isRecordedOpenRetryable(error.message)
-        ) {
-          scheduleRetry(error.message);
+          finishSession(new Error('playback remux failed'));
           return;
         }
-        this.logger?.warn(
-          {
-            channel: request.channel,
-            attempts,
-            durationMs: Date.now() - openedAt,
-            reason: redactRtsp(error.message),
-          },
-          'playback ffmpeg failed',
-        );
-        if (isCurrent()) {
-          this.opening = false;
-          this.clearIdleTimer();
-        }
-        if (this.active === session) this.active = undefined;
-        finishDone();
-        output.destroy(error);
-        if (isCurrent()) this.notifyIdle();
-      };
-
-      const scheduleRetry = (reasonText = '') => {
-        if (!retryLogged) {
-          retryLogged = true;
-          this.logger?.debug(
-            {
-              channel: request.channel,
-              attempts,
-              reason: isRecordedSlotBusy(reasonText) ? 'recorded_slot_busy' : 'open_failed',
-            },
-            'playback slot busy; retrying',
-          );
-        }
-        clearRetry();
-        retryTimer = setTimeout(
-          () => {
-            retryTimer = undefined;
-            spawnAttempt();
-          },
-          Math.min(this.slotRetryMs, Math.max(0, deadline - Date.now())),
-        );
-        retryTimer.unref?.();
-      };
-
-      const spawnAttempt = () => {
-        if (stopped) return;
-        if (!isCurrent()) {
-          finishDone();
-          output.destroy();
-          return;
-        }
-        // Never start an attempt past the slot deadline: the window runs
-        // from `open()` entry, so predecessor teardown time counts too.
-        // Fail the stream cleanly, like a final close after the deadline.
-        if (Date.now() >= deadline) {
-          this.logger?.warn(
-            {
-              channel: request.channel,
-              attempts,
-              durationMs: Date.now() - openedAt,
-              reason: 'recorded slot stayed busy',
-            },
-            'playback ffmpeg failed',
-          );
-          if (isCurrent()) {
-            this.opening = false;
-            this.clearIdleTimer();
-          }
-          if (this.active === session) this.active = undefined;
-          clearRetry();
-          finishDone();
-          output.destroy();
-          if (isCurrent()) this.notifyIdle();
-          return;
-        }
-        attempts += 1;
-        const child = this.spawnImpl(this.ffmpegPath, ffmpegArguments(source), {
-          stdio: ['ignore', 'pipe', 'pipe'],
-          windowsHide: true,
-        });
-        currentChild = child;
-        if (!child.stdout) {
-          child.kill();
-          currentChild = undefined;
-          onFailure(new Error('ffmpeg did not expose stdout'));
-          return;
-        }
-        let stderr = '';
-
-        child.stdout?.on('data', () => {
-          if (!anyOutput) {
-            this.logger?.info(
-              {
-                channel: request.channel,
-                attempts,
-                msToFirstFrame: Date.now() - openedAt,
-              },
-              'playback media first frame',
-            );
-          }
-          anyOutput = true;
-          this.onActivity(openId);
-        });
-        child.stdout?.pipe(output, { end: false });
-
-        child.stderr?.setEncoding('utf8');
-        child.stderr?.on('data', (chunk: string) => {
-          if (!authFailureSeen && isRecordedAuthFailure(chunk)) authFailureSeen = true;
-          stderr = `${stderr}${chunk}`.slice(-2_000);
-        });
-        child.on('error', (error) => onFailure(error, true));
-        child.on('close', (code) => {
-          if (currentChild === child) currentChild = undefined;
-          clearKillTimer();
-          if (stopped) {
-            finishDone();
-            output.destroy();
-            return;
-          }
-          if (
-            code &&
-            code !== 0 &&
-            !anyOutput &&
-            !authFailureSeen &&
-            Date.now() < deadline &&
-            isRecordedOpenRetryable(stderr)
-          ) {
-            scheduleRetry(stderr);
-            return;
-          }
-          finalClose(code, stderr);
-        });
-      };
+        finishSession();
+      });
 
       this.active = session;
-      spawnAttempt();
       this.logger?.debug(
-        { channel: request.channel, start: request.start },
+        { channel: request.channel, start: request.start, offsetSeconds },
         'playback media opening',
       );
       return { stream: output, stop };
@@ -446,6 +375,32 @@ export class PlaybackMediaService {
       if (isCurrent()) this.opening = false;
       throw error;
     }
+  }
+
+  /**
+   * Ask the device for the segment file. The download endpoint answers in
+   * milliseconds and has not been observed to fail on a live device, so one
+   * retry covers a transient socket error without stacking requests.
+   */
+  private async startDownload(
+    uri: string,
+    signal: AbortSignal,
+  ): Promise<{ stream: Readable; contentLength?: number }> {
+    let lastError: unknown;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        return await this.downloadClient.postBinary(
+          ENDPOINTS.recordDownload,
+          segmentDownloadBody(uri),
+          signal,
+        );
+      } catch (error) {
+        lastError = error;
+        if (signal.aborted) break;
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      }
+    }
+    throw lastError instanceof Error ? lastError : new Error('playback download failed');
   }
 
   /** Stop a replaced session and wait (with kill escalation) for its ffmpeg to exit. */
@@ -511,8 +466,8 @@ export class PlaybackMediaService {
 
   /**
    * Let the preview indexer start a request it queued while playback owned
-   * the recorded slot. Fires when a session stops; the idle path only
-   * re-checks (an open-but-paused session still holds the slot, so the
+   * the device bandwidth. Fires when a session stops; the idle path only
+   * re-checks (an open-but-paused session still holds the download, so the
    * scheduler's busy predicate keeps it out until stop/close).
    */
   private notifyIdle(ended = true): void {
@@ -528,8 +483,8 @@ export class PlaybackMediaService {
 
   /**
    * Stop the active session (if any) and wait, bounded, for its ffmpeg to
-   * exit. Used by `DELETE /api/playback/:stream` and by API shutdown,
-   * where the process must not exit while a child still holds the slot.
+   * exit. Used by `DELETE /api/playback/:stream` and by API shutdown, where
+   * the process must not exit while a child is still running.
    */
   async stopActive(): Promise<void> {
     const session = this.active;
@@ -538,7 +493,7 @@ export class PlaybackMediaService {
       return;
     }
     // No session yet, but an open may be in flight: invalidate its token so
-    // its pending spawn attempt aborts instead of opening after the stop.
+    // its pending download aborts instead of opening after the stop.
     if (this.opening) {
       this.currentOpenId = ++this.openSeq;
       this.opening = false;
@@ -556,22 +511,33 @@ export class PlaybackMediaService {
   }
 }
 
+/** Whole seconds between the segment start and the requested position. */
+function offsetWithin(request: PlaybackSourceInput): number {
+  const startMs = Date.parse(request.start);
+  const segmentMs = Date.parse(request.segmentStart ?? request.start);
+  if (Number.isNaN(startMs) || Number.isNaN(segmentMs)) return 0;
+  return Math.max(0, (startMs - segmentMs) / 1_000);
+}
+
 /**
- * The output flags produce a fragmented MP4 whose `moov` is first, which is
- * what `MediaSource` expects. TCP transport is the reliable choice on this
- * firmware.
+ * Remux the IMKH download into the fragmented MP4 `MediaSource` expects.
+ * `-ss` is an *output* option: the download is a pipe, so a position is
+ * reached by discarding packets from the segment head, which is exact and
+ * costs only the device read time.
  */
-export function ffmpegArguments(source: string): string[] {
+export function playbackArguments(offsetSeconds: number): string[] {
   return [
     '-hide_banner',
+    '-nostdin',
     '-loglevel',
     'error',
-    '-rtsp_transport',
-    'tcp',
-    '-timeout',
-    '30000000',
+    '-nostats',
+    '-f',
+    'mpeg',
     '-i',
-    source,
+    'pipe:0',
+    '-ss',
+    Math.max(0, offsetSeconds).toFixed(3),
     '-map',
     '0:v:0',
     '-c',
