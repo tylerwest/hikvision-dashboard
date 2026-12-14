@@ -15,7 +15,7 @@ export interface PlaybackPlayerProps {
   rate: number;
   /** Wall-clock position the session started at, used to map media time. */
   onTime: (recordedMs: number) => void;
-  onEnded: () => void;
+  onEnded: (naturalEnd: boolean) => void;
   onError: (message: string) => void;
   /** The browser refused autoplay; the controls must show Play, not Pause. */
   onAutoplayBlocked: () => void;
@@ -133,11 +133,13 @@ export function PlaybackPlayer({
     };
     const handleEnded = () => {
       const current = callbacks.current;
+      let naturalEnd = true;
       // A finite stream ending well before the recording end is a failed
       // playback, not a natural end: say so and offer a retry.
       if (Number.isFinite(current.startMs) && Number.isFinite(current.endMs)) {
         const positionMs = current.startMs + video.currentTime * 1_000;
         if (positionMs < current.endMs - 2_000) {
+          naturalEnd = false;
           setEarlyEnded(true);
           reportClientEvent({
             type: 'player.error',
@@ -150,7 +152,7 @@ export function PlaybackPlayer({
           });
         }
       }
-      current.onEnded();
+      current.onEnded(naturalEnd);
     };
     const handleReady = () => {
       sessionReady = true;

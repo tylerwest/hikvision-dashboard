@@ -52,6 +52,14 @@ const SECOND_SEGMENT = {
     'rtsp://192.0.2.10/Streaming/tracks/101/?starttime=19700511T220000Z&endtime=19700511T223000Z&name=2&size=3',
 };
 
+const FOLLOWING_SEGMENT = {
+  ...SEGMENT,
+  start: '1970-05-11T22:30:00Z',
+  end: '1970-05-11T23:00:00Z',
+  playbackUri:
+    'rtsp://192.0.2.10/Streaming/tracks/101/?starttime=19700511T223000Z&endtime=19700511T230000Z&name=9&size=10',
+};
+
 const FORWARD_SEGMENT = {
   ...SEGMENT,
   start: '1970-05-11T22:00:10Z',
@@ -178,6 +186,8 @@ async function installMockEnvironment(
     webrtcGate?: () => Promise<void>;
     mediaFailure?: boolean;
     mediaGate?: () => Promise<void>;
+    /** Echo the requested start/end back so the session matches the segment. */
+    echoSession?: boolean;
   } = {},
 ) {
   const playbackRequests: string[] = [];
@@ -324,14 +334,18 @@ async function installMockEnvironment(
         ? options.mediaPathOnPost(playbackRequests.length)
         : Boolean(options.mediaFailure || options.mediaGate || options.playbackPostGate);
       const stream = `pb_1_${playbackRequests.length}`;
+      const requested =
+        options.echoSession === true
+          ? (JSON.parse(route.request().postData() ?? '{}') as { start?: string; end?: string })
+          : null;
       return route.fulfill({
         status: 200,
         contentType: 'application/json',
         body: JSON.stringify({
           stream,
           channel: 1,
-          start: SEGMENT.start,
-          end: SEGMENT.end,
+          start: requested?.start ?? SEGMENT.start,
+          end: requested?.end ?? SEGMENT.end,
           createdAt: '2026-11-30T18:00:00.000Z',
           ...(includeMediaPath ? { mediaPath: `/media/${stream}.mp4` } : {}),
         }),
@@ -1217,6 +1231,41 @@ test.describe('Playback UI (mocked device)', () => {
     const forward = JSON.parse(playbackRequests[1] ?? '{}');
     expect(forward.segmentStart).toBe(FORWARD_SEGMENT.start);
     expect(forward.start).toBe('1970-05-11T22:00:10Z');
+  });
+
+  test('plays the next recording when the open one ends', async ({ page }) => {
+    const { playbackRequests } = await installMockEnvironment(
+      page,
+      [SEGMENT, SECOND_SEGMENT, FOLLOWING_SEGMENT],
+      { echoSession: true },
+    );
+
+    await page.goto('/playback');
+    await waitForDeviceDay(page);
+    await page.getByRole('gridcell', { name: /11.*has recordings/ }).click();
+    await page.locator('.recording-item', { hasText: '22:00:00–22:30:00' }).click();
+    await expect.poll(() => playbackRequests.length).toBe(1);
+    expect(JSON.parse(playbackRequests[0] ?? '{}').segmentStart).toBe(SECOND_SEGMENT.start);
+    // Wait for the session to mount (the opening overlay clears when a frame
+    // arrives) so the ended listener is attached to this element.
+    await expect(page.locator('.playback-overlay')).toHaveCount(0);
+    await expect(page.locator('.transport-play')).toHaveAttribute('aria-label', 'Pause');
+
+    // The stream reaches the end of the selected recording; playback should
+    // roll into the following one instead of stopping on a still frame.
+    await stubBuffered(page, [[0, 1_800]]);
+    await page.locator('.playback-video').evaluate((video: HTMLVideoElement) => {
+      video.currentTime = 1_800;
+      video.dispatchEvent(new Event('ended'));
+    });
+
+    await expect.poll(() => playbackRequests.length).toBe(2);
+    expect(JSON.parse(playbackRequests[1] ?? '{}')).toMatchObject({
+      start: FOLLOWING_SEGMENT.start,
+      segmentStart: FOLLOWING_SEGMENT.start,
+      playbackUri: FOLLOWING_SEGMENT.playbackUri,
+    });
+    await expect(page.locator('.transport-play')).toHaveAttribute('aria-label', 'Pause');
   });
 
   test('falls back to the newest recorded day when the device day is empty', async ({ page }) => {

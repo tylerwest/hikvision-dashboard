@@ -386,6 +386,32 @@ export function usePlaybackController() {
     [selected, selectedEndMs, selectedStartMs],
   );
 
+  /**
+   * Natural end of a segment: open the next recorded segment in the day and
+   * keep playing. A failed stream (ended early) or the last segment stops.
+   */
+  const handleEnded = useCallback(
+    (naturalEnd: boolean) => {
+      if (!naturalEnd || !selected) {
+        setPlaying(false);
+        return;
+      }
+      const currentEnd = Date.parse(selected.end);
+      let next: RecordingItem | null = null;
+      for (const item of recordingList) {
+        const start = Date.parse(item.start);
+        if (!Number.isFinite(start) || start < currentEnd) continue;
+        if (!next || start < Date.parse(next.start)) next = item;
+      }
+      if (!next) {
+        setPlaying(false);
+        return;
+      }
+      void startAt(next, Date.parse(next.start), true);
+    },
+    [selected, recordingList, startAt],
+  );
+
   const handleSnapshot = async () => {
     if (!selected || positionMs === null) return;
     reportClientEvent({
@@ -638,6 +664,7 @@ export function usePlaybackController() {
     handleStep,
     handleSkip,
     handleTime,
+    handleEnded,
     handleSnapshot,
     handleDownload,
     handleLatest,

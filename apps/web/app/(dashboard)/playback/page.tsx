@@ -246,7 +246,7 @@ function PlaybackPageInner() {
               rate={playback.rate}
               recordingEndMs={playback.selectedEndMs || undefined}
               onTime={playback.handleTime}
-              onEnded={() => playback.setPlaying(false)}
+              onEnded={playback.handleEnded}
               onError={(message) => notify(message, 'error')}
               onAutoplayBlocked={() => playback.setPlaying(false)}
               onCancel={playback.handleCancelPlayback}
