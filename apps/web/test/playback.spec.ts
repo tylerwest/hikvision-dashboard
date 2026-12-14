@@ -1100,18 +1100,31 @@ test.describe('Playback UI (mocked device)', () => {
     expect(back.start).toBe('1970-05-11T22:29:59Z');
   });
 
-  test('opens a clicked segment at its start and starts playing', async ({ page }) => {
-    const { playbackRequests } = await installMockEnvironment(page, [SEGMENT, SECOND_SEGMENT]);
+  test('starts a clicked segment from its beginning and stops the open one first', async ({
+    page,
+  }) => {
+    const { playbackRequests, playbackStops } = await installMockEnvironment(page, [
+      SEGMENT,
+      SECOND_SEGMENT,
+    ]);
+    const calls: string[] = [];
+    page.on('request', (request) => {
+      const method = request.method();
+      if (method !== 'POST' && method !== 'DELETE') return;
+      const path = new URL(request.url()).pathname;
+      if (path === '/api/playback' || path.startsWith('/api/playback/')) {
+        calls.push(`${method} ${path}`);
+      }
+    });
 
     await page.goto('/playback');
     await waitForDeviceDay(page);
     await page.getByRole('gridcell', { name: /11.*has recordings/ }).click();
 
     // The day opens on its newest segment without taking the device; clicking
-    // the older row opens that recording from its own first second.
+    // the older row opens that recording from its own first second and plays.
     const older = page.locator('.recording-item', { hasText: '22:00:00' });
     await older.click();
-
     await expect.poll(() => playbackRequests.length).toBe(1);
     expect(JSON.parse(playbackRequests[0] ?? '{}')).toMatchObject({
       channel: 1,
@@ -1119,7 +1132,44 @@ test.describe('Playback UI (mocked device)', () => {
       segmentStart: SECOND_SEGMENT.start,
       playbackUri: SECOND_SEGMENT.playbackUri,
     });
-    await expect(older).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.locator('.transport-play')).toHaveAttribute('aria-label', 'Pause');
+    await expect(page.locator('.playback-overlay')).toHaveCount(0);
+    await page.locator('video').evaluate((video) => {
+      video.dataset.player = 'first';
+    });
+
+    // Clicking another segment stops the open one before registering the new
+    // source, and mounts a fresh player at the new segment's first second.
+    const newer = page.locator('.recording-item', { hasText: '23:44:22' });
+    await newer.click();
+    await expect.poll(() => playbackRequests.length).toBe(2);
+    await expect.poll(() => playbackStops.length).toBe(1);
+    expect(calls).toEqual([
+      'POST /api/playback',
+      'DELETE /api/playback/pb_1_1',
+      'POST /api/playback',
+    ]);
+    expect(JSON.parse(playbackRequests[1] ?? '{}')).toMatchObject({
+      start: SEGMENT.start,
+      segmentStart: SEGMENT.start,
+    });
+    await expect(page.locator('video[data-player="first"]')).toHaveCount(0);
+    await expect(page.locator('.transport-play')).toHaveAttribute('aria-label', 'Pause');
+
+    // Clicking the segment that is already open restarts it too, from its
+    // beginning, instead of resuming the old element where it stopped.
+    await page.locator('video').evaluate((video) => {
+      video.dataset.player = 'second';
+    });
+    await newer.click();
+    await expect.poll(() => playbackRequests.length).toBe(3);
+    await expect.poll(() => playbackStops.length).toBe(2);
+    expect(calls.slice(3)).toEqual(['DELETE /api/playback/pb_1_2', 'POST /api/playback']);
+    expect(JSON.parse(playbackRequests[2] ?? '{}')).toMatchObject({
+      start: SEGMENT.start,
+      segmentStart: SEGMENT.start,
+    });
+    await expect(page.locator('video[data-player="second"]')).toHaveCount(0);
     await expect(page.locator('.transport-play')).toHaveAttribute('aria-label', 'Pause');
   });
 

@@ -235,6 +235,7 @@ function PlaybackPageInner() {
         <div className="playback-main">
           <section className="panel playback-panel" aria-label="Playback">
             <PlaybackPlayer
+              key={playback.playerAttempt}
               media={streams.data ?? null}
               videoRef={playback.videoRef}
               session={playback.playback.session}

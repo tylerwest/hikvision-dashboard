@@ -78,6 +78,7 @@ export function usePlaybackController() {
   const [positionMs, setPositionMs] = useState<number | null>(null);
   const [playing, setPlaying] = useState(false);
   const [playerConnecting, setPlayerConnecting] = useState(false);
+  const [playerAttempt, setPlayerAttempt] = useState(0);
   const startAtGenerationRef = useRef(0);
   const [rate, setRate] = useState(1);
   const [snapshotBusy, setSnapshotBusy] = useState(false);
@@ -137,6 +138,11 @@ export function usePlaybackController() {
       setSelected(recording);
       setPositionMs(start);
       setPlaying(autoplay);
+      // Mount a fresh player for every explicit open, before the new session
+      // arrives. Clicking the segment that is already open reuses the same
+      // device source name, so without a new element the player would resume
+      // where it was instead of starting over.
+      setPlayerAttempt((value) => value + 1);
       const session = await playback.start(
         recording,
         new Date(start).toISOString().replace(/\.\d{3}Z$/, 'Z'),
@@ -620,6 +626,7 @@ export function usePlaybackController() {
     setPlaying,
     playerConnecting,
     setPlayerConnecting,
+    playerAttempt,
     handleCancelPlayback,
     handleRetryPlayback,
     stopPlayback: playback.stop,
