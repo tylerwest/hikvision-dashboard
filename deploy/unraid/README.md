@@ -4,7 +4,8 @@
 published at `ghcr.io/tylerwest/hikvision-dashboard`. It declares the four
 published ports, the `/data` appdata path, and the two per-site settings
 (`PUID`/`PGID` and `WEBRTC_CANDIDATES`). Everything else uses the image defaults;
-add an override only for an unusual deployment (see the deployment guide).
+add an override only for an unusual deployment (see
+[Configuration](../../README.md#configuration) in the main README).
 
 ## Install
 
@@ -35,7 +36,10 @@ first.
   It rewrites `log.level` in `/data/go2rtc.yaml` and sticks until changed.
 - Leave `LOG_DIR` at its default (`/data/logs`); the service logs live there
   under `/data` and survive container recreates.
-- The container healthcheck is liveness only (`/healthz`). Operator readiness is
-  `GET /readyz` on the internal API: 200 when the NVR is reachable, 503
-  (`device_unreachable`, `device_locked`, or `setup_required`) otherwise. A
-  green container can therefore coexist with a 503 readiness result.
+- The container healthcheck checks all three processes (API `/healthz`, web
+  `/login`, go2rtc `/api/streams`) every 30s after a 90s start period; three
+  consecutive failures mark the container unhealthy. It never authenticates to
+  the NVR. Operator readiness is `GET /readyz` on the internal API: 200 when
+  the NVR is reachable, 503 (`device_unreachable`, `device_locked`, or
+  `setup_required`) otherwise. A green container can therefore coexist with a
+  503 readiness result.

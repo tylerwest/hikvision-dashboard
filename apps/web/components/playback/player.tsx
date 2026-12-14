@@ -15,7 +15,7 @@ export interface PlaybackPlayerProps {
   rate: number;
   /** Wall-clock position the session started at, used to map media time. */
   onTime: (recordedMs: number) => void;
-  onEnded: () => void;
+  onEnded: (naturalEnd: boolean) => void;
   onError: (message: string) => void;
   /** The browser refused autoplay; the controls must show Play, not Pause. */
   onAutoplayBlocked: () => void;
@@ -23,8 +23,8 @@ export interface PlaybackPlayerProps {
   videoRef?: RefObject<HTMLVideoElement | null>;
   /** Abort the connecting attempt and stop the session (overlay Cancel). */
   onCancel?: () => void;
-  /** Reopen the recording at the current position (early-end Retry). */
-  onRetryPlayback?: () => void;
+  /** Reopen the recording at the current position (Retry). */
+  onRetryPlayback: () => void;
   /** End of the selected recording; an end well before it is unavailable. */
   recordingEndMs?: number;
   /** Report the connecting state so the page can gate transport controls. */
@@ -72,6 +72,8 @@ export function PlaybackPlayer({
   const endMs =
     recordingEndMs !== undefined && Number.isFinite(recordingEndMs) ? recordingEndMs : sessionEndMs;
   const [earlyEnded, setEarlyEnded] = useState(false);
+  const [waitingForFrame, setWaitingForFrame] = useState(false);
+  const [waitingSince, setWaitingSince] = useState<number | null>(null);
   const [elapsedNow, setElapsedNow] = useState(() => Date.now());
   const callbacks = useRef({
     onTime,
@@ -96,6 +98,8 @@ export function PlaybackPlayer({
 
   useEffect(() => {
     setEarlyEnded(false);
+    setWaitingForFrame(Boolean(session?.stream));
+    setWaitingSince(session?.stream ? Date.now() : null);
   }, [session?.stream]);
 
   const connecting = player.state === 'connecting';
@@ -104,11 +108,13 @@ export function PlaybackPlayer({
   }, [connecting, onConnectingChange]);
 
   useEffect(() => {
-    if (!connecting || player.connectStartedAt === null) return;
+    if (!connecting && !waitingForFrame) return;
+    const since = connecting ? player.connectStartedAt : waitingSince;
+    if (since === null) return;
     setElapsedNow(Date.now());
     const timer = window.setInterval(() => setElapsedNow(Date.now()), 1_000);
     return () => window.clearInterval(timer);
-  }, [connecting, player.connectStartedAt]);
+  }, [connecting, waitingForFrame, player.connectStartedAt, waitingSince]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -127,11 +133,13 @@ export function PlaybackPlayer({
     };
     const handleEnded = () => {
       const current = callbacks.current;
+      let naturalEnd = true;
       // A finite stream ending well before the recording end is a failed
       // playback, not a natural end: say so and offer a retry.
       if (Number.isFinite(current.startMs) && Number.isFinite(current.endMs)) {
         const positionMs = current.startMs + video.currentTime * 1_000;
         if (positionMs < current.endMs - 2_000) {
+          naturalEnd = false;
           setEarlyEnded(true);
           reportClientEvent({
             type: 'player.error',
@@ -144,7 +152,7 @@ export function PlaybackPlayer({
           });
         }
       }
-      current.onEnded();
+      current.onEnded(naturalEnd);
     };
     const handleReady = () => {
       sessionReady = true;
@@ -157,13 +165,23 @@ export function PlaybackPlayer({
       if (shouldPlay) void video.play().catch(() => blocked());
       else video.pause();
     };
+    // The MSE response starts with the init segment only; metadata alone can
+    // be present while the requested position is still being downloaded.
+    // Keep the opening overlay until the element has an actual frame.
+    const handleFrame = () => setWaitingForFrame(false);
 
     video.addEventListener('timeupdate', report);
     video.addEventListener('loadedmetadata', handleReady);
+    video.addEventListener('loadeddata', handleFrame);
+    video.addEventListener('canplay', handleFrame);
+    video.addEventListener('playing', handleFrame);
     video.addEventListener('ended', handleEnded);
     return () => {
       video.removeEventListener('timeupdate', report);
       video.removeEventListener('loadedmetadata', handleReady);
+      video.removeEventListener('loadeddata', handleFrame);
+      video.removeEventListener('canplay', handleFrame);
+      video.removeEventListener('playing', handleFrame);
       video.removeEventListener('ended', handleEnded);
     };
   }, [videoRef, session?.stream]);
@@ -209,11 +227,29 @@ export function PlaybackPlayer({
             className="button primary"
             onClick={() => {
               setEarlyEnded(false);
-              if (onRetryPlayback) onRetryPlayback();
-              else player.retry();
+              onRetryPlayback();
             }}
           >
             Retry
+          </button>
+        </div>
+      ) : waitingForFrame && player.state === 'playing' ? (
+        <div className="playback-overlay">
+          <span className="spinner" aria-hidden="true" />
+          <p className="tile-overlay-title">Opening recording…</p>
+          <p className="muted small">
+            {waitingSince !== null ? formatElapsed(waitingSince, elapsedNow) : 'Opening…'}
+          </p>
+          <button
+            type="button"
+            className="button subtle"
+            aria-label="Cancel opening recording"
+            onClick={() => {
+              player.cancel();
+              onCancel?.();
+            }}
+          >
+            Cancel
           </button>
         </div>
       ) : player.state !== 'playing' ? (
@@ -245,7 +281,7 @@ export function PlaybackPlayer({
             <>
               <p className="tile-overlay-title">Playback unavailable</p>
               <p className="muted small">The recording source could not start.</p>
-              <button type="button" className="button primary" onClick={player.retry}>
+              <button type="button" className="button primary" onClick={onRetryPlayback}>
                 Retry
               </button>
             </>

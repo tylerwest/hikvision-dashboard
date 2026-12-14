@@ -133,10 +133,14 @@ function documents(): Record<string, unknown> {
 class StubClient implements SystemClient {
   readonly calls: string[] = [];
 
-  constructor(private readonly docs: Record<string, unknown>) {}
+  constructor(
+    private readonly docs: Record<string, unknown>,
+    private readonly failing: ReadonlySet<string> = new Set(),
+  ) {}
 
   async get<T>(path: string): Promise<T> {
     this.calls.push(path);
+    if (this.failing.has(path)) throw new Error(`failing path: ${path}`);
     if (!(path in this.docs)) throw new Error(`unexpected path: ${path}`);
     return this.docs[path] as T;
   }
@@ -347,8 +351,117 @@ describe('system routes', () => {
     });
 
     expect(response.statusCode).toBe(200);
-    const ids = (response.json() as Array<{ id: string }>).map((warning) => warning.id);
-    expect(ids).toEqual(['ntp', 'clock', 'upnp', 'offline']);
+    expect(response.headers['cache-control']).toBe('private, max-age=10');
+    const body = response.json() as {
+      warnings: Array<{ id: string }>;
+      incomplete: boolean;
+      unavailable: string[];
+    };
+    expect(body.warnings.map((warning) => warning.id)).toEqual(['ntp', 'clock', 'upnp', 'offline']);
+    expect(body.incomplete).toBe(false);
+    expect(body.unavailable).toEqual([]);
+    await app.close();
+  });
+
+  it('reports a partial warnings list as incomplete when one source fails', async () => {
+    // The network probe only fails when both of its reads fail; health and
+    // time keep deriving the warnings they can still see.
+    const client = new StubClient(documents(), new Set([ENDPOINTS.network, ENDPOINTS.upnp]));
+    const built = buildTestApp({
+      client,
+      systemService: new SystemService(client),
+      healthService: new HealthService(client),
+      authenticate: async () => true,
+    });
+    const { app } = built;
+    const { sid } = await login(app);
+    if (!sid) throw new Error('login failed');
+
+    const response = await app.inject({
+      method: 'GET',
+      url: '/api/warnings',
+      cookies: { sid },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.headers['cache-control']).toBe('private, max-age=10');
+    const body = response.json() as {
+      warnings: Array<{ id: string }>;
+      incomplete: boolean;
+      unavailable: string[];
+    };
+    expect(body.incomplete).toBe(true);
+    expect(body.unavailable).toEqual(['network']);
+    expect(body.warnings.map((warning) => warning.id)).toEqual(['ntp', 'clock', 'offline']);
+    await app.close();
+  });
+
+  it('reports incomplete when health itself reports a failed probe', async () => {
+    // HealthService.get() never rejects for one failed device probe: the
+    // storage read fails, so the health document carries
+    // `warnings: ['storage']` and `storage: null` at 200. The route probes
+    // all resolve, so `unavailable` stays empty, but the derived list is
+    // still partial and must not read as complete.
+    const client = new StubClient(documents(), new Set([ENDPOINTS.storage]));
+    const built = buildTestApp({
+      client,
+      systemService: new SystemService(client),
+      healthService: new HealthService(client),
+      authenticate: async () => true,
+    });
+    const { app } = built;
+    const { sid } = await login(app);
+    if (!sid) throw new Error('login failed');
+
+    const response = await app.inject({
+      method: 'GET',
+      url: '/api/warnings',
+      cookies: { sid },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as {
+      warnings: Array<{ id: string }>;
+      incomplete: boolean;
+      unavailable: string[];
+    };
+    expect(body.incomplete).toBe(true);
+    expect(body.unavailable).toEqual([]);
+    expect(body.warnings.map((warning) => warning.id)).toEqual(['ntp', 'clock', 'upnp', 'offline']);
+    await app.close();
+  });
+
+  it('returns 503 when every warnings probe fails', async () => {
+    const client = new StubClient({});
+    const health = new HealthService(client);
+    // The 503 path is a defensive branch: HealthService.get() never rejects
+    // in production (it degrades instead), so force the probe the route calls
+    // to fail alongside the empty system client.
+    health.get = async () => {
+      throw new Error('health unavailable');
+    };
+    const built = buildTestApp({
+      client,
+      systemService: new SystemService(client),
+      healthService: health,
+      authenticate: async () => true,
+    });
+    const { app } = built;
+    const { sid } = await login(app);
+    if (!sid) throw new Error('login failed');
+
+    const response = await app.inject({
+      method: 'GET',
+      url: '/api/warnings',
+      cookies: { sid },
+    });
+
+    expect(response.statusCode).toBe(503);
+    expect(response.headers['cache-control']).toBe('no-store');
+    expect(response.json()).toEqual({
+      error: 'warnings_unavailable',
+      message: 'The dashboard could not read device warnings.',
+    });
     await app.close();
   });
 });

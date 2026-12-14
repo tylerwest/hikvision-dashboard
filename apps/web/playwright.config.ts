@@ -59,6 +59,11 @@ export default defineConfig({
     baseURL: WEB_URL,
     trace: 'retain-on-failure',
     screenshot: 'only-on-failure',
+    // The image registers the PWA service worker; once it controls the page,
+    // page.route() no longer sees its fetches. Block it so the mocked flows
+    // behave the same against dev servers and the shipped container. The PWA
+    // spec opts back in because it exercises the worker itself.
+    serviceWorkers: 'block',
   },
   webServer: externalServer
     ? undefined
@@ -90,8 +95,7 @@ export default defineConfig({
       dependencies: ['setup'],
       use: {
         ...devices['Desktop Chrome'],
-        // go2rtc returns HLS rather than MP4 for user agents lacking "Chrome/";
-        // match desktop Chrome rather than Playwright's default HeadlessChrome UA.
+        // Match desktop Chrome rather than Playwright's default HeadlessChrome UA.
         userAgent: devices['Desktop Chrome'].userAgent.replace('HeadlessChrome/', 'Chrome/'),
         ...sessionUse,
       },

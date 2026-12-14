@@ -2,6 +2,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { DeviceUnreachableError } from '../src/auth/device-auth.js';
 import { readDeviceConfig } from '../src/config-store.js';
 import { buildSetupApp } from '../src/setup-app.js';
 import { ConfigurationService } from '../src/setup/config-service.js';
@@ -79,6 +80,29 @@ describe('first-run setup routes', () => {
     const { app, configPath } = await makeApp({ authenticate: async () => false });
     const response = await app.inject({ method: 'POST', url: '/api/setup', payload: BODY });
     expect(response.statusCode).toBe(401);
+    expect(response.body).not.toContain(BODY.password);
+    expect(await readDeviceConfig(configPath)).toEqual({ status: 'missing' });
+    await app.close();
+  });
+
+  it('returns 502 device_unreachable (not 500) when the device cannot be reached', async () => {
+    const { app, configPath } = await makeApp({
+      authenticate: async () => {
+        throw new DeviceUnreachableError();
+      },
+    });
+    const response = await app.inject({
+      method: 'POST',
+      url: '/api/setup/test',
+      payload: BODY,
+    });
+    expect(response.statusCode).toBe(502);
+    expect(response.json()).toEqual({
+      error: 'device_unreachable',
+      message:
+        'The NVR did not complete the sign-in check. Check that the device is reachable, then try again.',
+    });
+    expect(response.body).not.toContain('config_save_failed');
     expect(response.body).not.toContain(BODY.password);
     expect(await readDeviceConfig(configPath)).toEqual({ status: 'missing' });
     await app.close();

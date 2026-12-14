@@ -9,7 +9,8 @@ import { TransportControls } from '@/components/playback/transport-controls';
 import { Freshness } from '@/components/shell/freshness';
 import { useToast } from '@/components/shell/toast-provider';
 import { usePlaybackController } from '@/hooks/use-playback-controller';
-import { durationLabel } from '@/lib/dates';
+import { usePlaybackSegments } from '@/hooks/use-playback-status';
+import { durationLabel, monthLabel, shiftMonth } from '@/lib/dates';
 import { queryFreshness } from '@/lib/query';
 import { recordingDurationSeconds, recordingLabel } from '@/lib/recordings';
 
@@ -30,6 +31,7 @@ export default function PlaybackPage() {
 
 function PlaybackPageInner() {
   const playback = usePlaybackController();
+  const playbackStatus = usePlaybackSegments(playback.channel, playback.dayRange);
   const { channels, streams, exportJob } = playback;
   const { notify } = useToast();
   const freshness = queryFreshness(playback.days, { pollMs: 5 * 60_000 });
@@ -77,15 +79,59 @@ function PlaybackPageInner() {
 
       <div className="playback-layout">
         <div className="playback-sidebar">
-          <PlaybackCalendar
-            year={playback.year}
-            month={playback.month}
-            recordingDays={playback.days.data?.days ?? []}
-            selectedDay={playback.selectedDay}
-            onSelectDay={playback.handleSelectDay}
-            onChangeMonth={playback.handleChangeMonth}
-            loading={playback.days.isPending || playback.days.isFetching}
-          />
+          {playback.days.isError ? (
+            <section className="panel empty-panel" role="alert">
+              <p className="muted">
+                Could not read the archive for {monthLabel(playback.year, playback.month)}.
+              </p>
+              <button
+                className="button"
+                type="button"
+                onClick={() => void playback.days.refetch()}
+                disabled={playback.days.isFetching}
+              >
+                Try again
+              </button>
+              {!playback.days.data ? (
+                <div className="calendar-nav">
+                  <button
+                    type="button"
+                    className="button subtle calendar-arrow"
+                    aria-label="Previous month"
+                    onClick={() =>
+                      playback.handleChangeMonth(shiftMonth(playback.year, playback.month, -1))
+                    }
+                  >
+                    ‹
+                  </button>
+                  <span className="calendar-month">
+                    {monthLabel(playback.year, playback.month)}
+                  </span>
+                  <button
+                    type="button"
+                    className="button subtle calendar-arrow"
+                    aria-label="Next month"
+                    onClick={() =>
+                      playback.handleChangeMonth(shiftMonth(playback.year, playback.month, 1))
+                    }
+                  >
+                    ›
+                  </button>
+                </div>
+              ) : null}
+            </section>
+          ) : null}
+          {playback.days.isError && !playback.days.data ? null : (
+            <PlaybackCalendar
+              year={playback.year}
+              month={playback.month}
+              recordingDays={playback.days.data?.days ?? []}
+              selectedDay={playback.selectedDay}
+              onSelectDay={playback.handleSelectDay}
+              onChangeMonth={playback.handleChangeMonth}
+              loading={playback.days.isPending || playback.days.isFetching}
+            />
+          )}
 
           <section className="panel playback-recordings" aria-labelledby="recordings-title">
             <div className="panel-heading">
@@ -123,7 +169,19 @@ function PlaybackPageInner() {
                 <span className="spinner small" aria-hidden="true" /> Loading segments…
               </p>
             ) : playback.recordings.isError ? (
-              <p className="muted small">The recording search failed. Try another day.</p>
+              <div className="panel empty-panel" role="alert">
+                <p className="muted">
+                  Could not read the archive for {monthLabel(playback.year, playback.month)}.
+                </p>
+                <button
+                  className="button"
+                  type="button"
+                  onClick={() => void playback.recordings.refetch()}
+                  disabled={playback.recordings.isFetching}
+                >
+                  Try again
+                </button>
+              </div>
             ) : playback.noRecordings ? (
               <p className="muted small">
                 No segments were returned for {playback.selectedDay}.{' '}
@@ -179,6 +237,7 @@ function PlaybackPageInner() {
         <div className="playback-main">
           <section className="panel playback-panel" aria-label="Playback">
             <PlaybackPlayer
+              key={playback.playerAttempt}
               media={streams.data ?? null}
               videoRef={playback.videoRef}
               session={playback.playback.session}
@@ -187,7 +246,7 @@ function PlaybackPageInner() {
               rate={playback.rate}
               recordingEndMs={playback.selectedEndMs || undefined}
               onTime={playback.handleTime}
-              onEnded={() => playback.setPlaying(false)}
+              onEnded={playback.handleEnded}
               onError={(message) => notify(message, 'error')}
               onAutoplayBlocked={() => playback.setPlaying(false)}
               onCancel={playback.handleCancelPlayback}
@@ -224,6 +283,7 @@ function PlaybackPageInner() {
             selectedUri={playback.selected?.playbackUri ?? null}
             onSeek={playback.handleSeek}
             disabled={playback.playerConnecting || playback.playback.busy}
+            status={playbackStatus.data ?? null}
           />
 
           {exportJob.job ? <ExportPanel job={exportJob.job} onReset={exportJob.reset} /> : null}

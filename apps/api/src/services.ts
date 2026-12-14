@@ -15,7 +15,11 @@ import { IsapiSegmentDownloader } from './jobs/download.js';
 import type { FrameExtractor, ExportRunner } from './jobs/ffmpeg.js';
 import { FfmpegExportRunner, FfmpegFrameExtractor } from './jobs/ffmpeg.js';
 import { ExportQueue } from './jobs/export-queue.js';
-import { PlaybackMediaService, type PlaybackMedia } from './jobs/playback-media.js';
+import {
+  PlaybackMediaService,
+  type PlaybackDownloadClient,
+  type PlaybackMedia,
+} from './jobs/playback-media.js';
 import { ThumbnailIndexService, type Thumbnails } from './jobs/thumbnail-index.js';
 import { ThumbnailScheduler } from './jobs/thumbnail-scheduler.js';
 import { ChannelService, type LiveClient } from './lib/channels.js';
@@ -207,13 +211,17 @@ export function createServices(
   // player still holds the device session, so frame activity alone must
   // not free the slot.
   // Late binding: these closures run after construction; constructors must not call them synchronously.
-  const slotBusy = () => (playbackMedia.isBusy?.() ?? false) || snapshotsActive > 0;
+  // A cache playback reads only disk, so background previews may keep using
+  // the device while the operator watches a cached segment.
+  const slotBusy = () =>
+    ((playbackMedia.isBusy?.() ?? false) && playbackMedia.usesDevice?.() !== false) ||
+    snapshotsActive > 0;
   // Device busy for background work (sync part): slot holders plus a
   // running export. Live consumers are probed separately by the scheduler.
   const backgroundBusy = () => slotBusy() || exportQueue.isRunning();
   /** Compat name for `backgroundBusy`; see {@link AppServices.recordedBusy}. */
   const recordedBusy = backgroundBusy;
-  const playbackThumbnails =
+  const playbackThumbnails: Thumbnails =
     options.playbackThumbnails ??
     new ThumbnailIndexService({
       config,
@@ -229,11 +237,13 @@ export function createServices(
       logger: app.log.child({ component: 'thumbnails' }),
       isDeviceBusy: backgroundBusy,
     });
-  const playbackMedia =
+  const playbackMedia: PlaybackMedia =
     options.playbackMedia ??
     new PlaybackMediaService({
       config,
       ffmpegPath: config.FFMPEG_PATH,
+      downloadClient: downloadClient as unknown as PlaybackDownloadClient,
+      segmentCache: playbackThumbnails,
       logger: app.log.child({ component: 'playback-media' }),
       // Resource policy only: a preview pass must not sit in front of the
       // player's stream. Exports are IMKH and do not use the recorded slot,
@@ -322,10 +332,9 @@ export function createServices(
         if (streams?.some((s) => s.consumers > 0)) return true;
         return clientEvents.liveWanted();
       },
-      // Start paused: a fresh container stays quiet at boot instead of
-      // immediately adding preview download load on top of live view. The
-      // operator resumes previews from System → Tasks when they want them.
-      startPaused: true,
+      // Previews run from boot; the operator can pause them from System →
+      // Tasks. Discovery waits for an idle device and a fresh container stays
+      // quiet while live view is wanted.
       retentionDays: () => thumbnailPolicy.retentionDays,
       deviceTime: async () => {
         const document = await health.get();

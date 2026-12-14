@@ -5,6 +5,8 @@ import { expect, test } from '@playwright/test';
  * are served by the dev server too. Registering it explicitly lets this suite
  * prove the shell works offline without changing how the app boots.
  */
+test.use({ serviceWorkers: 'allow' });
+
 test.describe('PWA shell', () => {
   // The branded Chrome/Edge projects run the same Chromium engine. Offline
   // service-worker navigation is only reliable in the default project, so run

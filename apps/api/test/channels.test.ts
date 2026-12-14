@@ -226,6 +226,29 @@ describe('channel and stream routes', () => {
     await app.close();
   });
 
+  it('re-reads the device when ?refresh=1 bypasses the describe cache', async () => {
+    const { app, sid, client } = await authedApp();
+
+    const first = await app.inject({ method: 'GET', url: '/api/channels', cookies: { sid } });
+    expect(first.statusCode).toBe(200);
+    const callsAfterFirst = client.calls.length;
+    expect(callsAfterFirst).toBeGreaterThan(0);
+
+    const cached = await app.inject({ method: 'GET', url: '/api/channels', cookies: { sid } });
+    expect(cached.statusCode).toBe(200);
+    expect(client.calls).toHaveLength(callsAfterFirst);
+
+    const refreshed = await app.inject({
+      method: 'GET',
+      url: '/api/channels?refresh=1',
+      cookies: { sid },
+    });
+    expect(refreshed.statusCode).toBe(200);
+    expect(refreshed.json()).toEqual(first.json());
+    expect(client.calls.length).toBeGreaterThan(callsAfterFirst);
+    await app.close();
+  });
+
   it('exposes the go2rtc public base and the v1.9 endpoint paths', async () => {
     const { app, sid } = await authedApp();
 
@@ -241,7 +264,6 @@ describe('channel and stream routes', () => {
       publicBase: 'http://localhost:1984',
       whepPath: '/api/webrtc',
       msePath: '/api/stream.mp4',
-      hlsPath: '/api/stream.m3u8',
     });
     expect(response.body).not.toContain(config.NVR_USER);
     expect(response.body).not.toContain(config.NVR_PASS);

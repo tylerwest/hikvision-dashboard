@@ -82,6 +82,17 @@ async function writeFrame(child: ReturnType<typeof fakeChild>, marker: number, p
   await new Promise((resolve) => setImmediate(resolve));
 }
 
+/** A valid full-segment body: the IMKH magic prefix plus enough payload. */
+const CACHE_BODY = Buffer.concat([Buffer.from('IMKH'), Buffer.alloc(64, 1)]);
+
+/** Deliver a complete segment body and end the download, as the device does. */
+async function finishDownload(stream: PassThrough, body = CACHE_BODY) {
+  stream.write(body);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  stream.end();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+}
+
 async function readManifestFile(dir: string, segment: ThumbnailSegment) {
   const path = join(dir, String(segment.channel), String(Date.parse(segment.segmentStart)));
   return JSON.parse(await readFile(join(path, 'manifest.json'), 'utf8'));
@@ -136,12 +147,14 @@ describe('ThumbnailIndexService', () => {
     // Download bytes land on ffmpeg stdin.
     const stdinBytes: Buffer[] = [];
     child.stdin.on('data', (chunk: Buffer) => stdinBytes.push(chunk));
-    download.streams[0]?.write(Buffer.from('imkh-bytes'));
+    download.streams[0]?.write(Buffer.from('IMKH-bytes'));
     await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(Buffer.concat(stdinBytes).toString()).toBe('imkh-bytes');
+    expect(Buffer.concat(stdinBytes).toString()).toBe('IMKH-bytes');
 
     await writeFrame(child, 1, 0);
     await writeFrame(child, 2, 250);
+    download.streams[0]?.end();
+    await new Promise((resolve) => setTimeout(resolve, 20));
     child.emit('close', 0);
 
     await expect(running).resolves.toEqual({
@@ -198,7 +211,7 @@ describe('ThumbnailIndexService', () => {
     // apart, keeping the added pacing time near 1.1 s. Each chunk is
     // written only after the previous one lands, so the source stream
     // keeps the chunk boundaries pacing relies on.
-    download.streams[0]?.write(Buffer.alloc(1000, 1));
+    download.streams[0]?.write(Buffer.concat([Buffer.from('IMKH'), Buffer.alloc(996, 1)]));
     await waitForBytes(1000);
     expect(received()).toBe(1000);
 
@@ -210,7 +223,11 @@ describe('ThumbnailIndexService', () => {
     download.streams[0]?.write(Buffer.alloc(100, 3));
     await waitForBytes(1200);
     expect(Buffer.concat(stdinBytes)).toEqual(
-      Buffer.concat([Buffer.alloc(1000, 1), Buffer.alloc(100, 2), Buffer.alloc(100, 3)]),
+      Buffer.concat([
+        Buffer.concat([Buffer.from('IMKH'), Buffer.alloc(996, 1)]),
+        Buffer.alloc(100, 2),
+        Buffer.alloc(100, 3),
+      ]),
     );
     expect(rate).toHaveBeenCalledTimes(1);
 
@@ -321,7 +338,7 @@ describe('ThumbnailIndexService', () => {
     expect(spawnImpl).not.toHaveBeenCalled();
   });
 
-  it('keeps a pass that stopped early partial instead of complete', async () => {
+  it('drops a pass that stopped early without a cached segment', async () => {
     const dir = await tempDir();
     dirs.push(dir);
     const child = fakeChild();
@@ -342,10 +359,17 @@ describe('ThumbnailIndexService', () => {
     child.emit('close', 0);
 
     await expect(running).resolves.toMatchObject({ outcome: 'partial', complete: false });
+    // The partial frame is not retained without the cached segment: previews
+    // and their cache are removed together.
     await expect(service.progress(longSegment)).resolves.toMatchObject({
-      state: 'partial',
+      state: 'missing',
+      frames: [],
       complete: false,
+      cachedBytes: 0,
     });
+    await expect(
+      access(join(dir, '1', String(Date.parse(longSegment.segmentStart)))),
+    ).rejects.toBeTruthy();
   });
 
   it('does not call a resumed pass stalled while it catches up to stored frames', async () => {
@@ -369,6 +393,7 @@ describe('ThumbnailIndexService', () => {
     const first = service.index(longSegment);
     await waitForSpawn(spawnImpl);
     await writeFrame(child, 1, 0);
+    await finishDownload(download.streams[0]!);
     child.emit('close', 0);
     await expect(first).resolves.toMatchObject({ outcome: 'partial', frames: 1 });
 
@@ -382,7 +407,7 @@ describe('ThumbnailIndexService', () => {
     expect(download.postBinary).toHaveBeenCalledTimes(2);
     expect(download.postBinary.mock.calls[1]?.[1]).toContain('starttime=19700603T015329Z');
     nowMs += 60_000;
-    download.streams[1]?.write(Buffer.alloc(4096, 7));
+    download.streams[1]?.write(Buffer.concat([Buffer.from('IMKH'), Buffer.alloc(4096, 7)]));
     await new Promise((resolve) => setTimeout(resolve, 20));
 
     const catchingUp = await service.queue();
@@ -393,6 +418,7 @@ describe('ThumbnailIndexService', () => {
     // Once a new frame lands it is plainly working, not stalled.
     await writeFrame(resumedChild, 2, 250);
     expect((await service.queue()).diagnosis.stalled).toBe(false);
+    await finishDownload(download.streams[1]!);
     resumedChild.emit('close', 0);
     await expect(resumed).resolves.toMatchObject({ outcome: 'partial', frames: 2 });
   });
@@ -424,6 +450,7 @@ describe('ThumbnailIndexService', () => {
         frames: [{ at: SEGMENT.segmentStart, bytes: 10 }],
       }),
     );
+    await writeFile(join(path, 'segment.imkh'), CACHE_BODY);
 
     await expect(service.index(SEGMENT)).resolves.toMatchObject({
       outcome: 'complete',
@@ -433,14 +460,118 @@ describe('ThumbnailIndexService', () => {
     expect(spawnImpl).not.toHaveBeenCalled();
   });
 
+  it('re-indexes a complete manifest whose playback cache is missing', async () => {
+    const dir = await tempDir();
+    dirs.push(dir);
+    const child = fakeChild();
+    const download = fakeDownloadClient();
+    const spawnImpl = vi.fn(() => child) as unknown as typeof spawn;
+    const service = new ThumbnailIndexService({
+      config: TEST_CONFIG,
+      client: download.client,
+      ffmpegPath: 'ffmpeg',
+      dir,
+      spawnImpl,
+    });
+    const path = join(dir, '1', String(Date.parse(SEGMENT.segmentStart)));
+    await mkdir(path, { recursive: true });
+    await writeFile(
+      join(path, 'manifest.json'),
+      JSON.stringify({
+        version: 1,
+        channel: 1,
+        segmentStart: SEGMENT.segmentStart,
+        segmentEnd: SEGMENT.segmentEnd,
+        intervalSeconds: 10,
+        complete: true,
+        bytes: 10,
+        updatedAt: SEGMENT.segmentStart,
+        frames: [{ at: SEGMENT.segmentStart, bytes: 10 }],
+      }),
+    );
+
+    // A complete manifest without its cached segment is reported partial, so
+    // the timeline never treats its previews as a finished, playable segment.
+    await expect(service.progress(SEGMENT)).resolves.toMatchObject({
+      state: 'partial',
+      complete: false,
+      cachedBytes: 0,
+    });
+
+    // A complete manifest without its cached segment is re-downloaded so the
+    // previews and the playback cache are restored together.
+    const running = service.index(SEGMENT);
+    await waitForSpawn(spawnImpl);
+    await writeFrame(child, 2, 250);
+    await finishDownload(download.streams[0]!);
+    child.emit('close', 0);
+
+    await expect(running).resolves.toMatchObject({ outcome: 'complete', frames: 2 });
+    await expect(service.cachedFile(SEGMENT)).resolves.toBeTruthy();
+    await expect(service.progress(SEGMENT)).resolves.toMatchObject({
+      state: 'complete',
+      cachedBytes: CACHE_BODY.length,
+    });
+  });
+
+  it('re-indexes a complete manifest whose cached copy ended short', async () => {
+    const dir = await tempDir();
+    dirs.push(dir);
+    const child = fakeChild();
+    const download = fakeDownloadClient();
+    const spawnImpl = vi.fn(() => child) as unknown as typeof spawn;
+    const service = new ThumbnailIndexService({
+      config: TEST_CONFIG,
+      client: download.client,
+      ffmpegPath: 'ffmpeg',
+      dir,
+      spawnImpl,
+    });
+    const segment: ThumbnailSegment = { ...SEGMENT, size: 1024 };
+    const path = join(dir, '1', String(Date.parse(SEGMENT.segmentStart)));
+    await mkdir(path, { recursive: true });
+    await writeFile(
+      join(path, 'manifest.json'),
+      JSON.stringify({
+        version: 1,
+        channel: 1,
+        segmentStart: SEGMENT.segmentStart,
+        segmentEnd: SEGMENT.segmentEnd,
+        intervalSeconds: 10,
+        complete: true,
+        bytes: 10,
+        updatedAt: SEGMENT.segmentStart,
+        frames: [{ at: SEGMENT.segmentStart, bytes: 10 }],
+      }),
+    );
+    await writeFile(join(path, 'segment.imkh'), Buffer.alloc(100, 1));
+
+    // A short cache is not a cached copy: report it missing so the scheduler
+    // asks for a fresh download.
+    await expect(service.progress(segment)).resolves.toMatchObject({ cachedBytes: 0 });
+
+    const running = service.index(segment);
+    await waitForSpawn(spawnImpl);
+    await writeFrame(child, 2, 250);
+    await finishDownload(
+      download.streams[0]!,
+      Buffer.concat([Buffer.from('IMKH'), Buffer.alloc(1020, 1)]),
+    );
+    child.emit('close', 0);
+
+    await expect(running).resolves.toMatchObject({ outcome: 'complete', complete: true });
+    await expect(service.cachedFile(segment, { expectedBytes: 1024 })).resolves.toBeTruthy();
+  });
+
   it('extends a complete manifest whose end was clipped while recording', async () => {
     const dir = await tempDir();
     dirs.push(dir);
     const child = fakeChild();
+    const download = fakeDownloadClient();
     const spawnImpl = vi.fn(() => child) as unknown as typeof spawn;
     const service = new ThumbnailIndexService({
       config: TEST_CONFIG,
-      client: fakeDownloadClient().client,
+      client: download.client,
       ffmpegPath: 'ffmpeg',
       dir,
       spawnImpl,
@@ -465,13 +596,15 @@ describe('ThumbnailIndexService', () => {
     );
 
     await expect(service.progress(SEGMENT)).resolves.toMatchObject({
-      state: 'complete',
+      state: 'partial',
+      complete: false,
       manifestEnd: clippedEnd,
     });
 
     const running = service.index(SEGMENT);
     await waitForSpawn(spawnImpl);
     await writeFrame(child, 2, 250);
+    await finishDownload(download.streams[0]!);
     child.emit('close', 0);
 
     await expect(running).resolves.toMatchObject({ outcome: 'complete', frames: 2 });
@@ -480,13 +613,87 @@ describe('ThumbnailIndexService', () => {
     await expect(service.progress(SEGMENT)).resolves.toMatchObject({ state: 'complete' });
   });
 
+  it('keeps frames pending until the playback cache is published', async () => {
+    const dir = await tempDir();
+    dirs.push(dir);
+    const child = fakeChild();
+    const download = fakeDownloadClient();
+    const spawnImpl = vi.fn(() => child) as unknown as typeof spawn;
+    const service = new ThumbnailIndexService({
+      config: TEST_CONFIG,
+      client: download.client,
+      ffmpegPath: 'ffmpeg',
+      dir,
+      spawnImpl,
+    });
+    const path = join(dir, '1', String(Date.parse(SEGMENT.segmentStart)));
+
+    const running = service.index(SEGMENT);
+    await waitForSpawn(spawnImpl);
+    await writeFrame(child, 1, 0);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    // While the cache is still downloading, the frame is only a pending
+    // manifest: a scan never sees a readable preview set without its segment.
+    await expect(access(join(path, 'manifest.json'))).rejects.toBeTruthy();
+    await expect(access(join(path, 'manifest.json.tmp'))).resolves.toBeUndefined();
+
+    await finishDownload(download.streams[0]!);
+    child.emit('close', 0);
+    await expect(running).resolves.toMatchObject({ outcome: 'complete' });
+    await expect(access(join(path, 'manifest.json'))).resolves.toBeUndefined();
+    await expect(access(join(path, 'segment.imkh'))).resolves.toBeUndefined();
+  });
+
+  it('keeps a just-finished segment when the post-pass cap runs without a device clock', async () => {
+    const dir = await tempDir();
+    dirs.push(dir);
+    const child = fakeChild();
+    const download = fakeDownloadClient();
+    const spawnImpl = vi.fn(() => child) as unknown as typeof spawn;
+    const service = new ThumbnailIndexService({
+      config: TEST_CONFIG,
+      client: download.client,
+      ffmpegPath: 'ffmpeg',
+      dir,
+      spawnImpl,
+      // A cap far below the segment size: the retention window must protect
+      // the fresh segment even though the pass-end prune has no device clock.
+      cacheBytes: 1,
+      retentionDays: 1,
+    });
+    const endMs = Date.now();
+    const segment: ThumbnailSegment = {
+      channel: 1,
+      segmentStart: new Date(endMs - 20_000).toISOString(),
+      segmentEnd: new Date(endMs).toISOString(),
+    };
+
+    const running = service.index(segment);
+    await waitForSpawn(spawnImpl);
+    await writeFrame(child, 1, 0);
+    await writeFrame(child, 2, 250);
+    await finishDownload(download.streams[0]!);
+    child.emit('close', 0);
+
+    await expect(running).resolves.toMatchObject({ outcome: 'complete', complete: true });
+    await expect(service.progress(segment)).resolves.toMatchObject({
+      state: 'complete',
+      complete: true,
+    });
+    await expect(
+      access(join(dir, '1', String(Date.parse(segment.segmentStart)), 'segment.imkh')),
+    ).resolves.toBeUndefined();
+  });
+
   it('reports the active pass and its progress', async () => {
     const dir = await tempDir();
     dirs.push(dir);
     const child = fakeChild();
+    const download = fakeDownloadClient();
     const service = new ThumbnailIndexService({
       config: TEST_CONFIG,
-      client: fakeDownloadClient().client,
+      client: download.client,
       ffmpegPath: 'ffmpeg',
       dir,
       spawnImpl: vi.fn(() => child) as unknown as typeof spawn,
@@ -509,6 +716,7 @@ describe('ThumbnailIndexService', () => {
     });
     expect(snapshot.deviceBusy).toBe(false);
 
+    await finishDownload(download.streams[0]!);
     child.emit('close', 0);
     await running;
     const after = await service.queue();
@@ -613,6 +821,8 @@ describe('ThumbnailIndexService', () => {
     await new Promise((resolve) => setTimeout(resolve, 50));
     child.stderr.write('Invalid data found when processing input\n');
     await new Promise((resolve) => setImmediate(resolve));
+    download.streams[0]?.end();
+    await new Promise((resolve) => setTimeout(resolve, 20));
     child.emit('close', 1);
 
     await expect(running).resolves.toMatchObject({
@@ -662,6 +872,8 @@ describe('ThumbnailIndexService', () => {
     await writeFrame(child, 1, 0);
     child.stderr.write('[mpeg @ 0000] Error during demuxing\n');
     await new Promise((resolve) => setImmediate(resolve));
+    download.streams[0]?.end();
+    await new Promise((resolve) => setTimeout(resolve, 20));
     child.emit('close', 1);
 
     await expect(running).resolves.toMatchObject({
@@ -746,12 +958,15 @@ describe('ThumbnailIndexService', () => {
       frames: 1,
       complete: false,
     });
+    // A failed download leaves no cache, so its partial frame is removed too.
     await expect(service.progress(longSegment)).resolves.toMatchObject({
-      state: 'partial',
+      state: 'missing',
+      frames: [],
       corrupt: false,
     });
-    const manifest = await readManifestFile(dir, longSegment);
-    expect(manifest.corrupt).toBeUndefined();
+    await expect(
+      access(join(dir, '1', String(Date.parse(longSegment.segmentStart)))),
+    ).rejects.toBeTruthy();
     await expect(service.isCorruptSegment(longSegment)).resolves.toBe(false);
   });
 
@@ -776,6 +991,8 @@ describe('ThumbnailIndexService', () => {
     await new Promise((resolve) => setTimeout(resolve, 50));
     child.stderr.write('Error during demuxing\n');
     await new Promise((resolve) => setImmediate(resolve));
+    download.streams[0]?.end();
+    await new Promise((resolve) => setTimeout(resolve, 20));
     child.emit('close', 1);
 
     await expect(running).resolves.toMatchObject({
@@ -811,6 +1028,8 @@ describe('ThumbnailIndexService', () => {
     await writeFrame(child, 2, 250);
     child.stderr.write('[mpeg @ 0000] Error during demuxing\n');
     await new Promise((resolve) => setImmediate(resolve));
+    download.streams[0]?.end();
+    await new Promise((resolve) => setTimeout(resolve, 20));
     child.emit('close', 0);
 
     await expect(running).resolves.toEqual({
@@ -855,6 +1074,8 @@ describe('ThumbnailIndexService', () => {
     await new Promise((resolve) => setTimeout(resolve, 50));
     child.stderr.write('x'.repeat(25_000));
     await new Promise((resolve) => setImmediate(resolve));
+    download.streams[0]?.end();
+    await new Promise((resolve) => setTimeout(resolve, 20));
     child.emit('close', 1);
 
     await expect(running).resolves.toMatchObject({
@@ -909,6 +1130,8 @@ describe('ThumbnailIndexService', () => {
     await new Promise((resolve) => setTimeout(resolve, 20));
     await writeFrame(child, 1, 0);
     await writeFrame(child, 2, 250);
+    download.streams[0]?.end();
+    await new Promise((resolve) => setTimeout(resolve, 20));
     child.emit('close', 0);
 
     await expect(running).resolves.toEqual({
@@ -973,7 +1196,7 @@ describe('ThumbnailIndexService', () => {
     await service.cancel();
     const restarted = service.index(SEGMENT);
     await waitForSpawn(spawnImpl);
-    laterStreams[0]?.write(Buffer.from('imkh-bytes'));
+    laterStreams[0]?.write(Buffer.from('IMKH-bytes'));
     await writeFrame(child, 1, 0);
     let snapshot = await service.queue();
     for (
@@ -1000,6 +1223,8 @@ describe('ThumbnailIndexService', () => {
     expect(afterLate.lastPass).toBeNull();
 
     await writeFrame(child, 2, 250);
+    laterStreams[0]?.end();
+    await new Promise((resolve) => setTimeout(resolve, 20));
     child.emit('close', 0);
     await expect(restarted).resolves.toEqual({
       outcome: 'complete',
@@ -1015,6 +1240,7 @@ describe('ThumbnailIndexService', () => {
     dirs.push(dir);
     const child = fakeChild();
     const firstStream = new PassThrough();
+    const restartedStream = new PassThrough();
     let resolveFirst!: (response: { stream: PassThrough; contentType: string }) => void;
     const postBinary = vi
       .fn()
@@ -1025,8 +1251,7 @@ describe('ThumbnailIndexService', () => {
           }),
       )
       .mockImplementation(async () => {
-        const stream = new PassThrough();
-        return { stream, contentType: 'video/mpeg' };
+        return { stream: restartedStream, contentType: 'video/mpeg' };
       });
     const client = { postBinary } as unknown as SegmentDownloadClient;
     const spawnImpl = vi.fn(() => child) as unknown as typeof spawn;
@@ -1052,6 +1277,7 @@ describe('ThumbnailIndexService', () => {
     await waitForSpawn(spawnImpl);
     await writeFrame(child, 1, 0);
     await writeFrame(child, 2, 250);
+    await finishDownload(restartedStream);
     child.emit('close', 0);
     await expect(restarted).resolves.toEqual({
       outcome: 'complete',
@@ -1124,6 +1350,7 @@ describe('ThumbnailIndexService', () => {
     await waitForSpawn(spawnImpl, 2);
     await writeFrame(secondChild, 11, 0);
     await writeFrame(secondChild, 12, 250);
+    await finishDownload(download.streams[1]!);
     secondChild.emit('close', 0);
     await expect(restarted).resolves.toEqual({
       outcome: 'complete',
@@ -1286,7 +1513,7 @@ describe('ThumbnailIndexService', () => {
 
     const running = service.index(SEGMENT);
     await waitForSpawn(spawnImpl);
-    download.streams[0]?.write(Buffer.from('imkh-bytes'));
+    download.streams[0]?.write(Buffer.from('IMKH-bytes'));
     await writeFrame(child, 1, 0);
     await writeFrame(child, 2, 250);
 
@@ -1360,6 +1587,7 @@ describe('ThumbnailIndexService', () => {
       const path = join(dir, '1', String(Date.parse(segmentStart)));
       await mkdir(path, { recursive: true });
       await writeFile(join(path, 'manifest.json'), JSON.stringify(manifest(segmentStart, bytes)));
+      await writeFile(join(path, 'segment.imkh'), Buffer.alloc(10));
     };
     await write('1970-06-03T01:00:00Z', 40);
     await write('1970-06-03T02:00:00Z', 40);
@@ -1369,7 +1597,7 @@ describe('ThumbnailIndexService', () => {
       client: fakeDownloadClient().client,
       ffmpegPath: 'ffmpeg',
       dir,
-      cacheBytes: 50,
+      cacheBytes: 60,
     });
     await service.prune();
 
@@ -1379,6 +1607,52 @@ describe('ThumbnailIndexService', () => {
     await expect(
       service.progress({ ...SEGMENT, segmentStart: '1970-06-03T02:00:00Z' }),
     ).resolves.toMatchObject({ state: 'complete' });
+  });
+
+  it('evicts the oldest whole segment to the byte cap, keeping previews with cache', async () => {
+    const dir = await tempDir();
+    dirs.push(dir);
+    const write = async (segmentStart: string) => {
+      const path = join(dir, '1', String(Date.parse(segmentStart)));
+      await mkdir(path, { recursive: true });
+      await writeFile(
+        join(path, 'manifest.json'),
+        JSON.stringify({
+          version: 1,
+          channel: 1,
+          segmentStart,
+          segmentEnd: segmentStart,
+          intervalSeconds: 10,
+          complete: true,
+          bytes: 10,
+          updatedAt: segmentStart,
+          frames: [],
+        }),
+      );
+      await writeFile(join(path, 'segment.imkh'), Buffer.alloc(100));
+      return path;
+    };
+    const older = await write('1970-06-03T01:00:00Z');
+    const newer = await write('1970-06-03T02:00:00Z');
+
+    const service = new ThumbnailIndexService({
+      config: TEST_CONFIG,
+      client: fakeDownloadClient().client,
+      ffmpegPath: 'ffmpeg',
+      dir,
+      cacheBytes: 150,
+    });
+    await service.prune();
+
+    // The cap evicts a whole segment, never just its playback cache: an
+    // evicted segment has neither previews nor a cached copy left behind.
+    await expect(access(older)).rejects.toBeTruthy();
+    await expect(access(join(newer, 'segment.imkh'))).resolves.toBeUndefined();
+    await expect(access(join(newer, 'manifest.json'))).resolves.toBeUndefined();
+    await expect(
+      service.cachedFile({ channel: 1, segmentStart: '1970-06-03T02:00:00Z' }),
+    ).resolves.toBeTruthy();
+    await expect(service.stats()).resolves.toMatchObject({ segments: 1, cachedBytes: 100 });
   });
 
   it('drops previews older than the retention window on the device clock', async () => {
@@ -1401,6 +1675,7 @@ describe('ThumbnailIndexService', () => {
           frames: [],
         }),
       );
+      await writeFile(join(path, 'segment.imkh'), Buffer.alloc(10));
     };
     await write('2026-11-01T10:00:00Z', '2026-11-01T11:00:00Z');
     await write('2026-12-09T10:00:00Z', '2026-12-09T11:00:00Z');
@@ -1423,6 +1698,49 @@ describe('ThumbnailIndexService', () => {
     ).resolves.toMatchObject({ state: 'complete' });
   });
 
+  it('never evicts a segment inside the retention window to satisfy the byte cap', async () => {
+    const dir = await tempDir();
+    dirs.push(dir);
+    const write = async (segmentStart: string, bytes: number) => {
+      const path = join(dir, '1', String(Date.parse(segmentStart)));
+      await mkdir(path, { recursive: true });
+      await writeFile(
+        join(path, 'manifest.json'),
+        JSON.stringify({
+          version: 1,
+          channel: 1,
+          segmentStart,
+          segmentEnd: segmentStart,
+          intervalSeconds: 10,
+          complete: true,
+          bytes,
+          updatedAt: segmentStart,
+          frames: [],
+        }),
+      );
+      await writeFile(join(path, 'segment.imkh'), Buffer.alloc(bytes));
+      return path;
+    };
+    // Two segments inside a one-day window on a trusted device clock; together
+    // they are far larger than the configured 1-byte cap.
+    const first = await write('2026-12-09T08:00:00Z', 100);
+    const second = await write('2026-12-09T09:00:00Z', 100);
+
+    const service = new ThumbnailIndexService({
+      config: TEST_CONFIG,
+      client: fakeDownloadClient().client,
+      ffmpegPath: 'ffmpeg',
+      dir,
+      cacheBytes: 1,
+      retentionDays: 1,
+    });
+    await service.prune(Date.parse('2026-12-09T12:00:00Z'));
+
+    await expect(access(join(first, 'segment.imkh'))).resolves.toBeUndefined();
+    await expect(access(join(second, 'segment.imkh'))).resolves.toBeUndefined();
+    await expect(service.stats()).resolves.toMatchObject({ segments: 2, cachedBytes: 200 });
+  });
+
   it('keeps previews when the device clock is implausible', async () => {
     const dir = await tempDir();
     dirs.push(dir);
@@ -1443,6 +1761,7 @@ describe('ThumbnailIndexService', () => {
         frames: [],
       }),
     );
+    await writeFile(join(path, 'segment.imkh'), Buffer.alloc(10));
 
     const service = new ThumbnailIndexService({
       config: TEST_CONFIG,
@@ -1492,7 +1811,144 @@ describe('ThumbnailIndexService', () => {
 
     await expect(access(join(kept, 'manifest.json'))).resolves.toBeUndefined();
     await expect(access(residue)).rejects.toBeTruthy();
-    await expect(service.stats()).resolves.toEqual({ segments: 1, bytes: 10 });
+    await expect(service.stats()).resolves.toEqual({ segments: 1, bytes: 10, cachedBytes: 0 });
+  });
+
+  it('caches the full segment download and reports it in coverage', async () => {
+    const dir = await tempDir();
+    dirs.push(dir);
+    const child = fakeChild();
+    const download = fakeDownloadClient();
+    const spawnImpl = vi.fn(() => child) as unknown as typeof spawn;
+    const service = new ThumbnailIndexService({
+      config: TEST_CONFIG,
+      client: download.client,
+      ffmpegPath: 'ffmpeg',
+      dir,
+      spawnImpl,
+    });
+    const segment: ThumbnailSegment = { ...SEGMENT, size: 70 };
+
+    const running = service.index(segment);
+    await waitForSpawn(spawnImpl);
+    const body = Buffer.concat([Buffer.from('IMKH'), Buffer.alloc(66, 7)]);
+    download.streams[0]!.write(body);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await writeFrame(child, 1, 0);
+    download.streams[0]!.end();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    child.emit('close', 0);
+    await expect(running).resolves.toMatchObject({ outcome: 'complete', complete: true });
+
+    const cached = await service.cachedFile({
+      channel: segment.channel,
+      segmentStart: segment.segmentStart,
+    });
+    expect(cached).toBeTruthy();
+    expect(await readFile(cached!)).toEqual(body);
+    await expect(service.stats()).resolves.toEqual({
+      segments: 1,
+      bytes: expect.any(Number),
+      cachedBytes: body.length,
+    });
+
+    const coverage = await service.coverage(
+      segment.channel,
+      Date.parse(segment.segmentStart) - 1,
+      Date.parse(segment.segmentStart) + 1,
+    );
+    expect(coverage.active).toBeNull();
+    expect(coverage.segments).toHaveLength(1);
+    expect(coverage.segments[0]).toMatchObject({
+      segmentStart: segment.segmentStart,
+      state: 'complete',
+      cachedBytes: body.length,
+      thumbnailStart: '1970-06-03T01:53:29Z',
+      thumbnailEnd: '1970-06-03T01:53:29Z',
+    });
+
+    // The cache shares the preview lifetime: pruning the segment drops both.
+    await service.prune(Date.parse('1970-06-10T00:00:00Z'));
+    await expect(
+      service.cachedFile({ channel: segment.channel, segmentStart: segment.segmentStart }),
+    ).resolves.toBeNull();
+  });
+
+  it('rejects a cached file shorter than the device-reported segment size', async () => {
+    const dir = await tempDir();
+    dirs.push(dir);
+    const service = new ThumbnailIndexService({
+      config: TEST_CONFIG,
+      client: fakeDownloadClient().client,
+      ffmpegPath: 'ffmpeg',
+      dir,
+    });
+    const segment = { channel: 1, segmentStart: '1970-06-03T02:00:00Z' };
+    const cachePath = join(dir, '1', String(Date.parse(segment.segmentStart)), 'segment.imkh');
+    await mkdir(join(dir, '1', String(Date.parse(segment.segmentStart))), { recursive: true });
+    await writeFile(cachePath, Buffer.alloc(10, 1));
+
+    await expect(service.cachedFile(segment, { expectedBytes: 1024 })).resolves.toBeNull();
+    await expect(access(cachePath)).rejects.toBeTruthy();
+  });
+
+  it('does not publish a clean download that ended short of the segment size', async () => {
+    const dir = await tempDir();
+    dirs.push(dir);
+    const child = fakeChild();
+    const download = fakeDownloadClient();
+    const spawnImpl = vi.fn(() => child) as unknown as typeof spawn;
+    const service = new ThumbnailIndexService({
+      config: TEST_CONFIG,
+      client: download.client,
+      ffmpegPath: 'ffmpeg',
+      dir,
+      spawnImpl,
+    });
+    const segment: ThumbnailSegment = { ...SEGMENT, size: 1024 };
+
+    const running = service.index(segment);
+    await waitForSpawn(spawnImpl);
+    download.streams[0]!.write(Buffer.concat([Buffer.from('IMKH'), Buffer.alloc(60, 1)]));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await writeFrame(child, 1, 0);
+    download.streams[0]!.end();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    child.emit('close', 0);
+    // No cache means the pass is not complete, so the scheduler retries it
+    // instead of leaving previews without their cached segment.
+    await expect(running).resolves.toMatchObject({ outcome: 'partial', complete: false });
+
+    await expect(service.cachedFile(segment)).resolves.toBeNull();
+    await expect(service.stats()).resolves.toMatchObject({ cachedBytes: 0 });
+    await expect(service.progress(segment)).resolves.toMatchObject({ complete: false });
+  });
+
+  it('does not publish a partial download as a playback cache', async () => {
+    const dir = await tempDir();
+    dirs.push(dir);
+    const child = fakeChild();
+    const download = fakeDownloadClient();
+    const spawnImpl = vi.fn(() => child) as unknown as typeof spawn;
+    const service = new ThumbnailIndexService({
+      config: TEST_CONFIG,
+      client: download.client,
+      ffmpegPath: 'ffmpeg',
+      dir,
+      spawnImpl,
+    });
+
+    const running = service.index(SEGMENT);
+    await waitForSpawn(spawnImpl);
+    download.streams[0]!.write(Buffer.concat([Buffer.from('IMKH'), Buffer.alloc(60, 1)]));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    child.emit('close', 0);
+    await service.cancel();
+    await running;
+
+    await expect(
+      service.cachedFile({ channel: SEGMENT.channel, segmentStart: SEGMENT.segmentStart }),
+    ).resolves.toBeNull();
   });
 });
 
@@ -1510,6 +1966,7 @@ describe('thumbnail routes', () => {
         frames: [],
         complete: false,
         corrupt: false,
+        cachedBytes: 0,
         manifestEnd: null,
       })),
       isCorruptSegment: vi.fn(async () => false),
@@ -1524,7 +1981,7 @@ describe('thumbnail routes', () => {
       cancel: vi.fn(),
       prune: vi.fn(async () => undefined),
       reconcile: vi.fn(async () => undefined),
-      stats: vi.fn(async () => ({ segments: 0, bytes: 0 })),
+      stats: vi.fn(async () => ({ segments: 0, bytes: 0, cachedBytes: 0 })),
       ...overrides,
     };
   }

@@ -163,7 +163,7 @@ export function buildApp(config: AppConfig, options: BuildAppOptions = {}): Buil
     thumbnails: playbackThumbnails,
     isRecordedSlotBusy: recordedBusy,
   });
-  registerPlaybackRoutes(app, playback, playbackMedia);
+  registerPlaybackRoutes(app, playback, playbackMedia, playbackThumbnails);
   registerScheduledTaskRoutes(app, thumbnailScheduler);
   registerExportRoutes(app, exportQueue);
   registerAuditRoutes(app, audit);

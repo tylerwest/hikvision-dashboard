@@ -128,6 +128,16 @@ export interface SystemWarning {
   href: string;
 }
 
+/** Probes the warnings route depends on, in stable reporting order. */
+export type WarningSource = 'health' | 'network' | 'time';
+
+/** Mirrors the `GET /api/warnings` success body. */
+export interface WarningsResponse {
+  warnings: SystemWarning[];
+  incomplete: boolean;
+  unavailable: WarningSource[];
+}
+
 export function formatStorage(megabytes: number | null | undefined): string {
   if (megabytes === null || megabytes === undefined) return 'Unknown';
   if (!Number.isFinite(megabytes) || megabytes <= 0) return '0 MB';

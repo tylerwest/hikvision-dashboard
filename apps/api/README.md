@@ -75,13 +75,12 @@ a test-only tool. It is needed for:
   MP4 with `-c copy`, retrying once with `libx264`/AAC when the device
   profile cannot be stream-copied, and parse `-progress` output for job
   status. Exports never open a recorded RTSP stream.
-- **Browser playback bridge** (`jobs/playback-media.ts`): remux the recorded
-  RTSP stream to fragmented MP4 for MSE. The device seeks to the requested
-  `starttime` itself (see “Playback sources”).
+- **Browser playback bridge** (`jobs/playback-media.ts`): download the segment
+  over `ContentMgmt/download` (`IMKH`) and remux it to fragmented MP4 for MSE.
 - **Playback snapshots** (`FfmpegFrameExtractor`): decode one frame from the
   recorded RTSP stream at the requested time and pipe it out as MJPEG/JPEG.
-  A snapshot contends with playback for the recorded RTSP slot and fails
-  fast while playback holds it; a running export does not block it.
+  Browser playback never opens that slot, so a snapshot does not queue behind
+  playback; a running export does not block it.
 - **Timeline previews** (`jobs/thumbnail-index.ts`): download the segment
   over `ContentMgmt/download` (`IMKH`) and decode one I-frame per 10 s from
   the download while a background pass runs. Passes never use the recorded
@@ -103,10 +102,15 @@ operator setting under **System → Configuration → Timeline previews** (defau
 `1` day, range `1`–`30`), saved to `/data/config.json` and applied without a
 restart: the scheduler deletes older previews on the device clock and stops
 discovering beyond that window.
-`THUMBNAIL_CACHE_BYTES` (default 512 MB, `0` disables pruning) is a secondary
-byte cap; the oldest segment is evicted first, and crash residue without a
-manifest is removed at start-up. The root image bakes
-`THUMBNAIL_DIR=/data/thumbnails`.
+`THUMBNAIL_CACHE_BYTES` (default 4 GiB, `0` disables the cap) is a safety bound
+for the preview directory. The retention window is the primary bound: with a
+trusted device clock the cap never evicts a segment inside the window, so it
+cannot shorten it. The oldest whole segment directory is evicted first when the
+cap does apply (segments outside the window, or an untrusted clock), so previews
+and their cached playback file are always removed together; crash residue without
+a manifest is removed at start-up. A cached segment is roughly 1 GiB per 40
+minutes per channel, so size `/data` for the window (tens of GiB per day per
+channel). The root image bakes `THUMBNAIL_DIR=/data/thumbnails`.
 
 `EXPORT_DIR` (default `./.data/exports`) holds temporary `.imkh` files and
 completed MP4s. The root image bakes `EXPORT_DIR=/data/exports`; do not pass the
@@ -237,10 +241,10 @@ both. The web app rewrites `/api/*` to the API (`API_ORIGIN`, default
 | `GET /api/system/users`               | session                       | Device user list.                                                        |
 | `GET /api/system/logs`                | session                       | Paged device log filtered by major/minor type and time range.            |
 | `GET /api/system/logs/export`         | session                       | The same filter as a CSV download, capped at 1,000 entries.              |
-| `GET /api/warnings`                   | session                       | Derived NTP, clock, storage, UPnP, media, offline warnings.              |
+| `GET /api/warnings`                   | session                       | Derived warnings; 503 `warnings_unavailable` when unreadable.            |
 | `GET                                  | POST /api/system/diagnostics` | session                                                                  | Troubleshooting bundle; POST body `{deviceLogs:true}` adds device logs. |
 | `POST /api/client-events`             | session+CSRF                  | Browser player/page events, scrubbed and rate-limited.                   |
-| `GET /api/streams`                    | session                       | Public go2rtc base URL and WHEP/MSE/HLS paths.                           |
+| `GET /api/streams`                    | session                       | Public go2rtc base URL and WHEP/MSE paths.                               |
 | `GET /api/channels/:id/snapshot`      | session                       | Proxied ISAPI JPEG snapshot.                                             |
 | `GET /api/recordings/days`            | session                       | Recording days for a channel/month (`dailyDistribution`).                |
 | `GET /api/recordings`                 | session                       | Recording search with pagination and ±1 day clock window.                |
@@ -248,7 +252,7 @@ both. The web app rewrites `/api/*` to the API (`API_ORIGIN`, default
 | `GET /api/recordings/thumbnail`       | session                       | Cached preview JPEG at a time, with `X-Thumbnail-Time`.                  |
 | `GET /api/scheduled-tasks`            | session                       | Background preview task, queue, and storage summary.                     |
 | `POST /api/playback`                  | session+CSRF                  | Open a recorded-playback session.                                        |
-| `GET /api/playback/:stream/media`     | session                       | Fragmented MP4 for MSE, remuxed from recorded RTSP.                      |
+| `GET /api/playback/:stream/media`     | session                       | Fragmented MP4 for MSE, remuxed from the `IMKH` download.                |
 | `DELETE /api/playback/:stream`        | session+CSRF                  | Remove a playback source.                                                |
 | `POST /api/exports`                   | session+CSRF                  | Queue an MP4 export job.                                                 |
 | `GET /api/exports`                    | session                       | List export jobs.                                                        |
@@ -347,8 +351,8 @@ connection because this firmware binds a Digest nonce to the connection that
 received it, so "parallel" fan-out is bounded but sequential. Export and
 thumbnail downloads use a second `IsapiClient` with a two-socket pool, so
 they do not queue behind health/searches on the serialized connection. A
-playing segment does not block an export download, but a playback snapshot
-contends with playback for the recorded RTSP slot and fails fast.
+playing segment does not block an export download or a playback snapshot:
+browser playback uses the download path, not the recorded RTSP slot.
 HTTP 200 is returned with `degraded: true` and `device: null` when the NVR is
 unreachable. Individual endpoint failures become entries in `warnings`; they do
 not fail the request. `clock.ok` is false when `|skewSeconds| > 120`;
@@ -359,7 +363,7 @@ the work mode is not the confirmed rolling `quota` mode.
 
 - `GET /api/channels` maps online proxy channels to `chN_main` / `chN_sub`,
   returns all channels, and caches metadata for 10 s.
-- `GET /api/streams` returns the public media base and WHEP/MSE/HLS paths;
+- `GET /api/streams` returns the public media base and WHEP/MSE paths;
   credentials stay server-side.
 - `GET /api/channels/:id/snapshot` proxies the device picture endpoint with a
   private 2 s cache and returns 404 for unknown or offline channels.
@@ -427,7 +431,17 @@ The live view routes are verified against the reference NVR.
   `test/log-routes.test.ts`.
 - `GET /api/warnings` is a pure projection of health plus system reads. It emits
   missing NTP server, clock skew, rolling-storage, UPnP, media-plane, and
-  offline-channel warnings, each with a `href` the UI can link to.
+  offline-channel warnings, each with a `href` the UI can link to. A successful
+  read returns 200 `{warnings, incomplete, unavailable}` with
+  `Cache-Control: private, max-age=10`: `unavailable` names the route-level
+  failed probes in the fixed source order `health`, `network`, `time`, and
+  `incomplete` is true when any route probe failed **or** the fulfilled health
+  document itself reports failed device probes (`health.warnings` non-empty —
+  a single failed probe degrades the health read at 200 instead of rejecting,
+  so `incomplete` can be true with `unavailable: []`), so a partial list is
+  never presented as complete. When all three probes fail it returns 503
+  `{error: 'warnings_unavailable', message: 'The dashboard could not read device warnings.'}`
+  with `Cache-Control: no-store`.
 - The read-only routes are `GET`; the audited writes are described below.
 
 The reference firmware reports `workMode=quota` and `freeSpace=0` with a valid
@@ -543,7 +557,7 @@ Health carries no capability flags; snapshots are always available.
   `{ channel, start, end, segmentStart?, playbackUri? }`, opens
   `pb_<channel>_<startEpoch>` for the bridge, and returns only the stream name
   and window. It does not touch go2rtc or the device; the media route opens the
-  RTSP session when the browser starts playing. `segmentStart` is the start
+  download when the browser starts playing. `segmentStart` is the start
   of the recording containing `start`; the API rejects a value after `start`,
   outside the recording, or more than a day earlier.
 - Old playback sessions for the same channel are dropped before a seek.
@@ -551,27 +565,26 @@ Health carries no capability flags; snapshots are always available.
   a build that registered `pb_*` go2rtc sources leaves those names in
   `/data/go2rtc.yaml` forever; they are lazy and have no consumers, so they
   are harmless — delete them by hand if they bother you.)
-- **Recorded RTSP works — without `name`/`size`.** The search URI's
-  `name`+`size` pair makes the device answer `401` at `OPTIONS`; dropping
-  both (keeping path and times) streams normally. The API therefore builds
-  RTSP playback URLs without them and keeps them only for downloads.
 - The browser plays `GET /api/playback/:stream/media`, not a go2rtc output.
-  That route remuxes the recorded RTSP stream to fragmented MP4, one
-  session at a time. The device allows a single recorded RTSP stream at a
-  time (device-global): playback and playback snapshots share that slot,
-  while live streams are unaffected. `IMKH` downloads (exports and
-  thumbnail passes) do not use the slot.
-- **Seeking** is the device's own `starttime`: the bridge asks for the exact
-  requested start, so no segment download or offset trimming is needed.
-  Stream copy starts on the first keyframe at or after the requested time.
-  The ±10 s controls (and other seeks landing inside the already-buffered
-  MSE range) seek locally in the browser instead of restarting the device
-  session.
+  When the segment is cached by a preview pass, that route remuxes the local
+  `segment.imkh` and never contacts the device; otherwise it downloads the
+  segment with `POST /ISAPI/ContentMgmt/download` (keeping the search URI's
+  `name`/`size` pair) and remuxes the `IMKH` stream to fragmented MP4, one
+  session at a time. The recorded RTSP `tracks` playback engine is not used:
+  repeated opens wedge the firmware and the NVR watchdog reboots it. Live
+  streams are unaffected, and the single recorded RTSP slot is only used by
+  snapshots.
+- **Seeking a device segment** pipes the download from the segment head and
+  lets ffmpeg discard to the requested offset, so it costs about `offset / 40`
+  (a mid-segment 20 min jump takes ~30 s at the device's ~18 MB/s egress).
+  **Seeking a cached segment** seeks the local file before ffmpeg reads it, so
+  any offset opens in roughly the same time (~0.3 s measured at the start,
+  middle, and 97% of a 38 min segment). Positions inside the already-buffered
+  MSE range seek locally in the browser instead.
 - `GET /api/recordings/snapshot?channel=&at=&end=&playbackUri=` extracts a JPEG
   with ffmpeg from the recorded RTSP stream at `at`; `playbackUri` contributes
-  only the track path. The snapshot contends with playback for the recorded
-  slot and fails fast (`502`) while playback holds it; a running export does
-  not block it.
+  only the track path. Playback does not hold that slot, so a snapshot runs
+  during playback; a running export does not block it either.
 - **Timeline previews** are built by a background scheduler
   (`jobs/thumbnail-scheduler.ts`), not by a hover or playback request. Every
   `THUMBNAIL_POLL_SECONDS` it searches the last configured retention days for
@@ -603,9 +616,8 @@ Health carries no capability flags; snapshots are always available.
   snapshot, export, or live consumers), retention, and stored bytes for the
   System → Tasks page. `POST /api/scheduled-tasks/pause` and `/resume` control
   it from that page. Both only read or change in-memory scheduler state. The
-  scheduler starts **paused** on every container start (device-stability
-  experiment: a fresh container must not add preview download load on top of
-  live view); resume it from the Tasks page when previews are wanted.
+  scheduler starts with the container and runs discovery once the device is
+  idle for background work; it can be paused from the Tasks page.
 
 ### Export jobs
 
@@ -636,9 +648,9 @@ Health carries no capability flags; snapshots are always available.
   finished `.mp4`/`.imkh` files by mtime. `onClose` cancels ffmpeg.
 
 A live 38-minute export produced a 1.02 GB MP4 that `ffprobe` reads as H.264
-2560×1440. Browser playback and snapshots use the same recorded RTSP source;
-a live Chromium run verified playing the current archive, seeking, changing
-rates, frame-stepping, downloading a snapshot, and exporting an MP4 that
+2560×1440. Browser playback remuxes the same `IMKH` download; a live Chromium
+run verified playing the current archive, seeking, changing rates,
+frame-stepping, downloading a snapshot, and exporting an MP4 that
 `ffprobe` read as H.264 2560×1440, 238.016 s. Frame step is one second
 (~25 frames) because device `starttime` values have second precision.
 

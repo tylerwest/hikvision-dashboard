@@ -27,7 +27,7 @@
 
   <!-- The browser must reach go2rtc directly: live video is browser-direct. -->
   <Config Name="Web UI" Target="3001" Default="3001" Mode="tcp" Description="Dashboard (HTTP)." Type="Port" Display="always" Required="true" Mask="false"/>
-  <Config Name="Media signalling" Target="1984" Default="1984" Mode="tcp" Description="go2rtc HTTP API, WHEP/MSE/HLS. Keep this on the trusted LAN; do not expose it to the internet." Type="Port" Display="always" Required="true" Mask="false"/>
+  <Config Name="Media signalling" Target="1984" Default="1984" Mode="tcp" Description="go2rtc HTTP API and WHEP signalling. Keep this on the trusted LAN; do not expose it to the internet." Type="Port" Display="always" Required="true" Mask="false"/>
   <Config Name="WebRTC TCP" Target="8555" Default="8555" Mode="tcp" Description="WebRTC media over TCP." Type="Port" Display="always" Required="true" Mask="false"/>
   <Config Name="WebRTC UDP" Target="8555" Default="8555" Mode="udp" Description="WebRTC media over UDP (preferred)." Type="Port" Display="always" Required="true" Mask="false"/>
 

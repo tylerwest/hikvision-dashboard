@@ -5,7 +5,6 @@ export interface StreamsDocument {
   publicBase: string;
   whepPath: string;
   msePath: string;
-  hlsPath: string;
 }
 
 function headerValue(value: string | string[] | undefined): string | undefined {
@@ -38,12 +37,12 @@ function publicGo2rtcBase(request: FastifyRequest, config: AppConfig): string {
 export function registerStreamRoutes(app: FastifyInstance, config: AppConfig): void {
   app.get('/api/streams', async (request, reply) => {
     const body: StreamsDocument = {
-      // The browser connects to go2rtc directly. Deployments may put a reverse
-      // proxy in front of it and set GO2RTC_PUBLIC_URL to that same origin.
+      // The browser connects to go2rtc directly over WebRTC (WHEP).
+      // Deployments may put a reverse proxy in front of it and set
+      // GO2RTC_PUBLIC_URL to that same origin.
       publicBase: publicGo2rtcBase(request, config),
       whepPath: '/api/webrtc',
       msePath: '/api/stream.mp4',
-      hlsPath: '/api/stream.m3u8',
     };
     reply.header('Cache-Control', 'private, max-age=60');
     return reply.send(body);

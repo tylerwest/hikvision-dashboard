@@ -41,6 +41,8 @@ export interface ScheduledTasksDocument {
   held: boolean;
   retentionDays: number;
   storageBytes: number;
+  /** Bytes of cached full segments under the preview directory. */
+  cachedBytes: number;
   intervalSeconds: number;
   updatedAt: string;
 }
@@ -86,13 +88,6 @@ export interface ThumbnailSchedulerOptions {
   pollMs?: number;
   retentionDays?: number | (() => number);
   finalizeGraceMs?: number;
-  /**
-   * Start in the operator-paused state: no discovery or passes until
-   * `resume()`. The shipped wiring sets this so a fresh container stays
-   * quiet at boot instead of adding preview download load on top of live
-   * view.
-   */
-  startPaused?: boolean;
 }
 
 /**
@@ -152,7 +147,6 @@ export class ThumbnailScheduler {
     const retention = options.retentionDays ?? options.config.THUMBNAIL_RETENTION_DAYS;
     this.retentionDaysOf = typeof retention === 'function' ? retention : () => retention;
     this.finalizeGraceMs = options.finalizeGraceMs ?? FINALIZE_GRACE_MS;
-    this.held = options.startPaused ?? false;
   }
 
   /** Start the discovery loop; the first tick runs shortly after boot. */
@@ -263,6 +257,7 @@ export class ThumbnailScheduler {
       held: this.held,
       retentionDays: this.retentionDaysOf(),
       storageBytes: stats.bytes,
+      cachedBytes: stats.cachedBytes,
       intervalSeconds: base.intervalSeconds,
       updatedAt: new Date(this.now()).toISOString(),
     };
@@ -418,6 +413,7 @@ export class ThumbnailScheduler {
           segmentStart: item.start,
           segmentEnd: item.end,
           playbackUri: item.playbackUri,
+          ...(item.size !== null && item.size !== undefined ? { size: item.size } : {}),
         };
         try {
           const progress = await this.thumbnails.progress(segment);
@@ -426,9 +422,12 @@ export class ThumbnailScheduler {
           if (progress.corrupt || progress.state === 'corrupt') continue;
           // A manifest built while the device was still recording covers a
           // clipped end; treat it as unfinished so it is extended to the real
-          // end instead of leaving the newest minutes without previews.
+          // end instead of leaving the newest minutes without previews. Even a
+          // manifest that covers the end is unfinished without its playback
+          // cache: previews without a cached copy are backfilled by re-indexing.
           const coversEnd =
             progress.complete &&
+            progress.cachedBytes > 0 &&
             progress.manifestEnd !== null &&
             Date.parse(progress.manifestEnd) === Date.parse(segment.segmentEnd);
           if (coversEnd) continue;

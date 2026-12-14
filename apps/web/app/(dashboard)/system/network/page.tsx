@@ -33,9 +33,10 @@ export default function SystemNetworkPage() {
       </div>
 
       <WarningBanner
-        warnings={warnings.data}
+        data={warnings.data}
         pending={warnings.isPending}
         error={warnings.isError}
+        onRetry={() => void warnings.refetch()}
       />
 
       <Freshness freshness={freshness} />

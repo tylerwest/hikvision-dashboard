@@ -30,7 +30,6 @@ const STREAMS_DOC = {
   publicBase: WEB_URL,
   whepPath: '/media/webrtc',
   msePath: '/media/stream.mp4',
-  hlsPath: '/media/stream.m3u8',
 };
 
 const SEGMENT = {
@@ -51,6 +50,14 @@ const SECOND_SEGMENT = {
   end: '1970-05-11T22:30:00Z',
   playbackUri:
     'rtsp://192.0.2.10/Streaming/tracks/101/?starttime=19700511T220000Z&endtime=19700511T223000Z&name=2&size=3',
+};
+
+const FOLLOWING_SEGMENT = {
+  ...SEGMENT,
+  start: '1970-05-11T22:30:00Z',
+  end: '1970-05-11T23:00:00Z',
+  playbackUri:
+    'rtsp://192.0.2.10/Streaming/tracks/101/?starttime=19700511T223000Z&endtime=19700511T230000Z&name=9&size=10',
 };
 
 const FORWARD_SEGMENT = {
@@ -179,6 +186,8 @@ async function installMockEnvironment(
     webrtcGate?: () => Promise<void>;
     mediaFailure?: boolean;
     mediaGate?: () => Promise<void>;
+    /** Echo the requested start/end back so the session matches the segment. */
+    echoSession?: boolean;
   } = {},
 ) {
   const playbackRequests: string[] = [];
@@ -191,6 +200,7 @@ async function installMockEnvironment(
   // Interleaved stop/export markers so a test can assert their order.
   const downloadEvents: string[] = [];
   let mediaAttempts = 0;
+  const mediaPaths: string[] = [];
   let exportPolls = 0;
 
   await page.addInitScript(() => {
@@ -309,6 +319,13 @@ async function installMockEnvironment(
       }),
     }),
   );
+  await page.route(/\/api\/playback\/segments\?/, (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ intervalSeconds: 10, active: null, segments: [] }),
+    }),
+  );
   await page.route('**/api/playback', async (route) => {
     if (route.request().method() === 'POST') {
       playbackRequests.push(route.request().postData() ?? '');
@@ -316,16 +333,21 @@ async function installMockEnvironment(
       const includeMediaPath = options.mediaPathOnPost
         ? options.mediaPathOnPost(playbackRequests.length)
         : Boolean(options.mediaFailure || options.mediaGate || options.playbackPostGate);
+      const stream = `pb_1_${playbackRequests.length}`;
+      const requested =
+        options.echoSession === true
+          ? (JSON.parse(route.request().postData() ?? '{}') as { start?: string; end?: string })
+          : null;
       return route.fulfill({
         status: 200,
         contentType: 'application/json',
         body: JSON.stringify({
-          stream: `pb_1_${playbackRequests.length}`,
+          stream,
           channel: 1,
-          start: SEGMENT.start,
-          end: SEGMENT.end,
+          start: requested?.start ?? SEGMENT.start,
+          end: requested?.end ?? SEGMENT.end,
           createdAt: '2026-11-30T18:00:00.000Z',
-          ...(includeMediaPath ? { mediaPath: '/media/recorded.mp4' } : {}),
+          ...(includeMediaPath ? { mediaPath: `/media/${stream}.mp4` } : {}),
         }),
       });
     }
@@ -345,8 +367,9 @@ async function installMockEnvironment(
       body: 'v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\n',
     });
   });
-  await page.route('**/media/recorded.mp4', async (route) => {
+  await page.route(/\/media\/pb_[^/]+\.mp4/, async (route) => {
     mediaAttempts += 1;
+    mediaPaths.push(new URL(route.request().url()).pathname);
     await options.mediaGate?.();
     return route.fulfill({ status: 500, body: '' });
   });
@@ -446,6 +469,7 @@ async function installMockEnvironment(
     downloadEvents,
     clientEvents,
     mediaAttempts: () => mediaAttempts,
+    mediaPaths,
   };
 }
 
@@ -621,6 +645,24 @@ test.describe('Playback UI (mocked device)', () => {
     await expect(page.locator('.export-status')).toHaveText('succeeded', { timeout: 15_000 });
     const video = await exportDownload;
     expect(video.suggestedFilename()).toMatch(/\.mp4$/);
+  });
+
+  test('keeps the selected day when switching channels', async ({ page }) => {
+    await installMockEnvironment(page);
+
+    await page.goto('/playback');
+    await waitForDeviceDay(page);
+    const day = page.getByRole('gridcell', { name: /11.*has recordings/ });
+    await day.click();
+    await expect(day).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.locator('.recording-item')).toHaveCount(2);
+
+    const channel = page.locator('select[aria-label="Playback channel"]').first();
+    await channel.selectOption('2');
+    await expect(channel).toHaveValue('2');
+    // The same day stays selected and its segment list stays on screen.
+    await expect(day).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.locator('.recording-item')).toHaveCount(2);
   });
 
   test('keeps an established player running during a segment download', async ({ page }) => {
@@ -1096,6 +1138,79 @@ test.describe('Playback UI (mocked device)', () => {
     expect(back.start).toBe('1970-05-11T22:29:59Z');
   });
 
+  test('starts a clicked segment from its beginning and stops the open one first', async ({
+    page,
+  }) => {
+    const { playbackRequests, playbackStops } = await installMockEnvironment(page, [
+      SEGMENT,
+      SECOND_SEGMENT,
+    ]);
+    const calls: string[] = [];
+    page.on('request', (request) => {
+      const method = request.method();
+      if (method !== 'POST' && method !== 'DELETE') return;
+      const path = new URL(request.url()).pathname;
+      if (path === '/api/playback' || path.startsWith('/api/playback/')) {
+        calls.push(`${method} ${path}`);
+      }
+    });
+
+    await page.goto('/playback');
+    await waitForDeviceDay(page);
+    await page.getByRole('gridcell', { name: /11.*has recordings/ }).click();
+
+    // The day opens on its newest segment without taking the device; clicking
+    // the older row opens that recording from its own first second and plays.
+    const older = page.locator('.recording-item', { hasText: '22:00:00' });
+    await older.click();
+    await expect.poll(() => playbackRequests.length).toBe(1);
+    expect(JSON.parse(playbackRequests[0] ?? '{}')).toMatchObject({
+      channel: 1,
+      start: SECOND_SEGMENT.start,
+      segmentStart: SECOND_SEGMENT.start,
+      playbackUri: SECOND_SEGMENT.playbackUri,
+    });
+    await expect(page.locator('.transport-play')).toHaveAttribute('aria-label', 'Pause');
+    await expect(page.locator('.playback-overlay')).toHaveCount(0);
+    await page.locator('video').evaluate((video) => {
+      video.dataset.player = 'first';
+    });
+
+    // Clicking another segment stops the open one before registering the new
+    // source, and mounts a fresh player at the new segment's first second.
+    const newer = page.locator('.recording-item', { hasText: '23:44:22' });
+    await newer.click();
+    await expect.poll(() => playbackRequests.length).toBe(2);
+    await expect.poll(() => playbackStops.length).toBe(1);
+    expect(calls).toEqual([
+      'POST /api/playback',
+      'DELETE /api/playback/pb_1_1',
+      'POST /api/playback',
+    ]);
+    expect(JSON.parse(playbackRequests[1] ?? '{}')).toMatchObject({
+      start: SEGMENT.start,
+      segmentStart: SEGMENT.start,
+    });
+    await expect(page.locator('video[data-player="first"]')).toHaveCount(0);
+    await expect(page.locator('.transport-play')).toHaveAttribute('aria-label', 'Pause');
+
+    // Clicking the segment that is already open restarts it too, from its
+    // beginning, instead of resuming the old element where it stopped.
+    await page.locator('video').evaluate((video) => {
+      video.dataset.player = 'second';
+    });
+    await newer.click();
+    await expect.poll(() => playbackRequests.length).toBe(3);
+    await expect.poll(() => playbackStops.length).toBe(2);
+    expect(calls.slice(3)).toEqual(['DELETE /api/playback/pb_1_2', 'POST /api/playback']);
+    expect(JSON.parse(playbackRequests[2] ?? '{}')).toMatchObject({
+      start: SEGMENT.start,
+      segmentStart: SEGMENT.start,
+    });
+    await expect(page.locator('video[data-player="second"]')).toHaveCount(0);
+    await expect(page.locator('.transport-play')).toHaveAttribute('aria-label', 'Pause');
+  });
+
   test('crosses into the next recording when skipping forward at its end', async ({ page }) => {
     const { playbackRequests } = await installMockEnvironment(page, [
       SEGMENT,
@@ -1116,6 +1231,41 @@ test.describe('Playback UI (mocked device)', () => {
     const forward = JSON.parse(playbackRequests[1] ?? '{}');
     expect(forward.segmentStart).toBe(FORWARD_SEGMENT.start);
     expect(forward.start).toBe('1970-05-11T22:00:10Z');
+  });
+
+  test('plays the next recording when the open one ends', async ({ page }) => {
+    const { playbackRequests } = await installMockEnvironment(
+      page,
+      [SEGMENT, SECOND_SEGMENT, FOLLOWING_SEGMENT],
+      { echoSession: true },
+    );
+
+    await page.goto('/playback');
+    await waitForDeviceDay(page);
+    await page.getByRole('gridcell', { name: /11.*has recordings/ }).click();
+    await page.locator('.recording-item', { hasText: '22:00:00–22:30:00' }).click();
+    await expect.poll(() => playbackRequests.length).toBe(1);
+    expect(JSON.parse(playbackRequests[0] ?? '{}').segmentStart).toBe(SECOND_SEGMENT.start);
+    // Wait for the session to mount (the opening overlay clears when a frame
+    // arrives) so the ended listener is attached to this element.
+    await expect(page.locator('.playback-overlay')).toHaveCount(0);
+    await expect(page.locator('.transport-play')).toHaveAttribute('aria-label', 'Pause');
+
+    // The stream reaches the end of the selected recording; playback should
+    // roll into the following one instead of stopping on a still frame.
+    await stubBuffered(page, [[0, 1_800]]);
+    await page.locator('.playback-video').evaluate((video: HTMLVideoElement) => {
+      video.currentTime = 1_800;
+      video.dispatchEvent(new Event('ended'));
+    });
+
+    await expect.poll(() => playbackRequests.length).toBe(2);
+    expect(JSON.parse(playbackRequests[1] ?? '{}')).toMatchObject({
+      start: FOLLOWING_SEGMENT.start,
+      segmentStart: FOLLOWING_SEGMENT.start,
+      playbackUri: FOLLOWING_SEGMENT.playbackUri,
+    });
+    await expect(page.locator('.transport-play')).toHaveAttribute('aria-label', 'Pause');
   });
 
   test('falls back to the newest recorded day when the device day is empty', async ({ page }) => {
@@ -1319,23 +1469,152 @@ test.describe('Playback UI (mocked device)', () => {
   });
 
   test('recorded failure after one attempt offers a manual retry only', async ({ page }) => {
-    const { mediaAttempts } = await installMockEnvironment(page, undefined, {
-      mediaFailure: true,
-    });
+    const { mediaAttempts, mediaPaths, playbackRequests } = await installMockEnvironment(
+      page,
+      undefined,
+      {
+        mediaFailure: true,
+      },
+    );
     await page.goto('/playback');
     await waitForDeviceDay(page);
     await page.locator('.transport-play').click();
 
     await expect(page.locator('.playback-overlay')).toContainText('Playback unavailable');
     await expect.poll(() => mediaAttempts()).toBe(1);
+    await expect.poll(() => playbackRequests.length).toBe(1);
     // No automatic reconnect loop: the attempt count stays at one well past
     // the first live backoff delays.
     await page.waitForTimeout(2_500);
     await expect.poll(() => mediaAttempts()).toBe(1);
+    await expect.poll(() => playbackRequests.length).toBe(1);
 
+    // Retry reopens the session (a new playback POST) instead of re-hitting
+    // the same dead media URL.
     await page.getByRole('button', { name: 'Retry', exact: true }).click();
+    await expect.poll(() => playbackRequests.length).toBe(2);
+    expect(JSON.parse(playbackRequests[1] ?? '{}')).toMatchObject({
+      start: SEGMENT.start,
+      segmentStart: SEGMENT.start,
+      playbackUri: SEGMENT.playbackUri,
+    });
     await expect.poll(() => mediaAttempts()).toBe(2);
     await expect(page.locator('.playback-overlay')).toContainText('Playback unavailable');
+    // The retry fetched a new session's mediaPath, not the first dead URL.
+    expect(mediaPaths).toEqual(['/media/pb_1_1.mp4', '/media/pb_1_2.mp4']);
+  });
+
+  test('retry after a mid-segment failure reopens at the last position', async ({ page }) => {
+    const { mediaAttempts, mediaPaths, playbackRequests } = await installMockEnvironment(
+      page,
+      undefined,
+      // First session is WebRTC (no mediaPath) and plays; the seek restart
+      // and the retry after it fail on recorded media.
+      { mediaPathOnPost: (postIndex) => postIndex >= 2 },
+    );
+
+    await page.goto('/playback');
+    await waitForDeviceDay(page);
+    await page.getByRole('gridcell', { name: /11.*has recordings/ }).click();
+    await expect(page.locator('.recording-item')).toHaveCount(2);
+
+    // Open the segment paused 10 s in (first POST, WebRTC), then stub the
+    // buffer so the next skip must restart the session mid-segment.
+    await page.getByRole('button', { name: 'Forward 10 seconds' }).click();
+    await expect.poll(() => playbackRequests.length).toBe(1);
+    await expect(page.locator('.transport-play')).toHaveAttribute('aria-label', 'Play');
+    await stubBuffered(page, [[0, 5]]);
+
+    await page.getByRole('button', { name: 'Forward 10 seconds' }).click();
+    await expect.poll(() => playbackRequests.length).toBe(2);
+    await expect(page.locator('.playback-overlay')).toContainText('Playback unavailable');
+    await expect.poll(() => mediaAttempts()).toBe(1);
+    expect(mediaPaths).toEqual(['/media/pb_1_2.mp4']);
+    const failedStart = JSON.parse(playbackRequests[1] ?? '{}').start as string;
+    // Mid-segment: the failed session was opened well past the segment start.
+    expect(Date.parse(failedStart) - Date.parse(SEGMENT.start)).toBeGreaterThanOrEqual(5_000);
+
+    await page.getByRole('button', { name: 'Retry', exact: true }).click();
+    await expect.poll(() => playbackRequests.length).toBe(3);
+    const retried = JSON.parse(playbackRequests[2] ?? '{}');
+    // Position preserved: the retry reopens at exactly the failed position,
+    // and fetches the new session's mediaPath rather than the dead one.
+    expect(retried.start).toBe(failedStart);
+    expect(retried.segmentStart).toBe(SEGMENT.start);
+    await expect.poll(() => mediaAttempts()).toBe(2);
+    expect(mediaPaths).toEqual(['/media/pb_1_2.mp4', '/media/pb_1_3.mp4']);
+  });
+
+  test('shows an error and Try again when the days request fails, then recovers', async ({
+    page,
+  }) => {
+    await installMockEnvironment(page);
+    let allowDays = false;
+    let daysRequests = 0;
+    await page.route('**/api/recordings/days*', async (route) => {
+      daysRequests += 1;
+      if (!allowDays) {
+        return route.fulfill({ status: 500, body: '{"error":"boom"}' });
+      }
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ days: [11, 12], recordType: 'time' }),
+      });
+    });
+
+    await page.goto('/playback');
+    await expect(page.getByText('Could not read the archive for May 1970.')).toBeVisible();
+    await expect(page.locator('.calendar-grid')).toHaveCount(0);
+    await expect(page.getByText('0 days with recordings this month.')).toHaveCount(0);
+    // Month navigation stays usable from the error panel when there is no data.
+    await expect(page.locator('.calendar-month')).toHaveText('May 1970');
+    await expect(page.getByRole('button', { name: 'Previous month' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Next month' })).toBeVisible();
+    const requestsBeforeRetry = daysRequests;
+    expect(requestsBeforeRetry).toBeGreaterThan(0);
+
+    allowDays = true;
+    await page.getByRole('button', { name: 'Try again', exact: true }).click();
+
+    // The recovered calendar is for the requested month, on the device day.
+    await expect(page.locator('.calendar-month')).toHaveText('May 1970');
+    await expect(page.getByRole('gridcell', { name: /12.*has recordings/ })).toBeVisible();
+    await waitForDeviceDay(page);
+    await expect(page.getByText('Could not read the archive for May 1970.')).toHaveCount(0);
+    expect(daysRequests).toBeGreaterThan(requestsBeforeRetry);
+  });
+
+  test('shows an error and Try again when the recording search fails, then recovers', async ({
+    page,
+  }) => {
+    await installMockEnvironment(page);
+    let allowSearch = false;
+    await page.route(/\/api\/recordings\?/, async (route) => {
+      if (!allowSearch) {
+        return route.fulfill({ status: 500, body: '{"error":"boom"}' });
+      }
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          items: [SEGMENT, SECOND_SEGMENT],
+          window: { start: '1970-05-10T00:00:00Z', end: '1970-05-13T23:59:59Z' },
+          cursor: null,
+        }),
+      });
+    });
+
+    await page.goto('/playback');
+    const panel = page.locator('.playback-recordings');
+    await expect(panel.getByText('Could not read the archive for May 1970.')).toBeVisible();
+    await expect(panel.getByRole('alert')).toBeVisible();
+
+    allowSearch = true;
+    await panel.getByRole('button', { name: 'Try again', exact: true }).click();
+
+    await expect(panel.locator('.recording-item').first()).toContainText('23:44:22');
+    await expect(panel.getByText('Could not read the archive for May 1970.')).toHaveCount(0);
   });
 
   test('cancel stops a connecting recorded attempt', async ({ page }) => {

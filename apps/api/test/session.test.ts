@@ -1,9 +1,13 @@
+import cookie from '@fastify/cookie';
+import Fastify from 'fastify';
 import pino, { type DestinationStream } from 'pino';
 import { describe, expect, it, vi } from 'vitest';
+import { DeviceUnreachableError } from '../src/auth/device-auth.js';
 import { SESSION_COOKIE_MAX_AGE_SECONDS, sessionCookieOptions } from '../src/auth/session.js';
 import { InMemorySessionStore, SESSION_IDLE_TTL_MS } from '../src/auth/session-store.js';
 import { LoginRateLimiter } from '../src/auth/rate-limit.js';
 import { IsapiLockedError } from '../src/isapi/errors.js';
+import { registerSessionRoutes } from '../src/routes/session.js';
 import { REDACT_PATHS } from '../src/lib/logger.js';
 import { buildTestApp, login, loginWithCsrf, TEST_CONFIG } from './helpers.js';
 
@@ -67,6 +71,121 @@ describe('POST /api/session', () => {
     expect(response.json()).toEqual({ error: 'device_locked', retryAfterSeconds: 600 });
     expect(response.headers['retry-after']).toBe('600');
     expect(response.body).not.toContain('invalid_credentials');
+    await app.close();
+  });
+
+  it('returns 502 device_unreachable (not 401) when the authenticator cannot reach the device', async () => {
+    const sleep = vi.fn(async () => undefined);
+    const { app } = buildTestApp({
+      authenticate: async () => {
+        throw new DeviceUnreachableError(new Error('connect ECONNREFUSED'));
+      },
+      loginFailureDelayMs: 275,
+      sleep,
+    });
+
+    const { response } = await login(app);
+
+    expect(response.statusCode).toBe(502);
+    expect(response.statusCode).not.toBe(401);
+    expect(response.json()).toEqual({
+      error: 'device_unreachable',
+      message:
+        'The NVR did not complete the sign-in check. Check that the device is reachable, then try again.',
+    });
+    expect(response.headers['retry-after']).toBeUndefined();
+    expect(response.body).not.toContain('invalid_credentials');
+    expect(response.body).not.toContain(PASSWORD);
+    // The failure delay is only for credential failures.
+    expect(sleep).not.toHaveBeenCalled();
+    await app.close();
+  });
+
+  it('does not consume the credential-failure budget for an unreachable attempt', async () => {
+    const now = 1_000_000;
+    // One credential failure is enough to exhaust the username budget.
+    const limiter = new LoginRateLimiter({ now: () => now, userLimit: 1 });
+    const authenticate = vi
+      .fn()
+      .mockRejectedValueOnce(new DeviceUnreachableError())
+      .mockResolvedValue(false);
+    const { app } = buildTestApp({ authenticate, loginLimiter: limiter });
+
+    const unreachable = await login(app);
+    expect(unreachable.response.statusCode).toBe(502);
+    expect(unreachable.response.json()).toMatchObject({ error: 'device_unreachable' });
+
+    // Still allowed: the unreachable attempt recorded no credential failure.
+    const wrongPassword = await login(app, { password: 'wrong-password' });
+    expect(wrongPassword.response.statusCode).toBe(401);
+    expect(wrongPassword.response.json()).toEqual({ error: 'invalid_credentials' });
+
+    // That 401 did consume the (single) failure slot, so the next is limited.
+    const limited = await login(app, { password: 'wrong-password' });
+    expect(limited.response.statusCode).toBe(429);
+    expect(authenticate).toHaveBeenCalledTimes(2);
+    await app.close();
+  });
+
+  it('remembers a device lock across attempts without contacting the device again', async () => {
+    const authenticate = vi.fn(async () => {
+      throw new IsapiLockedError(600);
+    });
+    const { app } = buildTestApp({ authenticate });
+
+    const first = await login(app);
+    expect(first.response.statusCode).toBe(423);
+    expect(first.response.json()).toEqual({ error: 'device_locked', retryAfterSeconds: 600 });
+    expect(first.response.headers['retry-after']).toBe('600');
+    expect(authenticate).toHaveBeenCalledTimes(1);
+
+    const second = await login(app);
+    expect(second.response.statusCode).toBe(423);
+    const body = second.response.json() as { error: string; retryAfterSeconds: number };
+    expect(body.error).toBe('device_locked');
+    expect(body.retryAfterSeconds).toBeGreaterThanOrEqual(599);
+    expect(body.retryAfterSeconds).toBeLessThanOrEqual(600);
+    expect(second.response.headers['retry-after']).toBe(String(body.retryAfterSeconds));
+    expect(authenticate).toHaveBeenCalledTimes(1);
+    await app.close();
+  });
+
+  it('releases the remembered lock once the injected clock passes the deadline', async () => {
+    let now = 1_000_000;
+    const authenticate = vi
+      .fn()
+      .mockRejectedValueOnce(new IsapiLockedError(60))
+      .mockResolvedValue(false);
+    const app = Fastify({ logger: false });
+    await app.register(cookie);
+    registerSessionRoutes(app, {
+      store: new InMemorySessionStore({ now: () => now }),
+      config: TEST_CONFIG,
+      authenticate,
+      limiter: new LoginRateLimiter({ now: () => now }),
+      failureDelayMs: 0,
+      now: () => now,
+    });
+
+    const first = await login(app);
+    expect(first.response.statusCode).toBe(423);
+    expect(first.response.json()).toEqual({ error: 'device_locked', retryAfterSeconds: 60 });
+    expect(authenticate).toHaveBeenCalledTimes(1);
+
+    now += 30_000;
+    const stillLocked = await login(app);
+    expect(stillLocked.response.statusCode).toBe(423);
+    expect(stillLocked.response.json()).toEqual({
+      error: 'device_locked',
+      retryAfterSeconds: 30,
+    });
+    expect(stillLocked.response.headers['retry-after']).toBe('30');
+    expect(authenticate).toHaveBeenCalledTimes(1);
+
+    now += 31_000;
+    const afterExpiry = await login(app, { password: 'wrong-password' });
+    expect(afterExpiry.response.statusCode).toBe(401);
+    expect(authenticate).toHaveBeenCalledTimes(2);
     await app.close();
   });
 

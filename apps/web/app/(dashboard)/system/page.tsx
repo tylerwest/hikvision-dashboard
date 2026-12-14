@@ -69,9 +69,10 @@ export default function SystemPage() {
       ) : null}
 
       <WarningBanner
-        warnings={warnings.data}
+        data={warnings.data}
         pending={warnings.isPending}
         error={warnings.isError}
+        onRetry={() => void warnings.refetch()}
       />
 
       <Freshness freshness={freshness} />

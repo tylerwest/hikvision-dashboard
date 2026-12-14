@@ -47,6 +47,8 @@ export interface RecordingClient {
 export interface RecordingsServiceOptions {
   client: RecordingClient;
   ttlMs?: number;
+  /** Max cached entries; constructor-only (not env-configurable). */
+  cacheMaxEntries?: number;
   now?: () => number;
   /** Days added on each side of an explicit search window. */
   clockWindowDays?: number;
@@ -55,6 +57,7 @@ export interface RecordingsServiceOptions {
 }
 
 const DEFAULT_TTL_MS = 30_000;
+const DEFAULT_CACHE_MAX_ENTRIES = 64;
 
 /**
  * Recording search with the device quirks encoded in one place:
@@ -64,6 +67,7 @@ const DEFAULT_TTL_MS = 30_000;
 export class RecordingsService {
   private readonly client: RecordingClient;
   private readonly ttlMs: number;
+  private readonly cacheMaxEntries: number;
   private readonly now: () => number;
   private readonly clockWindowDays: number;
   private readonly corruptChecker: RecordingsServiceOptions['corruptChecker'];
@@ -72,6 +76,10 @@ export class RecordingsService {
   constructor(options: RecordingsServiceOptions) {
     this.client = options.client;
     this.ttlMs = options.ttlMs ?? DEFAULT_TTL_MS;
+    const requested = options.cacheMaxEntries ?? DEFAULT_CACHE_MAX_ENTRIES;
+    this.cacheMaxEntries = Number.isFinite(requested)
+      ? Math.max(0, Math.floor(requested))
+      : DEFAULT_CACHE_MAX_ENTRIES;
     this.now = options.now ?? Date.now;
     this.clockWindowDays = options.clockWindowDays ?? 1;
     this.corruptChecker = options.corruptChecker;
@@ -161,7 +169,29 @@ export class RecordingsService {
   }
 
   private write(key: string, value: unknown): void {
-    this.cache.set(key, { expiresAt: this.now() + this.ttlMs, value });
+    if (this.cacheMaxEntries <= 0) return;
+    const now = this.now();
+    // Rewriting a key does not grow the cache, so drop it before sizing.
+    this.cache.delete(key);
+    for (const [entryKey, entry] of this.cache) {
+      if (entry.expiresAt <= now) this.cache.delete(entryKey);
+    }
+    while (this.cache.size >= this.cacheMaxEntries) {
+      // Oldest write is evicted first (FIFO under a uniform TTL); Map order
+      // breaks expiry ties towards the oldest entry.
+      let earliestKey: string | undefined;
+      let earliestExpiresAt = Number.POSITIVE_INFINITY;
+      for (const [entryKey, entry] of this.cache) {
+        if (entry.expiresAt < earliestExpiresAt) {
+          earliestExpiresAt = entry.expiresAt;
+          earliestKey = entryKey;
+        }
+      }
+      const victim = earliestKey ?? this.cache.keys().next().value;
+      if (victim === undefined) break;
+      this.cache.delete(victim);
+    }
+    this.cache.set(key, { expiresAt: now + this.ttlMs, value });
   }
 }
 

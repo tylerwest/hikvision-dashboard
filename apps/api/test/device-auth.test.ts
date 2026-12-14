@@ -1,6 +1,29 @@
 import { describe, expect, it } from 'vitest';
-import { createDeviceAuthenticator, isUserCheckSuccess } from '../src/auth/device-auth.js';
+import {
+  createDeviceAuthenticator,
+  DeviceUnreachableError,
+  isUserCheckSuccess,
+} from '../src/auth/device-auth.js';
+import {
+  IsapiAuthError,
+  IsapiHttpError,
+  IsapiLockedError,
+  IsapiNetworkError,
+  IsapiTimeoutError,
+} from '../src/isapi/errors.js';
 import { TEST_CONFIG } from './helpers.js';
+
+const USER_CHECK_PATH = '/ISAPI/Security/userCheck';
+
+function authenticatorThrowing(error: unknown) {
+  return createDeviceAuthenticator(TEST_CONFIG, {
+    createClient: () => ({
+      async get<T>(): Promise<T> {
+        throw error;
+      },
+    }),
+  });
+}
 
 describe('device credential check', () => {
   it('accepts statusValue 200 from userCheck', () => {
@@ -40,7 +63,7 @@ describe('device credential check', () => {
     ]);
   });
 
-  it('treats device errors as invalid credentials without leaking them', async () => {
+  it('treats a credential rejection as invalid credentials without leaking it', async () => {
     const logs: unknown[] = [];
     const authenticate = createDeviceAuthenticator(TEST_CONFIG, {
       logger: {
@@ -53,15 +76,72 @@ describe('device credential check', () => {
       },
       createClient: () => ({
         async get<T>(): Promise<T> {
-          throw Object.assign(new Error('401'), { code: 'isapi_auth' });
+          throw new IsapiAuthError();
         },
       }),
     });
 
     await expect(authenticate('admin', 'wrong')).resolves.toBe(false);
     const serialized = JSON.stringify(logs);
-    expect(serialized).toContain('isapi_auth');
+    expect(serialized).toContain('auth_failed');
     expect(serialized).not.toContain('wrong');
     expect(serialized).not.toContain('password');
+  });
+
+  it('classifies only credential rejections as invalid credentials', async () => {
+    // Real error instances thrown by the injected client, as the real
+    // IsapiClient would surface them.
+    const cases: Array<{
+      name: string;
+      error: unknown;
+      rejects: new (...args: never[]) => Error;
+      resolves?: boolean;
+    }> = [
+      {
+        name: 'IsapiAuthError',
+        error: new IsapiAuthError(),
+        rejects: IsapiAuthError,
+        resolves: false,
+      },
+      {
+        name: 'IsapiHttpError(401)',
+        error: new IsapiHttpError(401, USER_CHECK_PATH),
+        rejects: IsapiHttpError,
+        resolves: false,
+      },
+      {
+        name: 'IsapiHttpError(500)',
+        error: new IsapiHttpError(500, USER_CHECK_PATH),
+        rejects: DeviceUnreachableError,
+      },
+      {
+        name: 'IsapiNetworkError',
+        error: new IsapiNetworkError(USER_CHECK_PATH, new Error('connect ECONNREFUSED')),
+        rejects: DeviceUnreachableError,
+      },
+      {
+        name: 'IsapiTimeoutError',
+        error: new IsapiTimeoutError(USER_CHECK_PATH, 5_000),
+        rejects: DeviceUnreachableError,
+      },
+    ];
+
+    for (const entry of cases) {
+      const authenticate = authenticatorThrowing(entry.error);
+      if (entry.resolves !== undefined) {
+        await expect(authenticate('admin', 'wrong'), entry.name).resolves.toBe(entry.resolves);
+      } else {
+        await expect(authenticate('admin', 'wrong'), entry.name).rejects.toBeInstanceOf(
+          entry.rejects,
+        );
+      }
+    }
+  });
+
+  it('rethrows IsapiLockedError unwrapped', async () => {
+    const locked = new IsapiLockedError(600);
+    const authenticate = authenticatorThrowing(locked);
+
+    await expect(authenticate('admin', 'wrong')).rejects.toBe(locked);
   });
 });

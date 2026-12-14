@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Fastify from 'fastify';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { DeviceUnreachableError } from '../src/auth/device-auth.js';
 import type { DeviceConfig } from '../src/config.js';
 import { readDeviceConfig, writeDeviceConfig } from '../src/config-store.js';
 import { registerConfigRoutes } from '../src/routes/config.js';
@@ -43,7 +44,7 @@ async function makeBandwidthRouteApp(
   return { app, bandwidthPolicy };
 }
 
-async function makeApp() {
+async function makeApp(options: { authenticate?: () => Promise<boolean> } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'hikvision-dashboard-config-route-'));
   temporary.push(dir);
   const configPath = join(dir, 'config.json');
@@ -52,7 +53,7 @@ async function makeApp() {
   const configurationService = new ConfigurationService({
     base: { ...TEST_CONFIG, CONFIG_PATH: configPath },
     configPath,
-    authenticate: async () => true,
+    authenticate: options.authenticate ?? (async () => true),
     restart: () => {
       state.restarts += 1;
     },
@@ -357,6 +358,31 @@ describe('configuration routes', () => {
     });
     expect(response.statusCode).toBe(200);
     expect(await readDeviceConfig(configPath)).toEqual(before);
+    await app.close();
+  });
+
+  it('returns 502 device_unreachable (not 500) when a candidate connection cannot be tested', async () => {
+    const { app } = await makeApp({
+      authenticate: async () => {
+        throw new DeviceUnreachableError();
+      },
+    });
+    const ticket = await loginWithCsrf(app);
+    const response = await app.inject({
+      method: 'POST',
+      url: '/api/config/test',
+      cookies: { sid: ticket.sid, _csrf: ticket.csrfCookie },
+      headers: { 'x-csrf-token': ticket.csrfToken },
+      payload: { host: DEVICE.nvr.host, user: 'admin', password: '', httpPort: 80, rtspPort: 554 },
+    });
+    expect(response.statusCode).toBe(502);
+    expect(response.json()).toEqual({
+      error: 'device_unreachable',
+      message:
+        'The NVR did not complete the sign-in check. Check that the device is reachable, then try again.',
+    });
+    expect(response.body).not.toContain('config_save_failed');
+    expect(response.body).not.toContain(DEVICE.nvr.password);
     await app.close();
   });
 
