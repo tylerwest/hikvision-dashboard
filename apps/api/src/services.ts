@@ -211,13 +211,17 @@ export function createServices(
   // player still holds the device session, so frame activity alone must
   // not free the slot.
   // Late binding: these closures run after construction; constructors must not call them synchronously.
-  const slotBusy = () => (playbackMedia.isBusy?.() ?? false) || snapshotsActive > 0;
+  // A cache playback reads only disk, so background previews may keep using
+  // the device while the operator watches a cached segment.
+  const slotBusy = () =>
+    ((playbackMedia.isBusy?.() ?? false) && playbackMedia.usesDevice?.() !== false) ||
+    snapshotsActive > 0;
   // Device busy for background work (sync part): slot holders plus a
   // running export. Live consumers are probed separately by the scheduler.
   const backgroundBusy = () => slotBusy() || exportQueue.isRunning();
   /** Compat name for `backgroundBusy`; see {@link AppServices.recordedBusy}. */
   const recordedBusy = backgroundBusy;
-  const playbackThumbnails =
+  const playbackThumbnails: Thumbnails =
     options.playbackThumbnails ??
     new ThumbnailIndexService({
       config,
@@ -233,12 +237,13 @@ export function createServices(
       logger: app.log.child({ component: 'thumbnails' }),
       isDeviceBusy: backgroundBusy,
     });
-  const playbackMedia =
+  const playbackMedia: PlaybackMedia =
     options.playbackMedia ??
     new PlaybackMediaService({
       config,
       ffmpegPath: config.FFMPEG_PATH,
       downloadClient: downloadClient as unknown as PlaybackDownloadClient,
+      segmentCache: playbackThumbnails,
       logger: app.log.child({ component: 'playback-media' }),
       // Resource policy only: a preview pass must not sit in front of the
       // player's stream. Exports are IMKH and do not use the recorded slot,

@@ -94,7 +94,7 @@ Image defaults; override only when needed.
 |             | `EXPORT_MAX_BYTES`        | `5368709120`                    | Maximum export size, minimum 1048576 bytes.                           |
 |             | `EXPORT_TTL_MS`           | `3600000`                       | Export retention, minimum 60000 ms.                                   |
 | Previews    | `THUMBNAIL_DIR`           | `/data/thumbnails`              | Timeline preview directory.                                           |
-|             | `THUMBNAIL_CACHE_BYTES`   | `536870912`                     | Preview cache size cap, minimum 0.                                    |
+|             | `THUMBNAIL_CACHE_BYTES`   | `4294967296`                    | Preview and cached-segment cap, minimum 0.                            |
 |             | `THUMBNAIL_POLL_SECONDS`  | `300`                           | Preview scan interval, minimum 60 seconds.                            |
 | Audit       | `AUDIT_LOG_PATH`          | `/data/audit.jsonl`             | Audit log path.                                                       |
 |             | `AUDIT_MAX_BYTES`         | `5242880`                       | Audit log rotation size, minimum 65536 bytes.                         |

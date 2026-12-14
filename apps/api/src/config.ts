@@ -59,12 +59,15 @@ const baseEnvSchema = z.object({
 
   /** Timeline preview cache. One JPEG per 10 s per recorded segment. */
   THUMBNAIL_DIR: z.string().min(1).default('./.data/thumbnails'),
-  /** Secondary bound; 5-day retention is the primary bound. */
+  /**
+   * Secondary bound; 5-day retention is the primary bound. Covers previews
+   * plus cached playback files (one segment is about 1 GB).
+   */
   THUMBNAIL_CACHE_BYTES: z.coerce
     .number()
     .int()
     .min(0)
-    .default(512 * 1024 * 1024),
+    .default(4 * 1024 * 1024 * 1024),
   /** How often the background scheduler looks for finalized segments. */
   THUMBNAIL_POLL_SECONDS: z.coerce.number().int().min(60).default(300),
 

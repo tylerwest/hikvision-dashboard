@@ -1,6 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import type { PlaybackMedia } from '../jobs/playback-media.js';
+import type { Thumbnails } from '../jobs/thumbnail-index.js';
 import { PlaybackError, type PlaybackService } from '../lib/playback.js';
 
 const startSchema = z.object({
@@ -15,10 +16,17 @@ const stopSchema = z.object({
   stream: z.string().regex(/^pb_\d+_\d+$/),
 });
 
+const segmentsQuerySchema = z.object({
+  channel: z.coerce.number().int().min(1).max(64),
+  start: z.string().min(1),
+  end: z.string().min(1),
+});
+
 export function registerPlaybackRoutes(
   app: FastifyInstance,
   playback: PlaybackService,
   media: PlaybackMedia,
+  thumbnails?: Pick<Thumbnails, 'coverage'>,
 ): void {
   app.post('/api/playback', async (request, reply) => {
     const body = startSchema.safeParse(request.body);
@@ -40,6 +48,33 @@ export function registerPlaybackRoutes(
     }
   });
 
+  /**
+   * Timeline overlay state: which segments have previews generated, which
+   * are cached for instant playback, and where the background pass is now.
+   * Polled while the playback page is open, so it is never cached.
+   */
+  app.get('/api/playback/segments', async (request, reply) => {
+    const query = segmentsQuerySchema.safeParse(request.query);
+    if (!query.success) {
+      return reply.code(400).send({ error: 'invalid_request' });
+    }
+    const startMs = Date.parse(query.data.start);
+    const endMs = Date.parse(query.data.end);
+    if (
+      Number.isNaN(startMs) ||
+      Number.isNaN(endMs) ||
+      endMs <= startMs ||
+      endMs - startMs > 31 * 86_400_000
+    ) {
+      return reply.code(400).send({ error: 'invalid_range' });
+    }
+    if (!thumbnails) {
+      return reply.send({ intervalSeconds: 10, active: null, segments: [] });
+    }
+    reply.header('Cache-Control', 'private, no-store');
+    return reply.send(await thumbnails.coverage(query.data.channel, startMs, endMs));
+  });
+
   app.delete('/api/playback/:stream', async (request, reply) => {
     const params = stopSchema.safeParse(request.params);
     if (!params.success) {
@@ -53,8 +88,9 @@ export function registerPlaybackRoutes(
   });
 
   /**
-   * Fragmented MP4 for MSE. This remuxes the recorded RTSP stream of the
-   * session selected by `POST /api/playback`. The stream carries no
+   * Fragmented MP4 for MSE. This remuxes the recorded segment from the
+   * preview cache when available, otherwise from the `ContentMgmt/download`,
+   * for the session selected by `POST /api/playback`. The stream carries no
    * credentials and is bound to the authenticated session's lifetime.
    */
   app.get('/api/playback/:stream/media', async (request, reply) => {

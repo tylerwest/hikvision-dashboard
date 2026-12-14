@@ -9,6 +9,7 @@ import { TransportControls } from '@/components/playback/transport-controls';
 import { Freshness } from '@/components/shell/freshness';
 import { useToast } from '@/components/shell/toast-provider';
 import { usePlaybackController } from '@/hooks/use-playback-controller';
+import { usePlaybackSegments } from '@/hooks/use-playback-status';
 import { durationLabel, monthLabel, shiftMonth } from '@/lib/dates';
 import { queryFreshness } from '@/lib/query';
 import { recordingDurationSeconds, recordingLabel } from '@/lib/recordings';
@@ -30,6 +31,7 @@ export default function PlaybackPage() {
 
 function PlaybackPageInner() {
   const playback = usePlaybackController();
+  const playbackStatus = usePlaybackSegments(playback.channel, playback.dayRange);
   const { channels, streams, exportJob } = playback;
   const { notify } = useToast();
   const freshness = queryFreshness(playback.days, { pollMs: 5 * 60_000 });
@@ -281,6 +283,7 @@ function PlaybackPageInner() {
             selectedUri={playback.selected?.playbackUri ?? null}
             onSeek={playback.handleSeek}
             disabled={playback.playerConnecting || playback.playback.busy}
+            status={playbackStatus.data ?? null}
           />
 
           {exportJob.job ? <ExportPanel job={exportJob.job} onReset={exportJob.reset} /> : null}

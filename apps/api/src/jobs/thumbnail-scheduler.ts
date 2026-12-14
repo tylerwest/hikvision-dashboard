@@ -41,6 +41,8 @@ export interface ScheduledTasksDocument {
   held: boolean;
   retentionDays: number;
   storageBytes: number;
+  /** Bytes of cached full segments under the preview directory. */
+  cachedBytes: number;
   intervalSeconds: number;
   updatedAt: string;
 }
@@ -263,6 +265,7 @@ export class ThumbnailScheduler {
       held: this.held,
       retentionDays: this.retentionDaysOf(),
       storageBytes: stats.bytes,
+      cachedBytes: stats.cachedBytes,
       intervalSeconds: base.intervalSeconds,
       updatedAt: new Date(this.now()).toISOString(),
     };
@@ -418,6 +421,7 @@ export class ThumbnailScheduler {
           segmentStart: item.start,
           segmentEnd: item.end,
           playbackUri: item.playbackUri,
+          ...(item.size !== null && item.size !== undefined ? { size: item.size } : {}),
         };
         try {
           const progress = await this.thumbnails.progress(segment);

@@ -309,6 +309,13 @@ async function installMockEnvironment(
       }),
     }),
   );
+  await page.route(/\/api\/playback\/segments\?/, (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ intervalSeconds: 10, active: null, segments: [] }),
+    }),
+  );
   await page.route('**/api/playback', async (route) => {
     if (route.request().method() === 'POST') {
       playbackRequests.push(route.request().postData() ?? '');

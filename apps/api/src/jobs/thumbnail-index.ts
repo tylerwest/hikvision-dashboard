@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
-import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { createWriteStream } from 'node:fs';
+import { mkdir, readFile, readdir, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Transform, type Readable } from 'node:stream';
 import type { AppConfig } from '../config.js';
@@ -30,6 +31,8 @@ export interface ThumbnailSegment {
   segmentEnd: string;
   /** Device playback URI from the search result. */
   playbackUri?: string;
+  /** Search-result size in bytes; used for the cache/generation progress. */
+  size?: number | null;
 }
 
 export interface ThumbnailFrame {
@@ -112,6 +115,10 @@ export interface ThumbnailActivePass {
   elapsedMs: number;
   /** Bytes received from the segment download for this pass. */
   bytesRead: number;
+  /** Search-result size of the segment, when known. */
+  expectedBytes: number | null;
+  /** Bytes of the full-segment playback cache written by this pass. */
+  cachedBytes: number;
   lastDataAt: string | null;
   /** Milliseconds since the last stream byte; null before the first byte. */
   noDataForMs: number | null;
@@ -136,6 +143,35 @@ export interface ThumbnailQueueSnapshot {
   diagnosis: ThumbnailDiagnosis;
   intervalSeconds: number;
   deviceBusy: boolean;
+}
+
+export interface ThumbnailCoverageSegment {
+  segmentStart: string;
+  segmentEnd: string;
+  state: ThumbnailState;
+  frames: number;
+  /** First and last stored preview frame times, when any exist. */
+  thumbnailStart: string | null;
+  thumbnailEnd: string | null;
+  /** Bytes of the full-segment playback cache on disk; 0 when not cached. */
+  cachedBytes: number;
+}
+
+export interface ThumbnailCoverageActive {
+  channel: number;
+  segmentStart: string;
+  segmentEnd: string;
+  /** Download bytes received and written into the playback cache so far. */
+  bytesRead: number;
+  expectedBytes: number | null;
+  cachedBytes: number;
+}
+
+/** Timeline overlay data: generated previews, cached segments, active pass. */
+export interface ThumbnailCoverage {
+  intervalSeconds: number;
+  active: ThumbnailCoverageActive | null;
+  segments: ThumbnailCoverageSegment[];
 }
 
 export interface ThumbnailLogger {
@@ -375,12 +411,87 @@ export class ThumbnailIndexService {
   }
 
   /** Segment count and stored bytes for the Scheduled tasks page. */
-  async stats(): Promise<{ segments: number; bytes: number }> {
+  async stats(): Promise<{ segments: number; bytes: number; cachedBytes: number }> {
     const { valid } = await this.listSegments();
     return {
       segments: valid.length,
       bytes: valid.reduce((sum, item) => sum + item.bytes, 0),
+      cachedBytes: valid.reduce((sum, item) => sum + item.cachedBytes, 0),
     };
+  }
+
+  /**
+   * Full-segment playback cache file for a recording, when a thumbnail pass
+   * finished downloading that segment. The file lives in the segment
+   * directory, so it expires with the previews under the same retention.
+   */
+  async cachedFile(segment: { channel: number; segmentStart: string }): Promise<string | null> {
+    const normalized: ThumbnailSegment = {
+      channel: segment.channel,
+      segmentStart: segment.segmentStart,
+      segmentEnd: segment.segmentStart,
+    };
+    const bytes = await this.cachedFileBytes(normalized);
+    return bytes > 0 ? this.cachePath(normalized) : null;
+  }
+
+  /**
+   * Preview, cache and active-pass state for a channel window, used to draw
+   * cached segments and the generator's position on the playback timeline.
+   */
+  async coverage(channel: number, startMs: number, endMs: number): Promise<ThumbnailCoverage> {
+    const segments: ThumbnailCoverageSegment[] = [];
+    let names: string[];
+    try {
+      names = await readdir(join(this.dir, String(channel)));
+    } catch {
+      names = [];
+    }
+    for (const name of names) {
+      const keyMs = Number(name);
+      if (!Number.isFinite(keyMs) || keyMs < startMs || keyMs > endMs) continue;
+      const segment: ThumbnailSegment = {
+        channel,
+        segmentStart: new Date(keyMs).toISOString(),
+        segmentEnd: new Date(keyMs).toISOString(),
+      };
+      const manifest = await this.readManifest(segment);
+      if (!manifest) continue;
+      const cachedBytes = await this.cachedFileBytes(segment);
+      const isActive = this.activeKey === keyFor(segment);
+      const state: ThumbnailState = isActive
+        ? 'indexing'
+        : manifest.corrupt
+          ? 'corrupt'
+          : manifest.complete
+            ? 'complete'
+            : manifest.frames.length > 0
+              ? 'partial'
+              : 'missing';
+      segments.push({
+        segmentStart: manifest.segmentStart,
+        segmentEnd: manifest.segmentEnd,
+        state,
+        frames: manifest.frames.length,
+        thumbnailStart: manifest.frames[0]?.at ?? null,
+        thumbnailEnd: manifest.frames[manifest.frames.length - 1]?.at ?? null,
+        cachedBytes,
+      });
+    }
+    segments.sort((left, right) => Date.parse(left.segmentStart) - Date.parse(right.segmentStart));
+    const activeSegment = this.activeSegment;
+    const active =
+      activeSegment && activeSegment.channel === channel
+        ? {
+            channel: activeSegment.channel,
+            segmentStart: activeSegment.segmentStart,
+            segmentEnd: activeSegment.segmentEnd,
+            bytesRead: this.activeBytesRead,
+            expectedBytes: activeSegment.size ?? null,
+            cachedBytes: await this.cachedFileBytes(activeSegment),
+          }
+        : null;
+    return { intervalSeconds: THUMBNAIL_INTERVAL_SECONDS, active, segments };
   }
 
   /** View of the active pass and the last result for the Scheduled tasks page. */
@@ -395,6 +506,7 @@ export class ThumbnailIndexService {
     const sinceLastFrameMs =
       this.activeLastFrameAtMs === null ? null : Math.max(0, nowMs - this.activeLastFrameAtMs);
     const expectedFrames = segment ? expectedFramesFor(segment) : 0;
+    const cachedBytes = segment ? await this.cachedFileBytes(segment) : 0;
     const active = segment
       ? {
           channel: segment.channel,
@@ -408,6 +520,8 @@ export class ThumbnailIndexService {
           startedAt: isoOrNull(startedMs) ?? segment.segmentStart,
           elapsedMs,
           bytesRead: this.activeBytesRead,
+          expectedBytes: segment.size ?? null,
+          cachedBytes,
           lastDataAt: isoOrNull(this.activeLastDataAtMs),
           noDataForMs,
           lastFrameAt: isoOrNull(this.activeLastFrameAtMs),
@@ -590,7 +704,18 @@ export class ThumbnailIndexService {
     }
 
     if (this.cacheBytes <= 0) return;
-    let total = items.reduce((sum, item) => sum + item.bytes, 0);
+    let total = items.reduce((sum, item) => sum + item.bytes + item.cachedBytes, 0);
+    // Drop cached playback files first, oldest first. The manifest stays, so
+    // the scheduler still sees the segment as complete and does not download
+    // it again just because its cache file was evicted.
+    for (const item of items) {
+      if (total <= this.cacheBytes) return;
+      if (item.key === this.activeKey || item.cachedBytes <= 0) continue;
+      await unlink(join(item.path, 'segment.imkh')).catch(() => undefined);
+      total -= item.cachedBytes;
+      item.cachedBytes = 0;
+    }
+    // Previews alone still over the cap: drop whole directories as before.
     for (const item of items) {
       if (total <= this.cacheBytes) break;
       if (item.key === this.activeKey) continue;
@@ -605,9 +730,14 @@ export class ThumbnailIndexService {
    * a restart. Called at start-up, before the first pass.
    */
   async reconcile(): Promise<void> {
-    const { invalid } = await this.listSegments();
+    const { invalid, valid } = await this.listSegments();
     for (const path of invalid) {
       await rm(path, { recursive: true, force: true }).catch(() => undefined);
+    }
+    // A hard stop mid-pass leaves the cache temp file behind beside a valid
+    // manifest; it is never served, so drop it on boot.
+    for (const item of valid) {
+      await unlink(join(item.path, 'segment.imkh.tmp')).catch(() => undefined);
     }
   }
 
@@ -718,9 +848,27 @@ export class ThumbnailIndexService {
       const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
       firstBytes = Buffer.concat([firstBytes, buffer.subarray(0, 4 - firstBytes.length)]);
     };
+    const cacheFile = this.cachePath(segment);
+    const cacheTmp = `${cacheFile}.tmp`;
+    const hasCache = (await this.cachedFileBytes(segment)) > 0;
+    let cacheSink: ReturnType<typeof createWriteStream> | null = null;
+    let cacheError: Error | null = null;
+    let cacheWritten = 0;
+    let inputCompleted = false;
+    if (!hasCache) {
+      await unlink(cacheTmp).catch(() => undefined);
+      cacheSink = createWriteStream(cacheTmp);
+      cacheSink.on('error', (error) => {
+        cacheError = error instanceof Error ? error : new Error(String(error));
+      });
+    }
     const prefixTap = new Transform({
       transform(chunk: Buffer, _encoding, callback) {
         capturePrefix(chunk);
+        if (cacheSink && !cacheSink.destroyed && !cacheError) {
+          cacheWritten += chunk.length;
+          cacheSink.write(chunk);
+        }
         callback(null, chunk);
       },
     });
@@ -918,7 +1066,10 @@ export class ThumbnailIndexService {
       const stdin = child.stdin;
       if (stdin && !stdin.destroyed) stdin.end();
     };
-    stream.on('end', endInput);
+    stream.on('end', () => {
+      inputCompleted = true;
+      endInput();
+    });
     stream.on('close', endInput);
 
     // A download that stays open but silent would otherwise hang the pass
@@ -961,6 +1112,52 @@ export class ThumbnailIndexService {
     }
     stream.destroy();
     prefixTap.destroy();
+    // Publish the playback cache only when the whole download arrived cleanly.
+    // Cancel, stall teardown, or a download error leaves a `.tmp` that is
+    // discarded: a truncated file would misrepresent its length to a seek.
+    if (cacheSink) {
+      const sink = cacheSink;
+      const cacheOk =
+        inputCompleted &&
+        !downloadFailure.error &&
+        !cacheError &&
+        cacheWritten > 0 &&
+        firstBytes.length >= 4 &&
+        firstBytes.equals(Buffer.from('IMKH')) &&
+        !this.cancelled &&
+        this.generation === passGeneration;
+      if (cacheOk) {
+        await new Promise<void>((resolve) => {
+          if (sink.destroyed) {
+            resolve();
+            return;
+          }
+          sink.end(() => resolve());
+        });
+        let renamed = false;
+        for (let attempt = 0; attempt < 5 && !renamed; attempt += 1) {
+          try {
+            await rename(cacheTmp, cacheFile);
+            renamed = true;
+          } catch {
+            await new Promise((resolve) => setTimeout(resolve, 10 * (attempt + 1)));
+          }
+        }
+        if (renamed) {
+          this.logger?.debug({
+            channel: segment.channel,
+            start: segment.segmentStart,
+            bytes: cacheWritten,
+            ms: this.now() - startedAt,
+          });
+        } else {
+          await unlink(cacheTmp).catch(() => undefined);
+        }
+      } else {
+        sink.destroy();
+        await unlink(cacheTmp).catch(() => undefined);
+      }
+    }
     if (spawnFailure.error) {
       throw new Error(
         `thumbnail pass could not start ffmpeg: ${redactRtsp(spawnFailure.error.message)}`,
@@ -1117,11 +1314,27 @@ export class ThumbnailIndexService {
     return join(this.dir, String(segment.channel), String(Date.parse(segment.segmentStart)));
   }
 
+  /** Playback cache file for a segment; written by the preview pass. */
+  private cachePath(segment: ThumbnailSegment): string {
+    return join(this.segmentDir(segment), 'segment.imkh');
+  }
+
+  /** Bytes of a completed playback cache file; 0 when absent. */
+  private async cachedFileBytes(segment: ThumbnailSegment): Promise<number> {
+    try {
+      const info = await stat(this.cachePath(segment));
+      return info.isFile() && info.size > 0 ? info.size : 0;
+    } catch {
+      return 0;
+    }
+  }
+
   private async listSegments(): Promise<{
     valid: Array<{
       key: string;
       path: string;
       bytes: number;
+      cachedBytes: number;
       segmentStart: string;
       segmentEnd: string;
     }>;
@@ -1131,6 +1344,7 @@ export class ThumbnailIndexService {
       key: string;
       path: string;
       bytes: number;
+      cachedBytes: number;
       segmentStart: string;
       segmentEnd: string;
     }> = [];
@@ -1168,6 +1382,7 @@ export class ThumbnailIndexService {
             key: `${channel}/${segmentStart}`,
             path,
             bytes: Number.isFinite(manifest.bytes) ? manifest.bytes : info.size,
+            cachedBytes: await cachedBytesOf(path),
             segmentStart: manifest.segmentStart,
             segmentEnd: manifest.segmentEnd,
           });
@@ -1195,14 +1410,28 @@ export interface Thumbnails {
   ): Promise<boolean>;
   queue(): Promise<ThumbnailQueueSnapshot>;
   nearest(segment: ThumbnailSegment, atMs: number): Promise<ThumbnailHit | null>;
+  /** Full-segment playback cache path, when the preview pass cached it. */
+  cachedFile(segment: { channel: number; segmentStart: string }): Promise<string | null>;
+  /** Timeline overlay: previews, cached segments, and the active pass. */
+  coverage(channel: number, startMs: number, endMs: number): Promise<ThumbnailCoverage>;
   cancel(): Promise<void>;
   prune(deviceNowMs?: number | null): Promise<void>;
   reconcile(): Promise<void>;
-  stats(): Promise<{ segments: number; bytes: number }>;
+  stats(): Promise<{ segments: number; bytes: number; cachedBytes: number }>;
 }
 
 function keyFor(segment: ThumbnailSegment): string {
   return `${segment.channel}/${Date.parse(segment.segmentStart)}`;
+}
+
+/** Bytes of a segment directory's playback cache file; 0 when absent. */
+async function cachedBytesOf(dir: string): Promise<number> {
+  try {
+    const info = await stat(join(dir, 'segment.imkh'));
+    return info.isFile() && info.size > 0 ? info.size : 0;
+  } catch {
+    return 0;
+  }
 }
 
 function isoOrNull(ms: number | null): string | null {

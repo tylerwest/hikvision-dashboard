@@ -1381,6 +1381,50 @@ describe('ThumbnailIndexService', () => {
     ).resolves.toMatchObject({ state: 'complete' });
   });
 
+  it('evicts cached playback files to the byte cap but keeps their previews', async () => {
+    const dir = await tempDir();
+    dirs.push(dir);
+    const write = async (segmentStart: string) => {
+      const path = join(dir, '1', String(Date.parse(segmentStart)));
+      await mkdir(path, { recursive: true });
+      await writeFile(
+        join(path, 'manifest.json'),
+        JSON.stringify({
+          version: 1,
+          channel: 1,
+          segmentStart,
+          segmentEnd: segmentStart,
+          intervalSeconds: 10,
+          complete: true,
+          bytes: 10,
+          updatedAt: segmentStart,
+          frames: [],
+        }),
+      );
+      await writeFile(join(path, 'segment.imkh'), Buffer.alloc(100));
+      return path;
+    };
+    const older = await write('1970-06-03T01:00:00Z');
+    const newer = await write('1970-06-03T02:00:00Z');
+
+    const service = new ThumbnailIndexService({
+      config: TEST_CONFIG,
+      client: fakeDownloadClient().client,
+      ffmpegPath: 'ffmpeg',
+      dir,
+      cacheBytes: 150,
+    });
+    await service.prune();
+
+    await expect(access(join(older, 'segment.imkh'))).rejects.toBeTruthy();
+    await expect(access(join(older, 'manifest.json'))).resolves.toBeUndefined();
+    await expect(access(join(newer, 'segment.imkh'))).resolves.toBeUndefined();
+    await expect(
+      service.cachedFile({ channel: 1, segmentStart: '1970-06-03T02:00:00Z' }),
+    ).resolves.toBeTruthy();
+    await expect(service.stats()).resolves.toMatchObject({ segments: 2, cachedBytes: 100 });
+  });
+
   it('drops previews older than the retention window on the device clock', async () => {
     const dir = await tempDir();
     dirs.push(dir);
@@ -1492,7 +1536,94 @@ describe('ThumbnailIndexService', () => {
 
     await expect(access(join(kept, 'manifest.json'))).resolves.toBeUndefined();
     await expect(access(residue)).rejects.toBeTruthy();
-    await expect(service.stats()).resolves.toEqual({ segments: 1, bytes: 10 });
+    await expect(service.stats()).resolves.toEqual({ segments: 1, bytes: 10, cachedBytes: 0 });
+  });
+
+  it('caches the full segment download and reports it in coverage', async () => {
+    const dir = await tempDir();
+    dirs.push(dir);
+    const child = fakeChild();
+    const download = fakeDownloadClient();
+    const spawnImpl = vi.fn(() => child) as unknown as typeof spawn;
+    const service = new ThumbnailIndexService({
+      config: TEST_CONFIG,
+      client: download.client,
+      ffmpegPath: 'ffmpeg',
+      dir,
+      spawnImpl,
+    });
+    const segment: ThumbnailSegment = { ...SEGMENT, size: 70 };
+
+    const running = service.index(segment);
+    await waitForSpawn(spawnImpl);
+    const body = Buffer.concat([Buffer.from('IMKH'), Buffer.alloc(66, 7)]);
+    download.streams[0]!.write(body);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await writeFrame(child, 1, 0);
+    download.streams[0]!.end();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    child.emit('close', 0);
+    await expect(running).resolves.toMatchObject({ outcome: 'complete', complete: true });
+
+    const cached = await service.cachedFile({
+      channel: segment.channel,
+      segmentStart: segment.segmentStart,
+    });
+    expect(cached).toBeTruthy();
+    expect(await readFile(cached!)).toEqual(body);
+    await expect(service.stats()).resolves.toEqual({
+      segments: 1,
+      bytes: expect.any(Number),
+      cachedBytes: body.length,
+    });
+
+    const coverage = await service.coverage(
+      segment.channel,
+      Date.parse(segment.segmentStart) - 1,
+      Date.parse(segment.segmentStart) + 1,
+    );
+    expect(coverage.active).toBeNull();
+    expect(coverage.segments).toHaveLength(1);
+    expect(coverage.segments[0]).toMatchObject({
+      segmentStart: segment.segmentStart,
+      state: 'complete',
+      cachedBytes: body.length,
+      thumbnailStart: '1970-06-03T01:53:29Z',
+      thumbnailEnd: '1970-06-03T01:53:29Z',
+    });
+
+    // The cache shares the preview lifetime: pruning the segment drops both.
+    await service.prune(Date.parse('1970-06-10T00:00:00Z'));
+    await expect(
+      service.cachedFile({ channel: segment.channel, segmentStart: segment.segmentStart }),
+    ).resolves.toBeNull();
+  });
+
+  it('does not publish a partial download as a playback cache', async () => {
+    const dir = await tempDir();
+    dirs.push(dir);
+    const child = fakeChild();
+    const download = fakeDownloadClient();
+    const spawnImpl = vi.fn(() => child) as unknown as typeof spawn;
+    const service = new ThumbnailIndexService({
+      config: TEST_CONFIG,
+      client: download.client,
+      ffmpegPath: 'ffmpeg',
+      dir,
+      spawnImpl,
+    });
+
+    const running = service.index(SEGMENT);
+    await waitForSpawn(spawnImpl);
+    download.streams[0]!.write(Buffer.concat([Buffer.from('IMKH'), Buffer.alloc(60, 1)]));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    child.emit('close', 0);
+    await service.cancel();
+    await running;
+
+    await expect(
+      service.cachedFile({ channel: SEGMENT.channel, segmentStart: SEGMENT.segmentStart }),
+    ).resolves.toBeNull();
   });
 });
 

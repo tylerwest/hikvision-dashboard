@@ -19,6 +19,8 @@ export interface ScheduledTaskActivePass extends ScheduledTaskSegment {
   startedAt: string;
   elapsedMs: number;
   bytesRead: number;
+  expectedBytes: number | null;
+  cachedBytes: number;
   lastDataAt: string | null;
   noDataForMs: number | null;
   lastFrameAt: string | null;
@@ -51,6 +53,8 @@ export interface ScheduledTasksDocument {
   held: boolean;
   retentionDays: number;
   storageBytes: number;
+  /** Bytes of cached full segments under the preview directory. */
+  cachedBytes: number;
   intervalSeconds: number;
   updatedAt: string;
 }

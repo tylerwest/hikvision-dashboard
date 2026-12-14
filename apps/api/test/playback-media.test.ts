@@ -97,6 +97,64 @@ describe('PlaybackMediaService', () => {
     expect(child.kill).toHaveBeenCalled();
   });
 
+  it('plays a cached segment from disk without touching the device', async () => {
+    const child = fakeChild();
+    const spawnImpl = vi.fn(() => child) as unknown as typeof spawn;
+    const downloads = fakeDownloads();
+    const beforeOpen = vi.fn();
+    const cachedFile = vi.fn(async () => '/data/thumbnails/1/123/segment.imkh');
+    const service = new PlaybackMediaService({
+      config: TEST_CONFIG,
+      ffmpegPath: 'ffmpeg',
+      downloadClient: downloads.client,
+      segmentCache: { cachedFile },
+      spawnImpl,
+      beforeOpen,
+    });
+
+    const opened = await service.open(openRequest);
+
+    expect(cachedFile).toHaveBeenCalledWith({
+      channel: 1,
+      segmentStart: '1970-06-03T01:53:29Z',
+    });
+    expect(downloads.calls).toHaveLength(0);
+    expect(beforeOpen).not.toHaveBeenCalled();
+    expect(service.usesDevice()).toBe(false);
+    const args = spawnImpl.mock.calls[0]?.[1] as string[];
+    expect(args[args.indexOf('-i') + 1]).toBe('/data/thumbnails/1/123/segment.imkh');
+    expect(args[args.indexOf('-ss') + 1]).toBe('10.000');
+
+    child.stdout.write(Buffer.from('mp4-frame'));
+    await new Promise((resolve) => setImmediate(resolve));
+    opened.stop();
+  });
+
+  it('keeps previews running across a gap in cached playback', async () => {
+    const clock = { now: 1_000_000 };
+    const now = vi.spyOn(Date, 'now').mockImplementation(() => clock.now);
+    const child = fakeChild();
+    const beforeOpen = vi.fn();
+    const service = new PlaybackMediaService({
+      config: TEST_CONFIG,
+      ffmpegPath: 'ffmpeg',
+      downloadClient: fakeDownloads().client,
+      segmentCache: { cachedFile: async () => '/data/thumbnails/1/123/segment.imkh' },
+      spawnImpl: vi.fn(() => child) as unknown as typeof spawn,
+      beforeOpen,
+    });
+
+    const opened = await service.open(openRequest);
+    child.stdout.write(Buffer.from('mp4-frame'));
+    await new Promise((resolve) => setImmediate(resolve));
+    clock.now += 5_000;
+    child.stdout.write(Buffer.from('mp4-frame'));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(beforeOpen).not.toHaveBeenCalled();
+    opened.stop();
+    now.mockRestore();
+  });
+
   it('stops a pending preview pass before opening its stream', async () => {
     const order: string[] = [];
     const child = fakeChild();
@@ -494,6 +552,59 @@ describe('PlaybackMediaService', () => {
     });
     expect(deleted.statusCode).toBe(204);
     expect(stopActive).toHaveBeenCalledTimes(1);
+    await built.app.close();
+  });
+
+  it('reports timeline coverage for the requested window', async () => {
+    const coverage = vi.fn(async () => ({
+      intervalSeconds: 10,
+      active: null,
+      segments: [
+        {
+          segmentStart: '1970-05-11T22:44:22Z',
+          segmentEnd: '1970-05-11T23:22:21Z',
+          state: 'complete' as const,
+          frames: 2,
+          thumbnailStart: '1970-05-11T22:44:22Z',
+          thumbnailEnd: '1970-05-11T22:44:32Z',
+          cachedBytes: 1024,
+        },
+      ],
+    }));
+    const built = buildTestApp({
+      playbackThumbnails: {
+        coverage,
+        reconcile: async () => undefined,
+        prune: async () => undefined,
+        cancel: async () => undefined,
+      } as never,
+      thumbnailScheduler: { start: () => undefined, stop: () => undefined } as never,
+      authenticate: async () => true,
+    });
+    const { sid } = await loginWithCsrf(built.app);
+
+    const response = await built.app.inject({
+      method: 'GET',
+      url: '/api/playback/segments?channel=1&start=1970-05-11T00:00:00Z&end=1970-05-11T23:59:59Z',
+      cookies: { sid },
+    });
+    expect(response.statusCode).toBe(200);
+    expect(response.headers['cache-control']).toBe('private, no-store');
+    expect(response.json()).toMatchObject({
+      segments: [{ cachedBytes: 1024, state: 'complete' }],
+    });
+    expect(coverage).toHaveBeenCalledWith(
+      1,
+      Date.parse('1970-05-11T00:00:00Z'),
+      Date.parse('1970-05-11T23:59:59Z'),
+    );
+
+    const invalid = await built.app.inject({
+      method: 'GET',
+      url: '/api/playback/segments?channel=1&start=nope&end=1970-05-11T23:59:59Z',
+      cookies: { sid },
+    });
+    expect(invalid.statusCode).toBe(400);
     await built.app.close();
   });
 

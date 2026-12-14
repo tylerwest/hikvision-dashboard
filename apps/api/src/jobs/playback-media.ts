@@ -47,6 +47,14 @@ export interface PlaybackMediaServiceOptions {
   ffmpegPath: string;
   /** ISAPI download client; playback never opens the recorded RTSP slot. */
   downloadClient: PlaybackDownloadClient;
+  /**
+   * Full-segment cache written by the preview indexer. A cached segment is
+   * remuxed from disk, so a seek costs a local decode instead of a device
+   * download and no device bandwidth is used while it plays.
+   */
+  segmentCache?: {
+    cachedFile(segment: { channel: number; segmentStart: string }): Promise<string | null>;
+  };
   logger?: PlaybackMediaLogger;
   /** Called before a new stream opens; awaited so its ffmpeg exits first. */
   beforeOpen?: () => void | Promise<void>;
@@ -84,6 +92,7 @@ export class PlaybackMediaService {
   private readonly config: AppConfig;
   private readonly ffmpegPath: string;
   private readonly downloadClient: PlaybackDownloadClient;
+  private readonly segmentCache: PlaybackMediaServiceOptions['segmentCache'];
   private readonly logger: PlaybackMediaServiceOptions['logger'];
   private readonly beforeOpen: (() => void | Promise<void>) | undefined;
   private readonly onIdle: (() => void) | undefined;
@@ -104,11 +113,17 @@ export class PlaybackMediaService {
   /** Fires once a session stops so a queued preview can start. */
   private idleTimer: ReturnType<typeof setTimeout> | undefined;
   private shutdown = false;
+  /**
+   * Whether the open session reads the device (download) rather than the
+   * local cache. Background previews may run alongside a cache playback.
+   */
+  private usingDevice = true;
 
   constructor(options: PlaybackMediaServiceOptions) {
     this.config = options.config;
     this.ffmpegPath = options.ffmpegPath;
     this.downloadClient = options.downloadClient;
+    this.segmentCache = options.segmentCache;
     this.logger = options.logger;
     this.beforeOpen = options.beforeOpen;
     this.onIdle = options.onIdle;
@@ -138,6 +153,14 @@ export class PlaybackMediaService {
     return this.active !== undefined && Date.now() - this.lastActivityAt < PLAYBACK_IDLE_MS;
   }
 
+  /**
+   * True when the open session is reading the device. A cache playback reads
+   * only the disk, so background previews can keep the device busy.
+   */
+  usesDevice(): boolean {
+    return this.isActive() && this.usingDevice;
+  }
+
   async open(request: PlaybackSourceInput): Promise<PlaybackMediaOpenResult> {
     if (this.shutdown) {
       throw new Error('playback media is shutting down');
@@ -152,15 +175,28 @@ export class PlaybackMediaService {
     const isCurrent = () => this.currentOpenId === openId;
     let sessionRef: ActiveSession | undefined;
     try {
-      // Free the device bandwidth before opening: a preview pass would
-      // otherwise compete with the very media the user is waiting for.
-      try {
-        await this.beforeOpen?.();
-      } catch (error) {
-        this.logger?.warn(
-          { channel: request.channel, reason: redactRtsp(String(error)) },
-          'playback beforeOpen failed',
-        );
+      // A cached segment is served from disk: no device bandwidth is needed,
+      // so a preview pass may keep running in the background.
+      const cacheFile =
+        (request.segmentStart
+          ? await this.segmentCache
+              ?.cachedFile({ channel: request.channel, segmentStart: request.segmentStart })
+              .catch(() => null)
+          : null) ?? null;
+      if (cacheFile) {
+        this.usingDevice = false;
+      } else {
+        this.usingDevice = true;
+        // Free the device bandwidth before opening: a preview pass would
+        // otherwise compete with the very media the user is waiting for.
+        try {
+          await this.beforeOpen?.();
+        } catch (error) {
+          this.logger?.warn(
+            { channel: request.channel, reason: redactRtsp(String(error)) },
+            'playback beforeOpen failed',
+          );
+        }
       }
 
       // Stop the previous session and wait for its ffmpeg to actually exit
@@ -175,20 +211,23 @@ export class PlaybackMediaService {
         throw new Error('playback open superseded');
       }
 
-      const uri = devicePlaybackUriFor(this.config, {
-        channel: request.channel,
-        start: request.start,
-        end: request.end,
-        ...(request.segmentStart ? { segmentStart: request.segmentStart } : {}),
-        ...(request.playbackUri ? { playbackUri: request.playbackUri } : {}),
-      });
       const offsetSeconds = offsetWithin(request);
       const controller = new AbortController();
-      const response = await this.startDownload(uri, controller.signal);
-      if (!isCurrent()) {
-        controller.abort();
-        response.stream.destroy();
-        throw new Error('playback open superseded');
+      let response: Awaited<ReturnType<PlaybackMediaService['startDownload']>> | null = null;
+      if (!cacheFile) {
+        const uri = devicePlaybackUriFor(this.config, {
+          channel: request.channel,
+          start: request.start,
+          end: request.end,
+          ...(request.segmentStart ? { segmentStart: request.segmentStart } : {}),
+          ...(request.playbackUri ? { playbackUri: request.playbackUri } : {}),
+        });
+        response = await this.startDownload(uri, controller.signal);
+        if (!isCurrent()) {
+          controller.abort();
+          response.stream.destroy();
+          throw new Error('playback open superseded');
+        }
       }
 
       this.lastActivityAt = 0;
@@ -219,18 +258,22 @@ export class PlaybackMediaService {
         if (isCurrent()) {
           this.clearIdleTimer();
           this.opening = false;
+          this.usingDevice = true;
         }
         if (this.active === session) this.active = undefined;
         controller.abort();
-        response.stream.destroy();
+        response?.stream.destroy();
         const child = currentChild;
         if (!child) {
           finishDone();
           output.destroy();
         } else {
-          // Close stdin first so ffmpeg flushes what it already has, then ask
-          // it to exit; a wedged child is forced only as a last resort.
+          // Close both pipes first: an unread stdout pipe blocks ffmpeg in
+          // write(), where it ignores SIGTERM until the kill timeout. Closing
+          // stdin lets it flush; destroying stdout unblocks it so the kill
+          // lands immediately. A wedged child is still forced as a last resort.
           child.stdin?.end();
+          child.stdout?.destroy();
           child.kill();
           output.resume();
           killTimer = setTimeout(() => child.kill('SIGKILL'), EXIT_GRACE_MS);
@@ -246,18 +289,24 @@ export class PlaybackMediaService {
       };
       sessionRef = session;
 
-      const child = this.spawnImpl(this.ffmpegPath, playbackArguments(offsetSeconds), {
-        stdio: ['pipe', 'pipe', 'pipe'],
-        windowsHide: true,
-      });
+      const child = this.spawnImpl(
+        this.ffmpegPath,
+        playbackArguments(offsetSeconds, cacheFile ?? 'pipe:0'),
+        {
+          stdio: ['pipe', 'pipe', 'pipe'],
+          windowsHide: true,
+        },
+      );
       currentChild = child;
       // A dead child breaks the pipe; the close handler reports it.
       child.stdin?.on('error', () => undefined);
+      if (cacheFile) child.stdin?.end();
 
       const finishSession = (error?: Error) => {
         if (isCurrent()) {
           this.opening = false;
           this.clearIdleTimer();
+          this.usingDevice = true;
         }
         if (this.active === session) this.active = undefined;
         finishDone();
@@ -268,40 +317,43 @@ export class PlaybackMediaService {
 
       // A device that accepts the request and then sends nothing must not
       // hold the player open forever.
-      const watchdog = setTimeout(() => {
-        if (stopped || inputBytes > 0) return;
-        this.logger?.warn(
-          { channel: request.channel, offsetSeconds, ms: Date.now() - openedAt },
-          'playback download sent no data',
-        );
-        stop();
-        output.destroy(new Error('the device sent no recorded data'));
-      }, FIRST_INPUT_MS);
-      watchdog.unref?.();
-
-      response.stream.on('data', (chunk: Buffer) => {
-        inputBytes += chunk.length;
-        if (inputBytes === chunk.length) {
-          this.logger?.info(
-            {
-              channel: request.channel,
-              offsetSeconds,
-              msToFirstByte: Date.now() - openedAt,
-            },
-            'playback download started',
+      let watchdog: ReturnType<typeof setTimeout> | undefined;
+      if (response) {
+        watchdog = setTimeout(() => {
+          if (stopped || inputBytes > 0) return;
+          this.logger?.warn(
+            { channel: request.channel, offsetSeconds, ms: Date.now() - openedAt },
+            'playback download sent no data',
           );
-        }
-        clearTimeout(watchdog);
-      });
-      response.stream.on('error', (error) => {
-        if (stopped) return;
-        finishSession(
-          new Error(
-            `download failed: ${redactRtsp(error instanceof Error ? error.message : String(error))}`,
-          ),
-        );
-      });
-      response.stream.pipe(child.stdin!);
+          stop();
+          output.destroy(new Error('the device sent no recorded data'));
+        }, FIRST_INPUT_MS);
+        watchdog.unref?.();
+
+        response.stream.on('data', (chunk: Buffer) => {
+          inputBytes += chunk.length;
+          if (inputBytes === chunk.length) {
+            this.logger?.info(
+              {
+                channel: request.channel,
+                offsetSeconds,
+                msToFirstByte: Date.now() - openedAt,
+              },
+              'playback download started',
+            );
+          }
+          clearTimeout(watchdog);
+        });
+        response.stream.on('error', (error) => {
+          if (stopped) return;
+          finishSession(
+            new Error(
+              `download failed: ${redactRtsp(error instanceof Error ? error.message : String(error))}`,
+            ),
+          );
+        });
+        response.stream.pipe(child.stdin!);
+      }
 
       child.stdout?.on('data', (chunk: Buffer) => {
         if (!anyOutput) {
@@ -309,6 +361,7 @@ export class PlaybackMediaService {
             {
               channel: request.channel,
               offsetSeconds,
+              source: cacheFile ? 'cache' : 'device',
               inputBytes,
               msToFirstFrame: Date.now() - openedAt,
             },
@@ -333,11 +386,17 @@ export class PlaybackMediaService {
         if (stopped) return;
         finishSession(error);
       });
+      // A stopped session only needs the process gone, not its stdio drained:
+      // waiting for 'close' here held DELETE for the full kill timeout when the
+      // client had already stopped reading the media pipe.
+      child.on('exit', () => {
+        if (stopped) finishDone();
+      });
       child.on('close', (code) => {
         if (currentChild === child) currentChild = undefined;
-        clearTimeout(watchdog);
+        if (watchdog !== undefined) clearTimeout(watchdog);
         clearKillTimer();
-        response.stream.destroy();
+        response?.stream.destroy();
         if (stopped) {
           finishDone();
           output.destroy();
@@ -372,7 +431,10 @@ export class PlaybackMediaService {
       // Only this open's own session may be stopped here: a successor that
       // already took over keeps its active session and opening state.
       if (sessionRef && this.active === sessionRef) sessionRef.stop();
-      if (isCurrent()) this.opening = false;
+      if (isCurrent()) {
+        this.opening = false;
+        this.usingDevice = true;
+      }
       throw error;
     }
   }
@@ -430,7 +492,13 @@ export class PlaybackMediaService {
     if (this.currentOpenId !== openId) return;
     this.opening = false;
     const now = Date.now();
-    if (this.lastActivityAt !== 0 && now - this.lastActivityAt >= PLAYBACK_IDLE_MS) {
+    // Only a device stream competes with previews. Cached playback reads disk
+    // and may be bursty, so a gap between its chunks must not cancel a pass.
+    if (
+      this.usingDevice &&
+      this.lastActivityAt !== 0 &&
+      now - this.lastActivityAt >= PLAYBACK_IDLE_MS
+    ) {
       try {
         void Promise.resolve(this.beforeOpen?.()).catch((error) => {
           this.logger?.warn({ reason: redactRtsp(String(error)) }, 'playback resume hook failed');
@@ -525,7 +593,7 @@ function offsetWithin(request: PlaybackSourceInput): number {
  * reached by discarding packets from the segment head, which is exact and
  * costs only the device read time.
  */
-export function playbackArguments(offsetSeconds: number): string[] {
+export function playbackArguments(offsetSeconds: number, input = 'pipe:0'): string[] {
   return [
     '-hide_banner',
     '-nostdin',
@@ -535,7 +603,7 @@ export function playbackArguments(offsetSeconds: number): string[] {
     '-f',
     'mpeg',
     '-i',
-    'pipe:0',
+    input,
     '-ss',
     Math.max(0, offsetSeconds).toFixed(3),
     '-map',
@@ -561,4 +629,6 @@ export interface PlaybackMedia {
   isBusy?(): boolean;
   /** True only while the bridge is actually delivering frames. */
   isStreaming?(): boolean;
+  /** True while the open session reads the device rather than the local cache. */
+  usesDevice?(): boolean;
 }

@@ -1,8 +1,16 @@
 'use client';
 
-import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react';
+import {
+  Fragment,
+  useEffect,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type PointerEvent,
+} from 'react';
 import { useTimelinePreview } from '@/hooks/use-timeline-preview';
 import { clamp, formatClock } from '@/lib/dates';
+import type { PlaybackSegmentsDocument } from '@/lib/playback-status';
 import { recordingDurationSeconds, type RecordingItem } from '@/lib/recordings';
 
 const MIN_SPAN_MS = 10_000;
@@ -18,6 +26,8 @@ export interface PlaybackTimelineProps {
   onSeek: (atMs: number) => void;
   /** While connecting or starting, seeking is gated off. */
   disabled?: boolean;
+  /** Cached segments, generated preview spans, and the active generator pass. */
+  status?: PlaybackSegmentsDocument | null;
 }
 
 export function PlaybackTimeline({
@@ -28,6 +38,7 @@ export function PlaybackTimeline({
   selectedUri,
   onSeek,
   disabled = false,
+  status = null,
 }: PlaybackTimelineProps) {
   const trackRef = useRef<HTMLDivElement | null>(null);
   const [view, setView] = useState({ start: dayStartMs, end: dayEndMs });
@@ -209,6 +220,24 @@ export function PlaybackTimeline({
     };
   });
 
+  const statusByStart = new Map<number, NonNullable<typeof status>['segments'][number]>();
+  for (const item of status?.segments ?? []) {
+    statusByStart.set(Date.parse(item.segmentStart), item);
+  }
+  const active = status?.active ?? null;
+  let activeMs: number | null = null;
+  if (active) {
+    const activeStart = Date.parse(active.segmentStart);
+    const activeEnd = Date.parse(active.segmentEnd);
+    const progress =
+      active.expectedBytes && active.expectedBytes > 0
+        ? clamp(active.bytesRead / active.expectedBytes, 0, 1)
+        : active.cachedBytes > 0
+          ? 1
+          : 0;
+    activeMs = activeStart + clamp(progress, 0, 1) * Math.max(0, activeEnd - activeStart);
+  }
+
   return (
     <section className="panel playback-timeline" aria-labelledby="timeline-title">
       <div className="panel-heading">
@@ -299,20 +328,62 @@ export function PlaybackTimeline({
             const right = toRatio(end);
             const width = right - left;
             if (width <= 0) return null;
+            const preview = statusByStart.get(start);
+            const cached = (preview?.cachedBytes ?? 0) > 0;
+            const previewStart = preview?.thumbnailStart
+              ? Date.parse(preview.thumbnailStart)
+              : null;
+            const previewEnd = preview?.thumbnailEnd ? Date.parse(preview.thumbnailEnd) : null;
             return (
-              <span
-                key={recording.playbackUri}
-                className={`timeline-segment${
-                  selectedUri === recording.playbackUri ? ' selected' : ''
-                }`}
-                style={{ left: `${left * 100}%`, width: `${width * 100}%` }}
-                title={`${formatClock(start)}–${formatClock(end)} (${Math.round(
-                  recordingDurationSeconds(recording) / 60,
-                )} min)`}
-                aria-hidden="true"
-              />
+              <Fragment key={recording.playbackUri}>
+                <span
+                  className={`timeline-segment${
+                    selectedUri === recording.playbackUri ? ' selected' : ''
+                  }${cached ? ' cached' : ''}`}
+                  style={{ left: `${left * 100}%`, width: `${width * 100}%` }}
+                  title={`${formatClock(start)}–${formatClock(end)} (${Math.round(
+                    recordingDurationSeconds(recording) / 60,
+                  )} min)${cached ? ' · cached for instant seek' : ''}`}
+                  aria-hidden="true"
+                />
+                {previewStart !== null &&
+                previewEnd !== null &&
+                previewEnd >= view.start &&
+                previewStart <= view.end ? (
+                  <span
+                    className="timeline-previews"
+                    style={{
+                      left: `${toRatio(previewStart) * 100}%`,
+                      width: `${Math.max(0, toRatio(previewEnd) - toRatio(previewStart)) * 100}%`,
+                    }}
+                    title="Preview frames generated"
+                    aria-hidden="true"
+                  />
+                ) : null}
+              </Fragment>
             );
           })}
+
+          {activeMs !== null && activeMs >= view.start && activeMs <= view.end ? (
+            <>
+              <span
+                className="timeline-generator"
+                style={{ left: `${toRatio(activeMs) * 100}%` }}
+                title="Generating previews and cache"
+                aria-hidden="true"
+              />
+              <span
+                className="timeline-generator-label"
+                style={{
+                  left: `${toRatio(activeMs) * 100}%`,
+                  transform: toRatio(activeMs) > 0.85 ? 'translateX(-100%)' : 'translateX(-50%)',
+                }}
+                aria-hidden="true"
+              >
+                Previews
+              </span>
+            </>
+          ) : null}
 
           {markerMs !== null ? (
             <span
@@ -367,7 +438,7 @@ export function PlaybackTimeline({
       ) : (
         <p className="muted small timeline-empty">
           {recordings.length} recording{recordings.length === 1 ? '' : 's'} · click or drag to seek
-          · scroll to zoom
+          · scroll to zoom · green = cached, bar = previews
         </p>
       )}
     </section>

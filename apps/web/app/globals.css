@@ -1646,6 +1646,51 @@ h2 {
   border-color: #7dd3fc;
 }
 
+/* A cached segment is remuxed from disk, so seeking inside it is instant. */
+.timeline-segment.cached {
+  background: linear-gradient(180deg, rgba(74, 222, 128, 0.6), rgba(22, 163, 74, 0.4));
+  border-color: rgba(74, 222, 128, 0.75);
+}
+
+.timeline-segment.cached.selected {
+  background: linear-gradient(180deg, rgba(134, 239, 172, 0.85), rgba(74, 222, 128, 0.6));
+  border-color: #86efac;
+}
+
+/* Stored preview frames: the span the background pass has already indexed. */
+.timeline-previews {
+  background: rgba(226, 232, 240, 0.75);
+  border-radius: 2px;
+  bottom: 8px;
+  height: 3px;
+  pointer-events: none;
+  position: absolute;
+}
+
+/* Live position of the preview/cache pass inside its current segment. */
+.timeline-generator {
+  background: #4ade80;
+  bottom: 12px;
+  box-shadow: 0 0 0 2px rgba(74, 222, 128, 0.25);
+  pointer-events: none;
+  position: absolute;
+  top: 30px;
+  width: 2px;
+}
+
+.timeline-generator-label {
+  background: #4ade80;
+  border-radius: 3px;
+  color: #04070d;
+  font-size: 0.6rem;
+  font-weight: 700;
+  padding: 1px 4px;
+  pointer-events: none;
+  position: absolute;
+  top: 2px;
+  white-space: nowrap;
+}
+
 .timeline-playhead {
   background: #f97316;
   bottom: 0;
