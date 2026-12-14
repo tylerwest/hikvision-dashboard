@@ -567,7 +567,8 @@ export function usePlaybackController() {
 
   const handleChangeChannel = (nextChannel: number) => {
     setChannel(nextChannel);
-    setSelectedDay(null);
+    // The day is an archive position, not a per-channel choice: switching
+    // channel keeps it so the operator can compare the same day across cameras.
     setSelected(null);
     setPositionMs(null);
     setPlaying(false);

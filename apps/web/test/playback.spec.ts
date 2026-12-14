@@ -633,6 +633,24 @@ test.describe('Playback UI (mocked device)', () => {
     expect(video.suggestedFilename()).toMatch(/\.mp4$/);
   });
 
+  test('keeps the selected day when switching channels', async ({ page }) => {
+    await installMockEnvironment(page);
+
+    await page.goto('/playback');
+    await waitForDeviceDay(page);
+    const day = page.getByRole('gridcell', { name: /11.*has recordings/ });
+    await day.click();
+    await expect(day).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.locator('.recording-item')).toHaveCount(2);
+
+    const channel = page.locator('select[aria-label="Playback channel"]').first();
+    await channel.selectOption('2');
+    await expect(channel).toHaveValue('2');
+    // The same day stays selected and its segment list stays on screen.
+    await expect(day).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.locator('.recording-item')).toHaveCount(2);
+  });
+
   test('keeps an established player running during a segment download', async ({ page }) => {
     const { playbackStops, exportRequests, downloadEvents, clientEvents } =
       await installMockEnvironment(page);
