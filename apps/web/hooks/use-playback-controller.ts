@@ -194,8 +194,8 @@ export function usePlaybackController() {
     setSelectedDay(current.getUTCDate());
   }, [health.data, deepLink.startMs]);
 
-  // A day with recordings opens on the newest segment and plays it from the
-  // start. A deep link overrides that and starts at the requested event time.
+  // A day with recordings opens on the newest segment, ready to play, without
+  // taking the device. A deep link overrides that and starts at the event time.
   useEffect(() => {
     const items = recordingList;
     if (items.length === 0) {
@@ -257,6 +257,7 @@ export function usePlaybackController() {
     void playback.stop();
   };
 
+  /** Clicking a segment opens it from its first second and starts playing. */
   const handleSelectRecording = (recording: RecordingItem) => {
     reportClientEvent({
       type: 'playback.select',

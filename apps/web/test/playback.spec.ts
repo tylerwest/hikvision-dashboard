@@ -1100,6 +1100,29 @@ test.describe('Playback UI (mocked device)', () => {
     expect(back.start).toBe('1970-05-11T22:29:59Z');
   });
 
+  test('opens a clicked segment at its start and starts playing', async ({ page }) => {
+    const { playbackRequests } = await installMockEnvironment(page, [SEGMENT, SECOND_SEGMENT]);
+
+    await page.goto('/playback');
+    await waitForDeviceDay(page);
+    await page.getByRole('gridcell', { name: /11.*has recordings/ }).click();
+
+    // The day opens on its newest segment without taking the device; clicking
+    // the older row opens that recording from its own first second.
+    const older = page.locator('.recording-item', { hasText: '22:00:00' });
+    await older.click();
+
+    await expect.poll(() => playbackRequests.length).toBe(1);
+    expect(JSON.parse(playbackRequests[0] ?? '{}')).toMatchObject({
+      channel: 1,
+      start: SECOND_SEGMENT.start,
+      segmentStart: SECOND_SEGMENT.start,
+      playbackUri: SECOND_SEGMENT.playbackUri,
+    });
+    await expect(older).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.locator('.transport-play')).toHaveAttribute('aria-label', 'Pause');
+  });
+
   test('crosses into the next recording when skipping forward at its end', async ({ page }) => {
     const { playbackRequests } = await installMockEnvironment(page, [
       SEGMENT,
