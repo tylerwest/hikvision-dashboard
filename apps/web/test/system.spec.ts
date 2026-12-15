@@ -461,7 +461,7 @@ test.describe('Read-only system pages (mocked device)', () => {
     );
   });
 
-  test('keeps the System sub-navigation reachable when collapsed', async ({ page }) => {
+  test('shows only top-level icons when collapsed and expands on icon click', async ({ page }) => {
     await installSystemMocks(page);
     await page.goto('/system');
     await page.evaluate(() => {
@@ -474,10 +474,20 @@ test.describe('Read-only system pages (mocked device)', () => {
       'false',
     );
 
-    const subnav = page.getByRole('navigation', { name: 'System pages' });
-    await expect(subnav.getByRole('link')).toHaveCount(8);
-    await subnav.getByRole('link', { name: 'Storage', exact: true }).click();
-    await expect(page.getByRole('heading', { name: 'Storage', level: 1 })).toBeVisible();
+    const mainnav = page.getByRole('navigation', { name: 'Main navigation' });
+    await expect(mainnav.getByRole('link')).toHaveCount(5);
+    for (const link of await mainnav.getByRole('link').all()) {
+      await expect(link.locator('.nav-label')).toBeHidden();
+      await expect(link.locator('.nav-icon')).toBeVisible();
+    }
+    await expect(page.getByRole('navigation', { name: 'System pages' })).toBeHidden();
+
+    await mainnav.getByRole('link', { name: 'Channels' }).click();
+    await expect(page.getByRole('button', { name: 'Collapse sidebar' })).toHaveAttribute(
+      'aria-expanded',
+      'true',
+    );
+    await expect(page.getByRole('heading', { name: 'Channels', level: 1 })).toBeVisible();
     expect(
       await page.evaluate(() => (window as unknown as { __noReload?: boolean }).__noReload),
     ).toBe(true);

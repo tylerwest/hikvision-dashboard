@@ -7,9 +7,14 @@ const STORAGE_KEY = 'nvr.sidebar.collapsed';
 interface ShellState {
   collapsed: boolean;
   toggle: () => void;
+  expand: () => void;
 }
 
-const ShellContext = createContext<ShellState>({ collapsed: false, toggle: () => {} });
+const ShellContext = createContext<ShellState>({
+  collapsed: false,
+  toggle: () => {},
+  expand: () => {},
+});
 
 export function useShell() {
   return useContext(ShellContext);
@@ -42,8 +47,17 @@ export function ShellFrame({ children }: { children: ReactNode }) {
     });
   }
 
+  function expand() {
+    setCollapsed(false);
+    try {
+      window.localStorage.setItem(STORAGE_KEY, 'false');
+    } catch {
+      // The preference still applies for this page view.
+    }
+  }
+
   return (
-    <ShellContext.Provider value={{ collapsed, toggle }}>
+    <ShellContext.Provider value={{ collapsed, toggle, expand }}>
       <div className={`shell${collapsed ? ' is-collapsed' : ''}`}>{children}</div>
     </ShellContext.Provider>
   );

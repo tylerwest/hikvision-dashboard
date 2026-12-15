@@ -176,8 +176,9 @@ second timer.
 - The sidebar has main nav Live / Playback / Channels / Events / System and,
   under System, a sub-nav starting with Configuration (Time, Network, Storage,
   Users, Audit, Device log, Tasks), with active-route highlighting. The
-  collapsed rail shows two-letter abbreviations (not icons), and the sub-nav
-  stays usable collapsed. The choice is remembered in this browser.
+  collapsed rail shows only top-level icons; clicking one expands the sidebar,
+  and the sub-nav is hidden while collapsed. The choice is remembered in this
+  browser.
 - Read views are available to the signed-in operator; writes are enabled for the
   same session and enforced server-side.
 
