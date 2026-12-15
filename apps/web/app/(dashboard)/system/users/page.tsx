@@ -4,11 +4,12 @@ import Link from 'next/link';
 import { Freshness } from '@/components/shell/freshness';
 import { useSystemUsers } from '@/hooks/use-system';
 import { queryFreshness, useSession } from '@/lib/query';
+import { SLOW_MS } from '@/lib/refresh';
 
 export default function SystemUsersPage() {
   const session = useSession();
   const users = useSystemUsers(session.data !== undefined);
-  const freshness = queryFreshness(users, { pollMs: 120_000 });
+  const freshness = queryFreshness(users, { pollMs: SLOW_MS });
 
   return (
     <>

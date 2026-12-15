@@ -9,6 +9,7 @@ import { WarningBanner } from '@/components/system/warning-banner';
 import { useSystemTime, useTimezones, useWarnings } from '@/hooks/use-system';
 import { useCanWrite } from '@/hooks/use-writes';
 import { queryFreshness } from '@/lib/query';
+import { STATUS_MS } from '@/lib/refresh';
 import { formatDeviceLocal } from '@/lib/system';
 
 export default function SystemTimePage() {
@@ -17,7 +18,7 @@ export default function SystemTimePage() {
   const warnings = useWarnings();
   const canWrite = useCanWrite();
   const data = time.data;
-  const freshness = queryFreshness(time, { pollMs: 30_000 });
+  const freshness = queryFreshness(time, { pollMs: STATUS_MS });
   const deviceLocal = formatDeviceLocal(data?.localTime);
   const offsetAt = deviceLocal.lastIndexOf(' (');
   const deviceTimeValue =

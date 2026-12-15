@@ -2,17 +2,18 @@
 
 import { formatClock } from '@/lib/dates';
 
-const RATES = [0.5, 1, 2, 4] as const;
+const RATES = [0.5, 1, 2, 4, 8, 16] as const;
 
 export interface TransportControlsProps {
   playing: boolean;
   rate: number;
   positionMs: number | null;
-  recordingStartMs: number;
   recordingEndMs: number;
   disabled: boolean;
+  canSkipPrevious: boolean;
+  canSkipNext: boolean;
   onTogglePlay: () => void;
-  onStep: (direction: -1 | 1) => void;
+  onSkipSegment: (direction: -1 | 1) => void;
   onRate: (rate: number) => void;
   onSkip: (seconds: number) => void;
   onSnapshot: () => void;
@@ -23,29 +24,27 @@ export function TransportControls({
   playing,
   rate,
   positionMs,
-  recordingStartMs,
   recordingEndMs,
   disabled,
+  canSkipPrevious,
+  canSkipNext,
   onTogglePlay,
-  onStep,
+  onSkipSegment,
   onRate,
   onSkip,
   onSnapshot,
   snapshotBusy = false,
 }: TransportControlsProps) {
-  const atStart = positionMs !== null && positionMs <= recordingStartMs + 1;
-  const atEnd = positionMs !== null && positionMs >= recordingEndMs - 1;
-
   return (
     <div className="transport" role="toolbar" aria-label="Playback controls">
       <div className="transport-group">
         <button
           type="button"
           className="button subtle transport-button"
-          onClick={() => onStep(-1)}
-          disabled={disabled || atStart}
-          aria-label="Previous frame"
-          title="Previous frame"
+          onClick={() => onSkipSegment(-1)}
+          disabled={disabled || !canSkipPrevious}
+          aria-label="Previous segment"
+          title="Previous segment"
         >
           ⏮
         </button>
@@ -79,10 +78,10 @@ export function TransportControls({
         <button
           type="button"
           className="button subtle transport-button"
-          onClick={() => onStep(1)}
-          disabled={disabled || atEnd}
-          aria-label="Next frame"
-          title="Next frame"
+          onClick={() => onSkipSegment(1)}
+          disabled={disabled || !canSkipNext}
+          aria-label="Next segment"
+          title="Next segment"
         >
           ⏭
         </button>

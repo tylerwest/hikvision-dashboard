@@ -2,6 +2,7 @@
 
 import { useQuery } from '@tanstack/react-query';
 import { apiFetch } from '../lib/api';
+import { FAST_MS, LIVE_MS, SLOW_MS, STATUS_MS } from '../lib/refresh';
 import type {
   SystemInfo,
   SystemNetwork,
@@ -27,8 +28,8 @@ export function useSystemThroughput() {
   return useQuery({
     queryKey: systemQueryKeys.throughput,
     queryFn: () => apiFetch<SystemThroughput>('/api/system/throughput'),
-    refetchInterval: 2_000,
-    staleTime: 1_000,
+    refetchInterval: FAST_MS,
+    staleTime: FAST_MS,
     retry: 1,
     refetchOnWindowFocus: true,
     placeholderData: (previous) => previous,
@@ -39,8 +40,8 @@ export function useSystemInfo() {
   return useQuery({
     queryKey: systemQueryKeys.info,
     queryFn: () => apiFetch<SystemInfo>('/api/system/info'),
-    refetchInterval: 30_000,
-    staleTime: 10_000,
+    refetchInterval: STATUS_MS,
+    staleTime: STATUS_MS,
     retry: 1,
     placeholderData: (previous) => previous,
   });
@@ -50,8 +51,8 @@ export function useSystemTime() {
   return useQuery({
     queryKey: systemQueryKeys.time,
     queryFn: () => apiFetch<SystemTime>('/api/system/time'),
-    refetchInterval: 30_000,
-    staleTime: 15_000,
+    refetchInterval: STATUS_MS,
+    staleTime: STATUS_MS,
     retry: 1,
     placeholderData: (previous) => previous,
   });
@@ -70,8 +71,8 @@ export function useSystemNetwork() {
   return useQuery({
     queryKey: systemQueryKeys.network,
     queryFn: () => apiFetch<SystemNetwork>('/api/system/network'),
-    refetchInterval: 60_000,
-    staleTime: 20_000,
+    refetchInterval: SLOW_MS,
+    staleTime: SLOW_MS,
     retry: 1,
     placeholderData: (previous) => previous,
   });
@@ -81,8 +82,8 @@ export function useSystemStorage() {
   return useQuery({
     queryKey: systemQueryKeys.storage,
     queryFn: () => apiFetch<SystemStorage>('/api/system/storage'),
-    refetchInterval: 60_000,
-    staleTime: 20_000,
+    refetchInterval: SLOW_MS,
+    staleTime: SLOW_MS,
     retry: 1,
     placeholderData: (previous) => previous,
   });
@@ -93,8 +94,8 @@ export function useSystemUsers(enabled = true) {
     queryKey: systemQueryKeys.users,
     queryFn: () => apiFetch<SystemUser[]>('/api/system/users'),
     enabled,
-    refetchInterval: 120_000,
-    staleTime: 60_000,
+    refetchInterval: SLOW_MS,
+    staleTime: SLOW_MS,
     retry: false,
     placeholderData: (previous) => previous,
   });
@@ -104,8 +105,8 @@ export function useWarnings() {
   return useQuery({
     queryKey: systemQueryKeys.warnings,
     queryFn: () => apiFetch<WarningsResponse>('/api/warnings'),
-    refetchInterval: 30_000,
-    staleTime: 10_000,
+    refetchInterval: LIVE_MS,
+    staleTime: LIVE_MS,
     retry: 1,
     placeholderData: (previous) => previous,
   });

@@ -5,6 +5,7 @@ import { Suspense, useEffect, useRef, useState } from 'react';
 import { Freshness } from '@/components/shell/freshness';
 import { LiveGrid } from '@/components/live/live-grid';
 import { queryFreshness, useChannels, useHealth, useStreams } from '@/lib/query';
+import { LIVE_MS } from '@/lib/refresh';
 import { formatStorage, formatStorageDetailed } from '@/lib/system';
 import type { HealthDocument } from '@/lib/types';
 
@@ -49,7 +50,7 @@ function DashboardPageInner() {
       <div className="page-heading">
         <div>
           <h1>Live</h1>
-          <p className="muted">Live video from the NVR. Click a tile to open it fullscreen.</p>
+          <p className="muted">Live video from the NVR. Double-click a tile for fullscreen.</p>
         </div>
       </div>
 
@@ -60,7 +61,7 @@ function DashboardPageInner() {
         total={total}
         freshness={queryFreshness(health, {
           timestamp: data?.checkedAt,
-          pollMs: 30_000,
+          pollMs: LIVE_MS,
         })}
       />
 

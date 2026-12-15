@@ -5,6 +5,7 @@ import { useState } from 'react';
 import { Freshness } from '@/components/shell/freshness';
 import { useAuditPage } from '@/hooks/use-writes';
 import { queryFreshness, useSession } from '@/lib/query';
+import { STATUS_MS } from '@/lib/refresh';
 import type { AuditEntry } from '@/lib/write/audit';
 
 const PAGE_SIZE = 25;
@@ -17,14 +18,14 @@ export default function AuditPage() {
   const total = audit.data?.total ?? 0;
   const shown = audit.data?.shown ?? 0;
   const pages = Math.max(1, Math.ceil(shown / PAGE_SIZE));
-  const freshness = queryFreshness(audit, { pollMs: 60_000 });
+  const freshness = queryFreshness(audit, { pollMs: STATUS_MS });
 
   return (
     <>
       <div className="page-heading">
         <div>
           <h1>Audit log</h1>
-          <p className="muted">Every change attempt, newest first.</p>
+          <p className="muted">Changes and restarts, newest first.</p>
         </div>
         <Link className="button subtle" href="/system">
           Back to system
@@ -53,10 +54,8 @@ export default function AuditPage() {
         </section>
       ) : total === 0 ? (
         <section className="panel empty-panel">
-          <h2>No writes yet</h2>
-          <p className="muted">
-            Successful and failed writes appear here after an administrator edits the device.
-          </p>
+          <h2>Nothing recorded yet</h2>
+          <p className="muted">Device changes and restarts appear here.</p>
         </section>
       ) : (
         <>

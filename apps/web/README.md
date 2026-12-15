@@ -56,30 +56,34 @@ the Fastify service so cookies and CSRF stay same-origin:
 
 ## Routes
 
-| Route                   | Purpose                                                               |
-| ----------------------- | --------------------------------------------------------------------- |
-| `/login`                | Credential form; generic failure message; returns to `?next=`.        |
-| `/setup`                | First-run NVR connection wizard; public only while unconfigured.      |
-| `/`                     | Authenticated dashboard with the live grid and health strip.          |
-| `/playback`             | Calendar, newest-first segments, timeline player, download.           |
-| `/events`               | Polled recent recordings with the documented delay.                   |
-| `/channels`             | All channels plus admin-only name/stream/plan/geometry editing.       |
-| `/system`               | Device identity, CPU/memory, uptime, warnings.                        |
-| `/system/configuration` | Stored NVR connection, preview retention/bandwidth, deployment facts. |
-| `/system/time`          | Device local time, time-zone editor, and NTP server config.           |
-| `/system/network`       | IP/mask/gateway, DNS servers, MAC address, and an UPnP toggle.        |
-| `/system/storage`       | Disk health, capacity, free space, rolling work mode.                 |
-| `/system/users`         | Admin-only device account list.                                       |
-| `/system/audit`         | Admin-only write audit log with a change summary.                     |
-| `/system/logs`          | Device log search by major/minor type and time range, CSV export.     |
-| `/system/tasks`         | Background timeline-preview task, queue, and storage summary.         |
-| `/offline`              | Cached PWA shell shown when the network is unavailable.               |
-| `/logout`               | Client-side logout action; also available from the user menu.         |
+| Route                   | Purpose                                                                               |
+| ----------------------- | ------------------------------------------------------------------------------------- |
+| `/login`                | Credential form; generic failure message; returns to `?next=`.                        |
+| `/setup`                | First-run NVR connection wizard; public only while unconfigured.                      |
+| `/`                     | Authenticated dashboard with the live grid and health strip.                          |
+| `/playback`             | Calendar, newest-first segments, timeline player, download.                           |
+| `/events`               | Recent recordings polled every 15 s.                                                  |
+| `/channels`             | All channels plus admin-only name/stream/plan/geometry editing.                       |
+| `/system`               | Device identity, CPU/memory, uptime, warnings.                                        |
+| `/system/configuration` | Stored NVR connection, preview retention/bandwidth, device restart, deployment facts. |
+| `/system/time`          | Device local time, time-zone editor, and NTP server config.                           |
+| `/system/network`       | IP/mask/gateway, DNS servers, MAC address, and an UPnP toggle.                        |
+| `/system/storage`       | Disk health, capacity, free space, rolling work mode.                                 |
+| `/system/users`         | Admin-only device account list.                                                       |
+| `/system/audit`         | Admin-only audit of device writes, app start, and observed NVR restarts.              |
+| `/system/logs`          | Device log search by major/minor type and time range, CSV export.                     |
+| `/system/tasks`         | Background timeline-preview task, queue, and preview/cached storage summary.          |
+| `/offline`              | Cached PWA shell shown when the network is unavailable.                               |
+| `/logout`               | Client-side logout action; also available from the user menu.                         |
 
 ## Live view
 
-- `components/live/live-grid.tsx` — 1/4/9/16 layouts, default 2×2, offline
-  placeholders, and focus state.
+- `components/live/live-grid.tsx` — 1/4/9/16 layouts, default 2×2, and focus
+  state. Only channels that are online and have a configured stream appear;
+  offline or unconfigured channels stay on Channels. The empty panel
+  distinguishes no configured channels from every channel being offline or
+  without a stream. On a phone the grid keeps two columns (one for 1×1), the
+  header and health strip are compacted, and the first tile sits near the fold.
 - `components/live/video-tile.tsx` — transport player, focus, fullscreen,
   snapshot, stop/retry, and status overlays.
 - `hooks/use-live-player.ts` - WebRTC playback with 1/2/4/8/16/30 s reconnect
@@ -109,10 +113,16 @@ the Fastify service so cookies and CSRF stay same-origin:
 
 `lib/query.ts` defines a TanStack Query provider-backed `useHealth()`:
 
-- polls every 30 s,
+- polls every 10 s,
 - keeps data fresh for 10 s,
 - retries once,
 - retains the previous document so the shell does not blank on an error.
+
+Every polled view takes its interval and `staleTime` from `lib/refresh.ts`, so
+views share one cadence (2 s live counters, 10 s health, 15 s status, 30 s slow
+system data, 60 s metadata). The justified non-poll cache TTLs (session 5 min,
+latest-recording lookup, unbounded system document cache) are not polling
+intervals.
 
 The header shows the device model, firmware, connection state, and current user.
 `useConnectionState()` is the single reading of health for the header, banner, and
@@ -138,9 +148,10 @@ second timer.
   A Bandwidth section caps background preview downloads (default: 70% of
   18 MB/s total from the NVR); the footer status bar shows the live
   inbound rate, polled every 2 s from container counters only.
-  A Device section restarts the NVR (confirmed, audited); live view and
-  playback recover on their own when it returns. NTP is configured on the
-  Time page.
+  A Device section restarts the NVR (confirmed, audited) and is styled as a
+  warning; live view and playback recover on their own when it returns. On a
+  desktop the panels sit in two columns so the main settings fit without
+  scrolling. NTP is configured on the Time page.
 - `components/shell/setup-gate.tsx` redirects a signed-in dashboard to `/setup`
   only when the API explicitly reports that configuration is missing or invalid.
 - `components/system/warning-banner.tsx` is shared by every system page. It
@@ -162,9 +173,11 @@ second timer.
   opens on the last hour, offers Last hour / Last 24 hours / Today presets, and
   exports the same filter as CSV (up to 1,000 entries). Times are the device
   clock, not the browser's.
-- The sidebar enables Live / Playback / Channels / System and adds a System
-  sub-nav (Time, Network, Storage, Users, Audit, Device log, Tasks) with
-  active-route highlighting.
+- The sidebar has main nav Live / Playback / Channels / Events / System and,
+  under System, a sub-nav starting with Configuration (Time, Network, Storage,
+  Users, Audit, Device log, Tasks), with active-route highlighting. The
+  collapsed rail shows two-letter abbreviations (not icons), and the sub-nav
+  stays usable collapsed. The choice is remembered in this browser.
 - Read views are available to the signed-in operator; writes are enabled for the
   same session and enforced server-side.
 
@@ -199,7 +212,8 @@ second timer.
   sends `expectedHash`; the API preserves unedited schedule fields.
 - `/channels` renders an **Edit channel** button per card;
   `/system/time` renders the time-zone editor and **NTP server** panel;
-  `/system/network` toggles UPnP; `/system/audit` renders the write log.
+  `/system/network` toggles UPnP; `/system/audit` renders the write, app-start,
+  and observed NVR restart log.
 - `components/editors/ntp-panel.tsx` saves the NTP server and tests it over UDP
   through the API. NTP is the only clock-setting path.
 - `components/system/timezone-panel.tsx` lists IANA time zones grouped by
@@ -216,9 +230,9 @@ second timer.
 ## Events, playback, and PWA
 
 - `components/events/recent-events.tsx` and `/events` show a 5/15/60-minute
-  window (default 15), ten rows per page, the archive source label, and a
-  device-clock window so archive timestamps align. Rows are de-duplicated by
-  playback URI.
+  window (default 15) refreshed every 15 s, ten rows per page, the archive
+  source label, and a device-clock window so archive timestamps align. Rows
+  are de-duplicated by playback URI.
 - `/playback` is one player and one recording at a time. The device's current day
   is selected on first load and its newest segment is selected and waiting;
   press Play to open it. If that day has no
@@ -236,14 +250,22 @@ second timer.
   the time they want. Hovering or dragging also shows a preview card from the
   server's background index; the card's clock is the frame's own source time,
   and a miss reads "Preview not ready" rather than showing a frame from another
-  time. A hover only reads the cache and never starts device work. `-10 s`/`+10 s`
-  can cross into the neighbouring segment. The recorded MSE path bounds its
-  buffer so a long segment does not restart the player when the browser quota is
-  reached.
+  time. A hover only reads the cache and never starts device work; the first
+  pointer position requests its frame immediately, and drag moves within the
+  same segment coalesce to one follow-up request. The stage is a fixed 16:9 box
+  capped at 42vh with a matching width cap (200 px minimum), so loading never
+  resizes the page. Speeds include 8× and 16×. Previous/Next segment buttons
+  jump to neighbouring segment starts and disable at the day edges;
+  `-10 s`/`+10 s` can cross into the neighbouring segment. Left/Right arrows
+  seek ±10 s, including when a transport button has focus, and are ignored in
+  text controls and links. The recorded MSE path bounds its buffer so a long
+  segment does not restart the player when the browser quota is reached.
 - `/system/tasks` shows the **Timeline previews** background task: the active
-  segment and progress, waiting queue, last result, device-busy pause,
-  and retention/storage summary. It polls while open and can pause or
-  resume the task. Previews run once the device is idle after startup.
+  segment and progress, waiting queue, last result, device-busy pause, and
+  preview/cached storage summary, including the **Cached segments** card
+  (formatted MB/KB, "Ready for instant playback" when populated). It polls
+  while open and can pause or resume the task. Previews run once the device is
+  idle after startup.
 - `public/manifest.webmanifest` and `public/sw.js` provide the installable PWA.
   The worker precaches the shell and excludes every `/api/` and `/ws/` request,
   so device data and credentials are never cached. `pwa-register.tsx` registers
@@ -341,7 +363,8 @@ stack.
 The playback suite (`test/playback.spec.ts`) mocks the recording, playback, and
 export APIs plus the media transport. It covers the calendar month view and
 recording-day marks, the timeline's segments/gaps and click/drag/wheel seek,
-play/pause, frame step, rate selection, snapshot download, and export job
+play/pause, segment skip, rate selection (0.5×–16×), arrow-key ±10 s, snapshot
+download, and export job
 polling and download. The player prefers a session `mediaPath` (fragmented MP4
 over MSE from `GET /api/playback/:stream/media`, remuxed by the API from the
 segment download); the mocked suite exercises the mocked WebRTC
@@ -349,13 +372,12 @@ transport, so the direct-MSE branch is covered by the live suite instead.
 
 `test/live-playback.spec.ts` is the live counterpart (Chromium only). It derives
 the current archive month/day from `/api/health` and `/api/recordings/days`,
-opens that day in the calendar, plays, seeks, changes rates, frame-steps,
+opens that day in the calendar, plays, seeks, changes rates, skips segments,
 downloads a snapshot, exports through the UI, and checks the downloaded MP4 with
 `ffprobe`. It needs an `ffmpeg`/`ffprobe` install and skips when ffprobe is
 missing; set `FFPROBE_PATH` (and `FFMPEG_PATH` for the API it starts) when they
 are not on `PATH`. Verified live 2026-12-01: playback start 0.5 s, seek 0.5 s,
-export H.264 2560×1440, 238 s. Frame step restarts the source by one second
-(~25 frames) because device timestamps are second-precision.
+export H.264 2560×1440, 238 s.
 
 The system suite (`test/system.spec.ts`) mocks the API and session and runs on
 Chromium. It covers live data on the system pages, the offline-channel

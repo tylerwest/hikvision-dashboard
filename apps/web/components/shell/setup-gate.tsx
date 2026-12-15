@@ -4,6 +4,7 @@ import { useQuery } from '@tanstack/react-query';
 import { useRouter } from 'next/navigation';
 import { useEffect, type ReactNode } from 'react';
 import { fetchSetupStatus } from '@/lib/setup';
+import { SLOW_MS } from '@/lib/refresh';
 
 /** Actionable copy for a ready app whose saved configuration is gone: the
  * setup wizard is not mounted there, so the operator must fix the file on
@@ -24,7 +25,7 @@ export function SetupGate({ children }: { children: ReactNode }) {
   const status = useQuery({
     queryKey: ['setup'],
     queryFn: fetchSetupStatus,
-    staleTime: 30_000,
+    staleTime: SLOW_MS,
     retry: false,
   });
 

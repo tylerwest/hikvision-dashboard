@@ -8,6 +8,7 @@ import { WarningBanner } from '@/components/system/warning-banner';
 import { useSystemInfo, useWarnings } from '@/hooks/use-system';
 import { apiFetch } from '@/lib/api';
 import { queryFreshness, useHealth, useSession } from '@/lib/query';
+import { STATUS_MS } from '@/lib/refresh';
 import { formatFreeSpace, formatUptime } from '@/lib/system';
 
 export default function SystemPage() {
@@ -17,7 +18,7 @@ export default function SystemPage() {
   const warnings = useWarnings();
   const data = info.data;
   const online = health.data?.channels.filter((channel) => channel.online).length ?? 0;
-  const freshness = queryFreshness(info, { pollMs: 30_000 });
+  const freshness = queryFreshness(info, { pollMs: STATUS_MS });
   const [diagnosticsBusy, setDiagnosticsBusy] = useState(false);
   const [diagnosticsError, setDiagnosticsError] = useState<string | null>(null);
 

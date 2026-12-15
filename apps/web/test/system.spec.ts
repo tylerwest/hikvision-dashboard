@@ -109,6 +109,7 @@ const TASKS_DOC = {
   held: false,
   retentionDays: 5,
   storageBytes: 2 * 1024 * 1024,
+  cachedBytes: 512 * 1024,
   intervalSeconds: 10,
   updatedAt: '2026-12-09T12:00:00Z',
 };
@@ -424,6 +425,13 @@ test.describe('Read-only system pages (mocked device)', () => {
     await expect(offlineCard.getByRole('button', { name: 'Open snapshot' })).toBeDisabled();
     await expect(offlineCard.getByRole('button', { name: 'Edit channel' })).toBeDisabled();
     await expect(offlineCard.getByRole('button', { name: 'Open live view' })).toBeDisabled();
+    await expect
+      .poll(() =>
+        offlineCard
+          .getByRole('button', { name: 'Edit channel' })
+          .evaluate((element) => getComputedStyle(element).cursor),
+      )
+      .toBe('not-allowed');
     await expect(page.getByText('Offline channels have no snapshot.')).toHaveCount(0);
   });
 
@@ -441,10 +449,96 @@ test.describe('Read-only system pages (mocked device)', () => {
     await expect(page.getByText('1 segment', { exact: true })).toBeVisible();
     await expect(page.getByText('2 MB', { exact: true })).toBeVisible();
     await expect(page.getByText('Kept for 5 days')).toBeVisible();
+    const previews = page.locator('.stat-card').filter({ hasText: 'Stored previews' });
+    await expect(previews).toContainText('2 MB');
+    await expect(previews).toContainText('Kept for 5 days');
+    const cached = page.locator('.stat-card').filter({ hasText: 'Cached segments' });
+    await expect(cached).toContainText('512 KB');
+    await expect(cached).toContainText('Ready for instant playback');
     await expect(page.getByText('Complete')).toBeVisible();
     await expect(page.locator('.plain-list li')).toHaveText(
       /CH 1 · Wed, Dec 9 09:00:00–09:30:00 · 30 min/,
     );
+  });
+
+  test('keeps the System sub-navigation reachable when collapsed', async ({ page }) => {
+    await installSystemMocks(page);
+    await page.goto('/system');
+    await page.evaluate(() => {
+      (window as unknown as { __noReload?: boolean }).__noReload = true;
+    });
+
+    await page.getByRole('button', { name: 'Collapse sidebar' }).click();
+    await expect(page.getByRole('button', { name: 'Expand sidebar' })).toHaveAttribute(
+      'aria-expanded',
+      'false',
+    );
+
+    const subnav = page.getByRole('navigation', { name: 'System pages' });
+    await expect(subnav.getByRole('link')).toHaveCount(8);
+    await subnav.getByRole('link', { name: 'Storage', exact: true }).click();
+    await expect(page.getByRole('heading', { name: 'Storage', level: 1 })).toBeVisible();
+    expect(
+      await page.evaluate(() => (window as unknown as { __noReload?: boolean }).__noReload),
+    ).toBe(true);
+  });
+
+  test('remembers a collapsed sidebar across reloads and keeps the footer aligned', async ({
+    page,
+  }) => {
+    await installSystemMocks(page);
+    await page.goto('/system');
+
+    const footer = page.locator('footer');
+    await expect(page.getByRole('button', { name: 'Collapse sidebar' })).toHaveAttribute(
+      'aria-expanded',
+      'true',
+    );
+    await expect
+      .poll(() => footer.evaluate((element) => getComputedStyle(element).left))
+      .toBe('244px');
+
+    await page.getByRole('button', { name: 'Collapse sidebar' }).click();
+    await expect(page.getByRole('button', { name: 'Expand sidebar' })).toHaveAttribute(
+      'aria-expanded',
+      'false',
+    );
+    expect(await page.evaluate(() => localStorage.getItem('nvr.sidebar.collapsed'))).toBe('true');
+    await expect
+      .poll(() => footer.evaluate((element) => getComputedStyle(element).left))
+      .toBe('76px');
+
+    await page.reload();
+    await expect(page.getByRole('button', { name: 'Expand sidebar' })).toHaveAttribute(
+      'aria-expanded',
+      'false',
+    );
+    await expect
+      .poll(() => footer.evaluate((element) => getComputedStyle(element).left))
+      .toBe('76px');
+
+    await page.getByRole('button', { name: 'Expand sidebar' }).click();
+    await expect
+      .poll(() => footer.evaluate((element) => getComputedStyle(element).left))
+      .toBe('244px');
+  });
+
+  test('marks a task document stamped in the future as stale', async ({ page }) => {
+    await installSystemMocks(page);
+    await page.route('**/api/scheduled-tasks', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          ...TASKS_DOC,
+          updatedAt: new Date(Date.now() + 60_000).toISOString(),
+        }),
+      }),
+    );
+
+    await page.goto('/system/tasks');
+    await expect(page.locator('.freshness')).toContainText('Stale');
+    await expect(page.locator('.freshness')).toContainText('device clock is ahead');
   });
 
   test('pauses and resumes the background preview task', async ({ page }) => {

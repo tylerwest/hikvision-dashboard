@@ -1,5 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import { buildApp } from './app.js';
+import { startConfigured } from './boot.js';
 import { loadBaseConfig, loadEnvFiles } from './config.js';
 import { resolveRuntimeConfig } from './config-store.js';
 import { buildSetupApp } from './setup-app.js';
@@ -26,11 +27,13 @@ async function main(): Promise<void> {
     return;
   }
 
-  const { app, live } = buildApp(resolved.config);
+  const { app, live, audit } = buildApp(resolved.config);
   process.once('SIGINT', () => void shutdown(app, 'SIGINT'));
   process.once('SIGTERM', () => void shutdown(app, 'SIGTERM'));
 
-  await app.listen({ host: '0.0.0.0', port: resolved.config.PORT });
+  // Listen first, then record the restart. Fire-and-forget: an unwritable
+  // audit log must never block the boot.
+  await startConfigured({ app, audit, live, port: resolved.config.PORT });
 
   app.log.info(
     {

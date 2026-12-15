@@ -3,6 +3,7 @@
 import { useQuery } from '@tanstack/react-query';
 import { apiFetch } from '../lib/api';
 import type { RecordingDaysDocument, RecordingsDocument } from '../lib/recordings';
+import { STATUS_MS } from '../lib/refresh';
 
 export const recordingQueryKeys = {
   days: (channel: number, year: number, month: number) =>
@@ -18,7 +19,8 @@ export function useRecordingDays(channel: number, year: number, month: number) {
       apiFetch<RecordingDaysDocument>(
         `/api/recordings/days?channel=${channel}&year=${year}&month=${month}`,
       ),
-    staleTime: 30_000,
+    refetchInterval: STATUS_MS,
+    staleTime: STATUS_MS,
     retry: 1,
   });
 }
@@ -33,7 +35,7 @@ export function useRecordings(channel: number, window: { start: string; end: str
         )}&end=${encodeURIComponent(window!.end)}`,
       ),
     enabled: window !== null,
-    staleTime: 30_000,
+    staleTime: STATUS_MS,
     retry: 1,
   });
 }

@@ -12,6 +12,7 @@ import { usePlaybackController } from '@/hooks/use-playback-controller';
 import { usePlaybackSegments } from '@/hooks/use-playback-status';
 import { durationLabel, monthLabel, shiftMonth } from '@/lib/dates';
 import { queryFreshness } from '@/lib/query';
+import { STATUS_MS } from '@/lib/refresh';
 import { recordingDurationSeconds, recordingLabel } from '@/lib/recordings';
 
 export default function PlaybackPage() {
@@ -34,7 +35,7 @@ function PlaybackPageInner() {
   const playbackStatus = usePlaybackSegments(playback.channel, playback.dayRange);
   const { channels, streams, exportJob } = playback;
   const { notify } = useToast();
-  const freshness = queryFreshness(playback.days, { pollMs: 5 * 60_000 });
+  const freshness = queryFreshness(playback.days, { pollMs: STATUS_MS });
 
   return (
     <>
@@ -258,7 +259,6 @@ function PlaybackPageInner() {
               playing={playback.playing}
               rate={playback.rate}
               positionMs={playback.positionMs}
-              recordingStartMs={playback.selectedStartMs}
               recordingEndMs={playback.selectedEndMs}
               disabled={
                 !playback.selected ||
@@ -266,8 +266,10 @@ function PlaybackPageInner() {
                 playback.playerConnecting ||
                 playback.playback.busy
               }
+              canSkipPrevious={playback.canSkipPrevious}
+              canSkipNext={playback.canSkipNext}
               onTogglePlay={playback.handleTogglePlay}
-              onStep={playback.handleStep}
+              onSkipSegment={playback.handleSkipSegment}
               onRate={playback.setRate}
               onSkip={playback.handleSkip}
               onSnapshot={() => void playback.handleSnapshot()}

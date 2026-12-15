@@ -21,9 +21,6 @@ export interface EventsDocument {
   failedChannels: number[];
 }
 
-/** Documented product behaviour: these events are polled, never pushed. */
-export const EVENTS_POLL_MS = 45_000;
-
 /** Windows offered by the Events page; the middle value is the default. */
 export const EVENT_WINDOWS = [5, 15, 60] as const;
 export const EVENT_DEFAULT_WINDOW = 15;
