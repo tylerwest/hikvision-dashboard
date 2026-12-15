@@ -3,6 +3,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiFetch } from '../lib/api';
 import { queryKeys, useSession } from '../lib/query';
+import { STATUS_MS } from '../lib/refresh';
 import type { SessionDocument } from '../lib/types';
 import {
   checkNtpServer,
@@ -48,7 +49,7 @@ export function useEditorDocument<K extends EditorKind>(channel: number, kind: K
   return useQuery<EditorDocumentMap[K]>({
     queryKey: writeQueryKeys.editor(channel, kind),
     queryFn: () => getEditorDocument(channel, kind),
-    staleTime: 15_000,
+    staleTime: STATUS_MS,
     retry: 1,
   });
 }
@@ -74,7 +75,7 @@ export function useRecordingPlanQuery(channelId: number, enabled = true) {
     queryKey: writeQueryKeys.recordingPlan(channelId),
     queryFn: () => getRecordingPlan(channelId),
     enabled,
-    staleTime: 15_000,
+    staleTime: STATUS_MS,
     retry: 1,
   });
 }
@@ -177,7 +178,8 @@ export function useAuditPage(limit: number, offset: number, enabled = true) {
     queryKey: writeQueryKeys.audit(limit, offset),
     queryFn: () => getAudit(limit, offset),
     enabled,
-    staleTime: 5_000,
+    refetchInterval: STATUS_MS,
+    staleTime: STATUS_MS,
     retry: 1,
     placeholderData: (previous) => previous,
   });

@@ -125,6 +125,11 @@ export interface HealthServiceOptions {
    * instead of waiting for the next scheduled sync.
    */
   onRecovered?: (document: HealthDocument) => void;
+  /**
+   * Called when device uptime drops between two successful samples, i.e. the
+   * NVR rebooted. Never called for a steady or rising uptime.
+   */
+  onReboot?: (uptimeSeconds: { before: number; after: number }) => void;
   /** Receive-counter source for the throughput sample. Test seam. */
   readRxBytes?: RxBytesReader;
 }
@@ -146,6 +151,8 @@ export class HealthService {
   private readonly now: () => number;
   private readonly mediaCheck: HealthServiceOptions['mediaCheck'];
   private readonly onRecovered: ((document: HealthDocument) => void) | undefined;
+  private readonly onReboot:
+    ((uptimeSeconds: { before: number; after: number }) => void) | undefined;
   private readonly logger: HealthLogger | undefined;
   private readonly failureCounts = new Map<string, number>();
   private lastFailures: EndpointFailure[] = [];
@@ -166,6 +173,7 @@ export class HealthService {
     this.now = options.now ?? Date.now;
     this.mediaCheck = options.mediaCheck;
     this.onRecovered = options.onRecovered;
+    this.onReboot = options.onReboot;
     this.logger = options.logger;
     this.throughput = new RxThroughputSampler(options.readRxBytes);
   }
@@ -205,21 +213,42 @@ export class HealthService {
         // (dashboard closed during the outage), where no degraded build
         // was ever observed.
         const previousUptime = this.lastUptimeSeconds;
+        const uptimeSeconds = document.uptimeSeconds;
         const rebooted =
-          document.uptimeSeconds !== null &&
+          uptimeSeconds !== null &&
           previousUptime !== null &&
           previousUptime !== undefined &&
-          document.uptimeSeconds < previousUptime;
+          uptimeSeconds < previousUptime;
         this.logTransitions(document, rebooted, previousUptime);
-        if ((this.wasDegraded === true || rebooted) && !document.degraded) {
-          this.onRecovered?.(document);
-        }
+        const recovered = (this.wasDegraded === true || rebooted) && !document.degraded;
+        // Commit the new state before invoking callbacks: a throwing callback
+        // must not make get() reject or re-detect the same drop next poll.
         if (document.uptimeSeconds !== null) {
           this.lastUptimeSeconds = document.uptimeSeconds;
         }
         this.wasDegraded = document.degraded;
         this.cached = document;
         this.cachedAt = this.now();
+
+        if (
+          rebooted &&
+          uptimeSeconds !== null &&
+          previousUptime !== null &&
+          previousUptime !== undefined
+        ) {
+          try {
+            this.onReboot?.({ before: previousUptime, after: uptimeSeconds });
+          } catch (error) {
+            this.logger?.warn({ err: error }, 'health reboot callback failed');
+          }
+        }
+        if (recovered) {
+          try {
+            this.onRecovered?.(document);
+          } catch (error) {
+            this.logger?.warn({ err: error }, 'health recovery callback failed');
+          }
+        }
         return document;
       })
       .finally(() => {

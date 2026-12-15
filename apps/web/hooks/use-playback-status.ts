@@ -3,6 +3,7 @@
 import { useQuery } from '@tanstack/react-query';
 import { apiFetch } from '../lib/api';
 import type { PlaybackSegmentsDocument } from '../lib/playback-status';
+import { FAST_MS } from '../lib/refresh';
 
 export function usePlaybackSegments(
   channel: number,
@@ -17,8 +18,8 @@ export function usePlaybackSegments(
         )}&end=${encodeURIComponent(window!.end)}`,
       ),
     enabled: window !== null,
-    staleTime: 0,
-    refetchInterval: 2_000,
+    staleTime: FAST_MS,
+    refetchInterval: FAST_MS,
     retry: false,
   });
 }

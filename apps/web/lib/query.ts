@@ -2,8 +2,9 @@
 
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiFetch } from './api';
-import { EVENTS_POLL_MS, type EventsDocument } from './events';
+import type { EventsDocument } from './events';
 import { setScheduledTaskPaused, type ScheduledTasksDocument } from './scheduled-tasks';
+import { LIVE_MS, METADATA_MS, STATUS_MS } from './refresh';
 import type { LiveChannel, StreamsDocument } from './streams';
 import type { HealthDocument, SessionDocument } from './types';
 
@@ -13,6 +14,9 @@ export interface QueryFreshness {
   stale: boolean;
   reason: string | null;
 }
+
+/** A document stamped slightly in the future is clock drift, not staleness. */
+const FUTURE_SKEW_ALLOWANCE_MS = 5_000;
 
 /**
  * Derive "checked at" and staleness from an existing query. This consumes the
@@ -30,6 +34,7 @@ export function queryFreshness(
       ? query.dataUpdatedAt
       : null;
   const now = options.now ?? Date.now();
+  const futureSkewMs = checkedAt === null ? 0 : checkedAt - now;
   const ageMs = checkedAt === null ? null : Math.max(0, now - checkedAt);
 
   if (query.isError) {
@@ -37,6 +42,13 @@ export function queryFreshness(
       checkedAt,
       stale: true,
       reason: 'The last refresh failed; showing the last known state.',
+    };
+  }
+  if (futureSkewMs > FUTURE_SKEW_ALLOWANCE_MS) {
+    return {
+      checkedAt,
+      stale: true,
+      reason: 'The device clock is ahead of this browser, so the time on screen is unreliable.',
     };
   }
   if (ageMs !== null && ageMs > options.pollMs * 2) {
@@ -62,8 +74,8 @@ export function useHealth() {
   return useQuery({
     queryKey: queryKeys.health,
     queryFn: () => apiFetch<HealthDocument>('/api/health'),
-    refetchInterval: 30_000,
-    staleTime: 10_000,
+    refetchInterval: LIVE_MS,
+    staleTime: LIVE_MS,
     retry: 1,
     placeholderData: (previous) => previous,
   });
@@ -73,8 +85,8 @@ export function useChannels() {
   return useQuery({
     queryKey: queryKeys.channels,
     queryFn: () => apiFetch<LiveChannel[]>('/api/channels'),
-    refetchInterval: 60_000,
-    staleTime: 10_000,
+    refetchInterval: STATUS_MS,
+    staleTime: STATUS_MS,
     retry: 1,
     placeholderData: (previous) => previous,
   });
@@ -84,8 +96,8 @@ export function useStreams() {
   return useQuery({
     queryKey: queryKeys.streams,
     queryFn: () => apiFetch<StreamsDocument>('/api/streams'),
-    refetchInterval: 5 * 60_000,
-    staleTime: 60_000,
+    refetchInterval: METADATA_MS,
+    staleTime: METADATA_MS,
     retry: 1,
     placeholderData: (previous) => previous,
   });
@@ -95,6 +107,8 @@ export function useSession() {
   return useQuery({
     queryKey: queryKeys.session,
     queryFn: () => apiFetch<SessionDocument>('/api/session'),
+    // A cache TTL, not a poll: sessions are re-read through invalidation after
+    // a write, so five minutes only bounds how long a stale copy can be reused.
     staleTime: 5 * 60_000,
     retry: false,
   });
@@ -104,8 +118,8 @@ export function useEvents(minutes: number) {
   return useQuery({
     queryKey: [...queryKeys.events, minutes] as const,
     queryFn: () => apiFetch<EventsDocument>(`/api/events?minutes=${minutes}`),
-    refetchInterval: EVENTS_POLL_MS,
-    staleTime: 15_000,
+    refetchInterval: STATUS_MS,
+    staleTime: STATUS_MS,
     retry: 1,
     placeholderData: (previous) => previous,
   });
@@ -116,8 +130,8 @@ export function useScheduledTasks() {
   return useQuery({
     queryKey: queryKeys.scheduledTasks,
     queryFn: () => apiFetch<ScheduledTasksDocument>('/api/scheduled-tasks'),
-    refetchInterval: 5_000,
-    staleTime: 0,
+    refetchInterval: STATUS_MS,
+    staleTime: STATUS_MS,
     retry: 1,
     placeholderData: (previous) => previous,
   });

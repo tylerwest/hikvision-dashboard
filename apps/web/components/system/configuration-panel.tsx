@@ -3,6 +3,7 @@
 import { useQuery } from '@tanstack/react-query';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { useSession } from '@/lib/query';
+import { SLOW_MS } from '@/lib/refresh';
 import { ApiError, apiFetch } from '@/lib/api';
 import type { HealthDocument } from '@/lib/types';
 import {
@@ -51,7 +52,7 @@ export function ConfigurationPanel() {
   const configuration = useQuery({
     queryKey: ['configuration'],
     queryFn: fetchConfiguration,
-    staleTime: 30_000,
+    staleTime: SLOW_MS,
     retry: 1,
   });
   const session = useSession();
@@ -344,7 +345,7 @@ export function ConfigurationPanel() {
 
   return (
     <div className="config-stack">
-      <form className="editor-panel" onSubmit={onSubmit}>
+      <form className="editor-panel config-connection" onSubmit={onSubmit}>
         <div className="panel-heading">
           <div>
             <h2>NVR connection</h2>
@@ -624,14 +625,11 @@ export function ConfigurationPanel() {
         </div>
       </section>
 
-      <section className="panel" aria-labelledby="device-settings">
+      <section className="panel danger-panel config-device" aria-labelledby="device-settings">
         <div className="panel-heading">
           <div>
             <h2 id="device-settings">Device</h2>
-            <p className="muted small">
-              Restart the NVR. Live view, playback, and previews pause while it restarts and resume
-              on their own when it is back.
-            </p>
+            <p className="muted small">Power actions for the NVR.</p>
           </div>
         </div>
 
@@ -648,8 +646,7 @@ export function ConfigurationPanel() {
         {confirmReboot ? (
           <div className="confirm-panel" role="alertdialog" aria-labelledby="reboot-warning">
             <p id="reboot-warning" className="small">
-              Restart the device now? Recording, live view, and playback stop until it has
-              restarted.
+              Restart the device now?
             </p>
             <div className="setup-actions">
               <button
@@ -662,7 +659,7 @@ export function ConfigurationPanel() {
               </button>
               <button
                 ref={rebootConfirmRef}
-                className="button primary"
+                className="button danger"
                 type="button"
                 onClick={() => void restartDevice()}
                 disabled={rebootBusy}
@@ -672,17 +669,22 @@ export function ConfigurationPanel() {
             </div>
           </div>
         ) : (
-          <div className="setup-actions">
-            <button
-              ref={rebootTriggerRef}
-              className="button subtle"
-              type="button"
-              disabled={rebootBusy || !csrfToken}
-              onClick={() => setConfirmReboot(true)}
-            >
-              Restart device
-            </button>
-          </div>
+          <>
+            <p className="form-warning small">
+              Restarting stops recording, live view, and playback until the device is back.
+            </p>
+            <div className="setup-actions">
+              <button
+                ref={rebootTriggerRef}
+                className="button danger"
+                type="button"
+                disabled={rebootBusy || !csrfToken}
+                onClick={() => setConfirmReboot(true)}
+              >
+                Restart device
+              </button>
+            </div>
+          </>
         )}
       </section>
 

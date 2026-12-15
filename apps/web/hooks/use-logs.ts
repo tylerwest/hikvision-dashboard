@@ -3,6 +3,7 @@
 import { useQuery } from '@tanstack/react-query';
 import { apiFetch } from '../lib/api';
 import { logSearchParams, type DeviceLogFilters, type DeviceLogPage } from '../lib/logs';
+import { METADATA_MS } from '../lib/refresh';
 
 export function useDeviceLogs(filters: DeviceLogFilters | null, offset: number, revision: number) {
   return useQuery({
@@ -14,6 +15,6 @@ export function useDeviceLogs(filters: DeviceLogFilters | null, offset: number, 
     enabled: filters !== null,
     placeholderData: (previous) => previous,
     retry: 1,
-    staleTime: 60_000,
+    staleTime: METADATA_MS,
   });
 }

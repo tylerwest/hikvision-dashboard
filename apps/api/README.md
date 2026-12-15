@@ -515,6 +515,10 @@ keys are redacted and values truncated. Request bodies and credentials are never
 stored. `GET /api/audit?limit=&offset=` pages the newest-first log for admins,
 reading only a bounded tail (about 2,000 lines) and reporting the real `total`
 alongside the shown count. One rotated file (`audit.jsonl.1`) is kept.
+`src/audit/lifecycle.ts` also records `app.restart` when the configured API
+starts and `device.restart` when the health poll sees the NVR's uptime drop.
+Both are fire-and-forget: a failed write is logged and never blocks boot or
+health.
 
 Tests: `pnpm --filter api test` covers conflict, validation, permission, audit,
 and every write/editor family against a fake ISAPI device.
@@ -526,7 +530,7 @@ and every write/editor family against a fake ISAPI device.
   playback URI, and anchors the window to `health.clock.deviceTime` so archive
   timestamps align with the device. Each item carries a `source` derived from the archive
   metadata: `continuous`, `motion`, `alarm`, `manual`, or `unknown`. It is polled
-  data with up to 45 s of latency, never real-time push.
+  data with about 15 s of latency, never real-time push.
 - **Playback** — one source at a time. A second `POST /api/playback` for a
   different source while one is open returns `capacity_reached`;
   `DELETE /api/playback/:stream` frees it. Re-opening the same source (a page
@@ -650,9 +654,8 @@ Health carries no capability flags; snapshots are always available.
 A live 38-minute export produced a 1.02 GB MP4 that `ffprobe` reads as H.264
 2560×1440. Browser playback remuxes the same `IMKH` download; a live Chromium
 run verified playing the current archive, seeking, changing rates,
-frame-stepping, downloading a snapshot, and exporting an MP4 that
-`ffprobe` read as H.264 2560×1440, 238.016 s. Frame step is one second
-(~25 frames) because device `starttime` values have second precision.
+skipping segments, downloading a snapshot, and exporting an MP4 that
+`ffprobe` read as H.264 2560×1440, 238.016 s.
 
 ## Test
 

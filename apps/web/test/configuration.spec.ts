@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Locator, type Page } from '@playwright/test';
 
 const WEB_URL = process.env.WEB_URL ?? 'http://127.0.0.1:3001';
 
@@ -501,5 +501,89 @@ test.describe('system configuration', () => {
     await expect(page.getByRole('alertdialog')).toHaveCount(0);
     await expect(trigger).toBeFocused();
     expect(rebootCalls).toBe(0);
+  });
+
+  test('presents device restart as a warning and stacks settings on narrow screens', async ({
+    page,
+    context,
+  }) => {
+    await context.addCookies([{ name: 'sid', value: 'test-session', url: WEB_URL }]);
+    await mockThroughput(page);
+
+    await page.route('**/api/setup', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: '{"required":false}' }),
+    );
+    await page.route('**/api/session', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          user: { name: 'admin' },
+          csrfToken: 'test-csrf',
+          expiresAt: '2026-12-05T12:00:00.000Z',
+        }),
+      }),
+    );
+    await page.route('**/api/health', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          degraded: false,
+          checkedAt: '2026-12-04T12:00:00.000Z',
+          accountLock: null,
+          device: null,
+          clock: null,
+          storage: null,
+          channels: [],
+          media: { reachable: true, checkedAt: '2026-12-04T12:00:00.000Z' },
+          warnings: [],
+        }),
+      }),
+    );
+    await page.route('**/api/config', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(CONFIG_DOC),
+      }),
+    );
+
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.goto('/system/configuration');
+    await expect(page.getByRole('heading', { name: 'Device' })).toBeVisible();
+
+    const devicePanel = page.locator('section.config-device');
+    const normalPanel = page.locator('section[aria-labelledby="previews-settings"]');
+    const borderColor = (locator: Locator) =>
+      locator.evaluate((element) => getComputedStyle(element).borderTopColor);
+
+    await expect(devicePanel).toHaveClass(/danger-panel/);
+    expect(await borderColor(devicePanel)).not.toBe(await borderColor(normalPanel));
+
+    const trigger = page.getByRole('button', { name: 'Restart device', exact: true });
+    await expect(trigger).toHaveClass(/danger/);
+    await expect(trigger).not.toHaveClass(/primary/);
+    await expect(page.getByText('Power actions for the NVR.')).toBeVisible();
+    await expect(
+      page.getByText(
+        'Restarting stops recording, live view, and playback until the device is back.',
+      ),
+    ).toBeVisible();
+
+    const stack = page.locator('.config-stack');
+    const columnCount = () =>
+      stack.evaluate(
+        (element) => getComputedStyle(element).gridTemplateColumns.split(/\s+/).length,
+      );
+    expect(await columnCount()).toBe(2);
+
+    await page.setViewportSize({ width: 1024, height: 900 });
+    await expect.poll(columnCount).toBe(1);
+
+    await trigger.click();
+    const confirm = page.getByRole('button', { name: 'Restart device now' });
+    await expect(confirm).toHaveClass(/danger/);
+    await expect(confirm).not.toHaveClass(/primary/);
   });
 });

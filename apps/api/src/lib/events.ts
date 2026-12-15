@@ -29,9 +29,12 @@ export interface EventWindow {
   minutes: number;
 }
 
-/** Polling policy documented to the user: delayed, never real-time. */
+/**
+ * Polling policy documented to the user: delayed, never real-time. The web
+ * Events view polls on this cadence (STATUS_MS in apps/web/lib/refresh.ts).
+ */
 export const EVENT_POLICY = {
-  pollIntervalSeconds: 45,
+  pollIntervalSeconds: 15,
   defaultWindowMinutes: 15,
   maxWindowMinutes: 60,
   maxItems: 200,

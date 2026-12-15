@@ -7,6 +7,7 @@ import { WarningBanner } from '@/components/system/warning-banner';
 import { useSystemNetwork, useWarnings } from '@/hooks/use-system';
 import { useCanWrite, useUpnpWrite } from '@/hooks/use-writes';
 import { queryFreshness } from '@/lib/query';
+import { SLOW_MS } from '@/lib/refresh';
 
 export default function SystemNetworkPage() {
   const network = useSystemNetwork();
@@ -14,7 +15,7 @@ export default function SystemNetworkPage() {
   const canWrite = useCanWrite();
   const upnp = useUpnpWrite();
   const data = network.data;
-  const freshness = queryFreshness(network, { pollMs: 30_000 });
+  const freshness = queryFreshness(network, { pollMs: SLOW_MS });
   // The firmware reports 0.0.0.0 when it has no DNS server.
   const primaryDns = data?.primaryDns && data.primaryDns !== '0.0.0.0' ? data.primaryDns : null;
   const secondaryDns =

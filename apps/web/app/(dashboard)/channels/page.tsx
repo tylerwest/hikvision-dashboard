@@ -6,6 +6,7 @@ import { ChannelEditor } from '@/components/editors/channel-editor';
 import { Freshness } from '@/components/shell/freshness';
 import { useCanWrite } from '@/hooks/use-writes';
 import { queryFreshness, useChannels } from '@/lib/query';
+import { STATUS_MS } from '@/lib/refresh';
 import type { ChannelStreamParams, LiveChannel } from '@/lib/streams';
 
 export default function ChannelsPage() {
@@ -14,7 +15,7 @@ export default function ChannelsPage() {
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const online = channels.data?.filter((channel) => channel.online).length ?? 0;
   const selected = channels.data?.find((channel) => channel.id === selectedId);
-  const freshness = queryFreshness(channels, { pollMs: 60_000 });
+  const freshness = queryFreshness(channels, { pollMs: STATUS_MS });
 
   return (
     <>

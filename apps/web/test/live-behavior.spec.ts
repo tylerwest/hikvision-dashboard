@@ -183,6 +183,31 @@ test.describe('Live UI behaviors (mocked media)', () => {
     'Mocked player checks run on Chromium',
   );
 
+  test('shows only channels that can play video', async ({ page }) => {
+    await installMockBrowserEnvironment(page);
+    await page.route('**/api/channels', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify([
+          {
+            id: 1,
+            name: 'Camera 1',
+            online: true,
+            streams: { main: null, sub: null },
+            snapshotUrl: '/api/channels/1/snapshot',
+          },
+        ]),
+      }),
+    );
+
+    await page.goto('/');
+
+    await expect(page.getByRole('heading', { name: 'No live channels' })).toBeVisible();
+    await expect(page.getByRole('link', { name: 'Open channels' })).toBeVisible();
+    await expect(page.locator('.video-tile')).toHaveCount(0);
+  });
+
   test('supports grid layouts, stop/start, idle teardown/resume, and snapshot error toast', async ({
     page,
   }) => {
@@ -212,9 +237,9 @@ test.describe('Live UI behaviors (mocked media)', () => {
 
     await expect(tile1).toHaveAttribute('data-state', 'playing');
     await expect(tile2).toHaveAttribute('data-state', 'playing');
-    await expect(tile3).toHaveAttribute('data-state', 'offline');
-    await expect(tile4).toHaveAttribute('data-state', 'offline');
-    await expect(tile3.locator('video')).toHaveCount(0);
+    // Offline channels stay on Channels and System, not on Live.
+    await expect(tile3).toHaveCount(0);
+    await expect(tile4).toHaveCount(0);
 
     // The health strip reports storage state and channels. Device identity is
     // deliberately not asserted against a specific real device.
@@ -231,7 +256,7 @@ test.describe('Live UI behaviors (mocked media)', () => {
     await expect(tile1).toBeVisible();
     await expect(tile2).toHaveCount(0);
     await clickLayoutButton(page, '3×3');
-    await expect(page.locator('.grid-empty')).toHaveCount(5);
+    await expect(page.locator('.grid-empty')).toHaveCount(7);
     await clickLayoutButton(page, '2×2');
     await expect(tile2).toBeVisible();
 
@@ -259,7 +284,6 @@ test.describe('Live UI behaviors (mocked media)', () => {
     await page.clock.runFor(1_000);
     await expect(tile1).toHaveAttribute('data-state', 'paused');
     await expect(tile2).toHaveAttribute('data-state', 'paused');
-    await expect(tile3).toHaveAttribute('data-state', 'offline');
 
     await page.evaluate(() =>
       (window as unknown as { __setHidden: (next: boolean) => void }).__setHidden(false),

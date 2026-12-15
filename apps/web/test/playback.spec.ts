@@ -587,10 +587,11 @@ test.describe('Playback UI (mocked device)', () => {
     expect(Date.parse(clicked.start)).toBeGreaterThan(Date.parse(SECOND_SEGMENT.start));
     expect(Date.parse(clicked.start)).toBeLessThan(Date.parse(SECOND_SEGMENT.end));
 
-    // Frame stepping restarts the short-lived source at a new position.
-    await page.getByRole('button', { name: 'Next frame' }).click();
+    // Segment skipping restarts the short-lived source at the neighbouring
+    // segment's start, not one frame later.
+    await page.getByRole('button', { name: 'Next segment' }).click();
     await expect.poll(() => playbackRequests.length).toBe(5);
-    expect(playbackRequests[4]).toContain('playbackUri');
+    expect(JSON.parse(playbackRequests[4] ?? '{}').segmentStart).toBe(SEGMENT.start);
 
     // The timeline slider responds to arrow keys. The next playback request is
     // the stable signal: the rendered clock can lag the seek.
@@ -600,12 +601,50 @@ test.describe('Playback UI (mocked device)', () => {
     await expect.poll(() => playbackRequests.length).toBe(6);
     const afterKey = JSON.parse(playbackRequests[5] ?? '{}');
     expect(Date.parse(afterKey.start) - Date.parse(beforeKey.start)).toBe(10_000);
-    expect(afterKey.segmentStart).toBe(SECOND_SEGMENT.start);
+    expect(afterKey.segmentStart).toBe(SEGMENT.start);
     await expect(page.locator('.transport-clock')).toHaveText(afterKey.start.slice(11, 19));
 
-    // Speed selection is forwarded to the media element.
+    // Previous/Next cross to the neighbouring segment's start. (The player's
+    // timeupdate may clamp the clock back to the segment start, so mid-segment
+    // behaviour is covered by the controller unit path rather than this timing.)
+    await page.getByRole('button', { name: 'Previous segment' }).click();
+    await expect.poll(() => playbackRequests.length).toBe(7);
+    expect(JSON.parse(playbackRequests[6] ?? '{}').segmentStart).toBe(SECOND_SEGMENT.start);
+    expect(Date.parse(JSON.parse(playbackRequests[6] ?? '{}').start)).toBe(
+      Date.parse(SECOND_SEGMENT.start),
+    );
+    await page.getByRole('button', { name: 'Next segment' }).click();
+    await expect.poll(() => playbackRequests.length).toBe(8);
+    expect(JSON.parse(playbackRequests[7] ?? '{}').segmentStart).toBe(SEGMENT.start);
+
+    // Speed selection is forwarded to the media element, including the two
+    // fastest steps. The mocked source is a canvas MediaStream, where Chromium
+    // ignores playbackRate, so record what the player assigns to the element.
+    await page.evaluate(() => {
+      const rates = new WeakMap<HTMLMediaElement, number>();
+      Object.defineProperty(HTMLMediaElement.prototype, 'playbackRate', {
+        configurable: true,
+        get() {
+          return rates.get(this) ?? 1;
+        },
+        set(value: number) {
+          rates.set(this, value);
+        },
+      });
+    });
     await page.getByLabel('Playback speed').selectOption('2');
     await expect(page.getByLabel('Playback speed')).toHaveValue('2');
+    for (const speed of ['2', '8', '16']) {
+      await page.getByLabel('Playback speed').selectOption(speed);
+      await expect(page.getByLabel('Playback speed')).toHaveValue(speed);
+      await expect
+        .poll(() =>
+          page
+            .locator('video.playback-video')
+            .evaluate((video: HTMLVideoElement) => video.playbackRate),
+        )
+        .toBe(Number(speed));
+    }
 
     // Wheel zoom changes the window and enables Zoom out; a drag seeks to the
     // recording under the pointer. Anchor the zoom near the evening segments so
@@ -627,7 +666,7 @@ test.describe('Playback UI (mocked device)', () => {
     await page.mouse.down();
     await page.mouse.move(zoomedBar.x + zoomedBar.width / 2, dragY, { steps: 5 });
     await page.mouse.up();
-    await expect.poll(() => playbackRequests.length).toBe(7);
+    await expect.poll(() => playbackRequests.length).toBe(9);
 
     // Snapshot downloads a JPEG through the proxied route.
     const snapshotDownload = page.waitForEvent('download');
@@ -1671,5 +1710,200 @@ test.describe('Playback UI (mocked device)', () => {
     expect(JSON.parse(playbackRequests[0] ?? '{}')).toMatchObject({
       playbackUri: SECOND_SEGMENT.playbackUri,
     });
+  });
+
+  test('keeps a 16:9 stage across states with the timeline above the fold', async ({ page }) => {
+    await page.setViewportSize({ width: 1920, height: 1080 });
+    let releaseRecordings: () => void = () => undefined;
+    const recordingsGate = new Promise<void>((resolve) => {
+      releaseRecordings = resolve;
+    });
+    let releaseWebrtc: () => void = () => undefined;
+    const webrtcGate = new Promise<void>((resolve) => {
+      releaseWebrtc = resolve;
+    });
+    await installMockEnvironment(page, undefined, { webrtcGate: () => webrtcGate });
+    // Hold the segment search so the no-selection stage stays on screen long
+    // enough to measure.
+    await page.route(/\/api\/recordings\?/, async (route) => {
+      await recordingsGate;
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          items: [SEGMENT, SECOND_SEGMENT, NEIGHBOUR_SEGMENT],
+          window: { start: '1970-05-10T00:00:00Z', end: '1970-05-13T23:59:59Z' },
+          cursor: null,
+        }),
+      });
+    });
+
+    await page.goto('/playback');
+    const stage = page.locator('.playback-stage');
+    const measure = async () => {
+      const box = await stage.boundingBox();
+      if (!box) throw new Error('playback stage is not visible');
+      return box;
+    };
+
+    await expect(page.locator('.playback-overlay')).toContainText('Select a recording');
+    const empty = await measure();
+
+    releaseRecordings();
+    await waitForDeviceDay(page);
+    await expect(page.locator('.playback-overlay')).toContainText('Ready to play');
+    const ready = await measure();
+
+    await page.locator('.transport-play').click();
+    await expect(page.locator('.playback-overlay')).toContainText('Opening recording…');
+    const opening = await measure();
+
+    releaseWebrtc();
+    await expect(page.locator('.playback-overlay')).toHaveCount(0);
+    const playing = await measure();
+
+    for (const box of [ready, opening, playing]) {
+      expect(Math.abs(box.height - empty.height)).toBeLessThanOrEqual(1);
+      expect(box.height).toBeGreaterThanOrEqual(200);
+      expect(box.height).toBeLessThanOrEqual(1080 * 0.42 + 1);
+      const ratio = box.width / box.height;
+      expect(ratio).toBeGreaterThan(1.7);
+      expect(ratio).toBeLessThan(1.85);
+    }
+
+    // The timeline is reachable without scrolling at desktop size.
+    const track = page.locator('.timeline-track');
+    await expect(track).toBeInViewport();
+    const trackBox = await track.boundingBox();
+    if (!trackBox) throw new Error('timeline is not visible');
+    expect(trackBox.y + trackBox.height).toBeLessThanOrEqual(1080);
+  });
+
+  test('seeks with ArrowLeft/ArrowRight outside text controls and ignores handled keys', async ({
+    page,
+  }) => {
+    const { playbackRequests } = await installMockEnvironment(page);
+    await openPausedAtSegmentStart(page);
+    await expect.poll(() => playbackRequests.length).toBe(1);
+    // openPausedAtSegmentStart ends by clicking the Play/Pause button, so the
+    // button (not the page body) has focus here.
+    const clockSeconds = async () => {
+      const text = (await page.locator('.transport-clock').textContent()) ?? '';
+      const [hours, minutes, seconds] = text.split(':').map(Number);
+      return (hours ?? 0) * 3600 + (minutes ?? 0) * 60 + (seconds ?? 0);
+    };
+
+    // Buffer the open session so ±10 s seeks stay local; the clock is the
+    // signal that the global listener acted on the focused button.
+    await stubBuffered(page, [[0, 600]]);
+    const beforeRight = await clockSeconds();
+    await page.keyboard.press('ArrowRight');
+    await expect.poll(async () => (await clockSeconds()) - beforeRight).toBe(10);
+    // Step once more so a step back lands inside the buffered range margin.
+    const beforeSecondRight = await clockSeconds();
+    await page.keyboard.press('ArrowRight');
+    await expect.poll(async () => (await clockSeconds()) - beforeSecondRight).toBe(10);
+    const beforeLeft = await clockSeconds();
+    await page.keyboard.press('ArrowLeft');
+    await expect.poll(async () => (await clockSeconds()) - beforeLeft).toBe(-10);
+    expect(playbackRequests.length).toBe(1);
+
+    // A focused select keeps its own arrow behaviour: no seek fires.
+    const beforeSelect = await clockSeconds();
+    await page.getByLabel('Playback speed').focus();
+    await page.keyboard.press('ArrowRight');
+    await page.waitForTimeout(500);
+    expect(await clockSeconds()).toBe(beforeSelect);
+    expect(playbackRequests.length).toBe(1);
+
+    // The timeline handles the arrows itself; the window listener must not
+    // seek a second time on the same key. Empty buffered ranges force the
+    // restart path, so a double-handled key shows up as a second POST.
+    await stubBuffered(page, []);
+    await page.locator('.timeline-track').focus();
+    const postsBeforeTimeline = playbackRequests.length;
+    await page.locator('.timeline-track').press('ArrowRight');
+    await expect.poll(() => playbackRequests.length).toBe(postsBeforeTimeline + 1);
+    await page.waitForTimeout(600);
+    expect(playbackRequests.length).toBe(postsBeforeTimeline + 1);
+  });
+
+  test('starts the first hover preview promptly and coalesces a drag burst', async ({ page }) => {
+    await installMockEnvironment(page);
+    // Slow the frame response so a drag burst overlaps one in-flight request.
+    await page.route(/\/api\/recordings\/thumbnail\?/, async (route) => {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      return route.fulfill({
+        status: 200,
+        contentType: 'image/jpeg',
+        headers: { 'x-thumbnail-time': '1970-05-11T22:15:00Z' },
+        body: JPEG,
+      });
+    });
+    const thumbnailRequests: number[] = [];
+    page.on('request', (request) => {
+      if (/\/api\/recordings\/thumbnail\?/.test(request.url())) thumbnailRequests.push(Date.now());
+    });
+
+    await page.goto('/playback');
+    await waitForDeviceDay(page);
+    await page.getByRole('gridcell', { name: /11.*has recordings/ }).click();
+    await page.getByRole('button', { name: 'Reset' }).click();
+
+    const track = page.locator('.timeline-track');
+    await track.scrollIntoViewIfNeeded();
+    const box = await track.boundingBox();
+    if (!box) throw new Error('timeline is not visible');
+    const y = box.y + box.height / 2;
+    const xAt = (iso: string) => box.x + box.width * dayRatio(iso);
+
+    const movedAt = Date.now();
+    await page.mouse.move(xAt('1970-05-11T22:15:00Z'), y);
+    await expect.poll(() => thumbnailRequests.length, { timeout: 1_500 }).toBeGreaterThanOrEqual(1);
+    expect((thumbnailRequests[0] ?? Date.now()) - movedAt).toBeLessThan(750);
+    await expect(page.locator('.timeline-preview img')).toBeVisible();
+
+    const beforeDrag = thumbnailRequests.length;
+    await page.mouse.move(xAt('1970-05-11T22:02:00Z'), y);
+    await page.mouse.down();
+    await page.mouse.move(xAt('1970-05-11T22:28:00Z'), y, { steps: 20 });
+    await page.mouse.up();
+    await page.waitForTimeout(500);
+    const burst = thumbnailRequests.length - beforeDrag;
+    expect(burst).toBeGreaterThanOrEqual(1);
+    expect(burst).toBeLessThanOrEqual(3);
+  });
+
+  test('disables Previous and Next at the day edges and enables both mid-list', async ({
+    page,
+  }) => {
+    const { playbackRequests } = await installMockEnvironment(page, [
+      SEGMENT,
+      SECOND_SEGMENT,
+      FOLLOWING_SEGMENT,
+    ]);
+    const previous = page.getByRole('button', { name: 'Previous segment' });
+    const next = page.getByRole('button', { name: 'Next segment' });
+
+    await page.goto('/playback');
+    await waitForDeviceDay(page);
+    await page.getByRole('gridcell', { name: /11.*has recordings/ }).click();
+    await expect(page.locator('.recording-item')).toHaveCount(3);
+
+    // The newest segment is selected at its start: no newer neighbour exists.
+    await expect(next).toBeDisabled();
+    await expect(previous).toBeEnabled();
+
+    // Step to the middle segment: both directions have a neighbour.
+    await previous.click();
+    await expect.poll(() => playbackRequests.length).toBe(1);
+    await expect(next).toBeEnabled();
+    await expect(previous).toBeEnabled();
+
+    // Step to the oldest segment at its start: nothing older remains.
+    await previous.click();
+    await expect.poll(() => playbackRequests.length).toBe(2);
+    await expect(next).toBeEnabled();
+    await expect(previous).toBeDisabled();
   });
 });

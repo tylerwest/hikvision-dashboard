@@ -250,6 +250,69 @@ describe('HealthService', () => {
     expect(recovered).toBe(1);
   });
 
+  it('signals a device reboot when uptime drops, not when it rises', async () => {
+    const docs = documents();
+    const client = new StubClient(docs);
+    let now = 0;
+    const reboots: Array<{ before: number; after: number }> = [];
+    const service = new HealthService(client, {
+      now: () => now,
+      onReboot: (uptime) => {
+        reboots.push(uptime);
+      },
+    });
+    const status = docs[ENDPOINTS.status] as { DeviceStatus: { deviceUpTime: string } };
+
+    // The first sample has no previous uptime, so it cannot be a reboot.
+    await service.get();
+    expect(reboots).toEqual([]);
+
+    // Rising uptime is a steady device.
+    now += 11_000;
+    status.DeviceStatus.deviceUpTime = '7211';
+    await service.get();
+    expect(reboots).toEqual([]);
+
+    // A drop means the NVR rebooted between polls.
+    now += 11_000;
+    status.DeviceStatus.deviceUpTime = '60';
+    await service.get();
+    expect(reboots).toEqual([{ before: 7211, after: 60 }]);
+
+    // Steady from the new boot: no repeated signal.
+    now += 11_000;
+    status.DeviceStatus.deviceUpTime = '71';
+    await service.get();
+    expect(reboots).toHaveLength(1);
+  });
+
+  it('keeps polling when the reboot callback throws and does not re-detect the drop', async () => {
+    const docs = documents();
+    const client = new StubClient(docs);
+    let now = 0;
+    const logger = { info: vi.fn(), warn: vi.fn() };
+    const onReboot = vi.fn(() => {
+      throw new Error('audit store unavailable');
+    });
+    const service = new HealthService(client, { now: () => now, logger, onReboot });
+    const status = docs[ENDPOINTS.status] as { DeviceStatus: { deviceUpTime: string } };
+
+    await service.get();
+    now += 11_000;
+    status.DeviceStatus.deviceUpTime = '60';
+    await expect(service.get()).resolves.toMatchObject({ uptimeSeconds: 60 });
+    expect(onReboot).toHaveBeenCalledTimes(1);
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ err: expect.any(Error) }),
+      'health reboot callback failed',
+    );
+
+    now += 11_000;
+    status.DeviceStatus.deviceUpTime = '71';
+    await expect(service.get()).resolves.toMatchObject({ uptimeSeconds: 71 });
+    expect(onReboot).toHaveBeenCalledTimes(1);
+  });
+
   it('reports a locked device account separately from an offline device', async () => {
     const lockedClient: HealthClient = {
       async get<T>(): Promise<T> {

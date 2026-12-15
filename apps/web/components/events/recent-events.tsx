@@ -5,7 +5,6 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Freshness } from '@/components/shell/freshness';
 import {
   EVENTS_PAGE_SIZE,
-  EVENTS_POLL_MS,
   EVENT_DEFAULT_WINDOW,
   EVENT_WINDOWS,
   archiveCouldNotBeReadMessage,
@@ -16,6 +15,7 @@ import {
   type RecentEvent,
 } from '@/lib/events';
 import { queryFreshness, useEvents } from '@/lib/query';
+import { STATUS_MS } from '@/lib/refresh';
 
 /** Recent recording activity, polled from the device's archive. */
 export function RecentEvents() {
@@ -100,7 +100,7 @@ export function RecentEvents() {
   const incomplete = !placeholderMismatch && !!document && document.window === null;
   const baseFreshness = queryFreshness(events, {
     timestamp: document?.polledAt,
-    pollMs: EVENTS_POLL_MS,
+    pollMs: STATUS_MS,
   });
   // An incomplete poll agrees with the banner: mark the view stale.
   const freshness = incomplete

@@ -18,15 +18,6 @@ import {
 import { useChannels, useHealth, useSession, useStreams } from '@/lib/query';
 
 const FRAME_MS = 40;
-/**
- * The device records at 25 fps but its playback timestamps (`starttime`) only
- * have one-second precision, and a session restart truncates to that second,
- * so a frame step advances the restart by one second (~25 frames). Steps and
- * small seeks that land inside the already-buffered MSE range are done
- * locally on the element instead (see `tryLocalSeek`), avoiding a session
- * restart — and the device-side session teardown that comes with it.
- */
-const FRAME_STEP_MS = 1_000;
 const MAX_SNAPSHOT_WINDOW_MS = 5_000;
 const LATEST_SEARCH_MONTHS = 12;
 /** Media kept on both sides of a local-seek target so rendering has room. */
@@ -330,17 +321,32 @@ export function usePlaybackController() {
     setPlaying((value) => !value);
   };
 
-  const handleStep = (direction: -1 | 1) => {
+  /**
+   * Skip to the previous or next recorded segment instead of a single frame.
+   * Back from mid-segment lands on this segment's start; back again (or Next)
+   * lands on the neighbouring segment's start. The player stops rather than
+   * opening a new device session until the operator presses Play.
+   */
+  const handleSkipSegment = (direction: -1 | 1) => {
     if (playback.busy || playerConnecting) return;
     if (!selected || positionMs === null) return;
-    const target = clamp(
-      positionMs + direction * FRAME_STEP_MS,
-      Date.parse(selected.start),
-      Date.parse(selected.end) - FRAME_MS,
-    );
-    setPlaying(false);
-    if (tryLocalSeek(selected, target)) return;
-    void startAt(selected, target, false);
+    const index = recordingList.findIndex((item) => item.playbackUri === selected.playbackUri);
+    const goTo = (recording: RecordingItem, atMs: number) => {
+      setPlaying(false);
+      if (recording.playbackUri === selected.playbackUri && tryLocalSeek(recording, atMs)) return;
+      void startAt(recording, atMs, false);
+    };
+    if (direction < 0) {
+      if (positionMs > Date.parse(selected.start) + 500) {
+        goTo(selected, Date.parse(selected.start));
+        return;
+      }
+      const older = index >= 0 ? (recordingList[index + 1] ?? null) : null;
+      if (older) goTo(older, Date.parse(older.start));
+      return;
+    }
+    const newer = index > 0 ? (recordingList[index - 1] ?? null) : null;
+    if (newer) goTo(newer, Date.parse(newer.start));
   };
 
   const handleSkip = (seconds: number) => {
@@ -357,6 +363,29 @@ export function usePlaybackController() {
     if (tryLocalSeek(target, clamped)) return;
     void startAt(target, at, playing);
   };
+
+  /**
+   * Left/Right seek ten seconds anywhere on the page, including while a
+   * transport button (Play/Pause) has focus. Text controls and links keep their
+   * own arrow behaviour; the timeline handles the keys itself and prevents the
+   * default, so this listener skips handled events.
+   */
+  const skipRef = useRef(handleSkip);
+  skipRef.current = handleSkip;
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
+      if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+      const target = event.target as HTMLElement | null;
+      if (target?.closest('input, select, textarea, a, [contenteditable="true"]') ?? false) {
+        return;
+      }
+      event.preventDefault();
+      skipRef.current(event.key === 'ArrowLeft' ? -10 : 10);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   /** Cancel a connecting attempt: the player aborts its fetch, this stops the session. */
   const handleCancelPlayback = () => {
@@ -622,6 +651,18 @@ export function usePlaybackController() {
 
   const noRecordings = dayRange !== null && recordings.isSuccess && recordingList.length === 0;
 
+  const selectedIndex = recordingList.findIndex(
+    (item) => item.playbackUri === selected?.playbackUri,
+  );
+  // No known position means nowhere to step back from, so the control stays
+  // disabled instead of offering an action with no target.
+  const canSkipPrevious =
+    selected !== null &&
+    positionMs !== null &&
+    (positionMs > selectedStartMs + 500 ||
+      (selectedIndex >= 0 && selectedIndex < recordingList.length - 1));
+  const canSkipNext = selectedIndex > 0;
+
   return {
     session,
     channels,
@@ -661,7 +702,9 @@ export function usePlaybackController() {
     handleSelectRecording,
     handleSeek,
     handleTogglePlay,
-    handleStep,
+    handleSkipSegment,
+    canSkipPrevious,
+    canSkipNext,
     handleSkip,
     handleTime,
     handleEnded,

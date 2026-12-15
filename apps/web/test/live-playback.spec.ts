@@ -344,22 +344,36 @@ test.describe('Live playback and export', () => {
 
     // --- rates -----------------------------------------------------------
     const speed = page.getByLabel('Playback speed');
-    for (const rate of [0.5, 2, 4, 1]) {
+    for (const rate of [0.5, 2, 4, 8, 16, 1]) {
       await speed.selectOption(String(rate));
       await expect
         .poll(async () => (await videoState(page)).playbackRate, { timeout: 15_000 })
         .toBe(rate);
     }
 
-    // --- frame step ------------------------------------------------------
+    // --- segment skip ----------------------------------------------------
     await page.getByRole('button', { name: 'Pause', exact: true }).click();
-    const postsBeforeStep = playbackPosts.length;
-    const clockBeforeStep = await page.locator('.transport-clock').textContent();
-    await page.getByRole('button', { name: 'Next frame' }).click();
-    await expect.poll(() => playbackPosts.length, { timeout: 30_000 }).toBe(postsBeforeStep + 1);
-    await expect
-      .poll(async () => page.locator('.transport-clock').textContent(), { timeout: 60_000 })
-      .not.toBe(clockBeforeStep);
+    const nextSegment = page.getByRole('button', { name: 'Next segment' });
+    const segmentCount = await page.locator('.recording-item').count();
+    if (segmentCount > 1) {
+      // Open the oldest segment so a newer neighbour exists for Next, then
+      // pause; Next is then always enabled and must open the next segment.
+      const postsBeforeOpen = playbackPosts.length;
+      await page.locator('.recording-item').last().click();
+      await expect.poll(() => playbackPosts.length, { timeout: 60_000 }).toBe(postsBeforeOpen + 1);
+      await page.getByRole('button', { name: 'Pause', exact: true }).click();
+      await expect(nextSegment).toBeEnabled();
+      const postsBeforeStep = playbackPosts.length;
+      const clockBeforeStep = await page.locator('.transport-clock').textContent();
+      await nextSegment.click();
+      await expect.poll(() => playbackPosts.length, { timeout: 30_000 }).toBe(postsBeforeStep + 1);
+      await expect
+        .poll(async () => page.locator('.transport-clock').textContent(), { timeout: 60_000 })
+        .not.toBe(clockBeforeStep);
+    } else {
+      // A single-segment day sits at both edges: Next is explicitly disabled.
+      await expect(nextSegment).toBeDisabled();
+    }
 
     // --- snapshot --------------------------------------------------------
     const snapshotDownload = page.waitForEvent('download', { timeout: 60_000 });

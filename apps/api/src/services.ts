@@ -2,6 +2,7 @@ import type { FastifyInstance } from 'fastify';
 import { Agent } from 'undici';
 import type { AuditStore } from './audit/store.js';
 import { JsonlAuditStore } from './audit/store.js';
+import { recordDeviceRestart } from './audit/lifecycle.js';
 import { createDeviceAuthenticator } from './auth/device-auth.js';
 import { LoginRateLimiter } from './auth/rate-limit.js';
 import { InMemorySessionStore, type SessionStore } from './auth/session-store.js';
@@ -112,6 +113,15 @@ export function createServices(
   const go2rtcLog = app.log.child({ component: 'go2rtc' });
   const healthLog = app.log.child({ component: 'health' });
   const ffmpegLog = app.log.child({ component: 'ffmpeg' });
+  const now = options.now ?? Date.now;
+  // Built before health so the reboot callback can write device.restart rows.
+  const audit =
+    options.auditStore ??
+    new JsonlAuditStore({
+      path: config.AUDIT_LOG_PATH,
+      now,
+      maxBytes: config.AUDIT_MAX_BYTES,
+    });
   const client =
     options.client ??
     new IsapiClient({
@@ -169,6 +179,8 @@ export function createServices(
       onRecovered: () => {
         void live.reconnect('device recovered');
       },
+      // Fire-and-forget: an unwritable audit log must not fail health polling.
+      onReboot: ({ before, after }) => recordDeviceRestart(audit, { before, after }, healthLog),
     });
 
   // Optional server-side poll so transitions are observed and logged while
@@ -348,7 +360,6 @@ export function createServices(
     .then(() => thumbnailScheduler.start())
     .catch(() => thumbnailScheduler.start());
 
-  const now = options.now ?? Date.now;
   const sessions = options.sessionStore ?? new InMemorySessionStore({ now });
   // Bound the in-memory session map: expired entries are otherwise only
   // removed when their sid is touched. Unref'd so it never keeps a test or a
@@ -363,13 +374,6 @@ export function createServices(
     options.authenticate ??
     createDeviceAuthenticator(config, {
       logger: app.log.child({ component: 'device-auth' }),
-    });
-  const audit =
-    options.auditStore ??
-    new JsonlAuditStore({
-      path: config.AUDIT_LOG_PATH,
-      now,
-      maxBytes: config.AUDIT_MAX_BYTES,
     });
 
   return {

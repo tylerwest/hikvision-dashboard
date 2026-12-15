@@ -118,13 +118,13 @@ test.describe('Live operator panes acceptance', () => {
     }
   });
 
-  test('System cards refresh on their own within 30 seconds', async ({ page }) => {
+  test('System cards refresh on their own within 20 seconds', async ({ page }) => {
     await page.goto('/system');
     const freshness = page.locator('.freshness').first();
-    await expect(freshness).toContainText(/Checked \d{2}:\d{2}:\d{2}/, { timeout: 30_000 });
+    await expect(freshness).toContainText(/Checked \d{2}:\d{2}:\d{2}/, { timeout: 10_000 });
     const before = await freshness.textContent();
     await expect
-      .poll(() => freshness.textContent(), { timeout: 45_000, intervals: [2_000] })
+      .poll(() => freshness.textContent(), { timeout: 20_000, intervals: [1_000] })
       .not.toBe(before);
   });
 

@@ -111,8 +111,8 @@ async function installEventsMocks(page: Page, payloads?: EventsPayload[]) {
     }
     return json(route, {
       polledAt: '2026-12-03T12:00:00.000Z',
-      pollIntervalSeconds: 45,
-      latencySeconds: 45,
+      pollIntervalSeconds: 15,
+      latencySeconds: 15,
       realtime: false,
       window:
         planned?.window !== undefined

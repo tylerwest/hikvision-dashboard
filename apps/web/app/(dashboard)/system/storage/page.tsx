@@ -6,6 +6,7 @@ import { StatCard } from '@/components/system/stat-card';
 import { WarningBanner } from '@/components/system/warning-banner';
 import { useSystemStorage, useWarnings } from '@/hooks/use-system';
 import { queryFreshness } from '@/lib/query';
+import { SLOW_MS } from '@/lib/refresh';
 import { formatStorageDetailed } from '@/lib/system';
 import type { SystemHdd } from '@/lib/system';
 
@@ -13,7 +14,7 @@ export default function SystemStoragePage() {
   const storage = useSystemStorage();
   const warnings = useWarnings();
   const data = storage.data;
-  const freshness = queryFreshness(storage, { pollMs: 60_000 });
+  const freshness = queryFreshness(storage, { pollMs: SLOW_MS });
 
   return (
     <>

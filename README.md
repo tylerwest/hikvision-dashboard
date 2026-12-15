@@ -39,7 +39,7 @@ If you're curious about the development process and approach, check out the
 - **System pages** for identity, time and NTP, network, storage, channels, users,
   warnings, and scheduled tasks.
 - **Safe settings changes** with read-back and an audit record for every device
-  write.
+  write, app start, and observed NVR restart.
 - **One place for alerts**, events, and the connection's health.
 - **Small footprint**: one container, one NVR, one admin. No database, no cloud
   account, no multi-tenant model.

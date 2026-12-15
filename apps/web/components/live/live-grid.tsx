@@ -1,14 +1,20 @@
 'use client';
 
+import Link from 'next/link';
 import { useEffect, useState } from 'react';
 import type { LiveChannel, StreamsDocument } from '@/lib/streams';
-import { OfflineTile } from './offline-tile';
 import { VideoTile } from './video-tile';
 
 const LAYOUTS = [1, 4, 9, 16] as const;
 type Layout = (typeof LAYOUTS)[number];
 
+/** A channel can only render video when it is online and has a configured stream. */
+export function livePlayable(channel: LiveChannel): boolean {
+  return channel.online && Boolean(channel.streams.main ?? channel.streams.sub);
+}
+
 export interface LiveGridProps {
+  /** Every configured channel; the grid filters to the playable ones. */
   channels: LiveChannel[];
   media: StreamsDocument;
   /** Channel requested by `/?channel=N`, focused on first render. */
@@ -18,13 +24,16 @@ export interface LiveGridProps {
 }
 
 /**
- * The browser-native replacement for the ActiveX grid. Defaults to 2×2, keeps
- * offline channels as placeholders, and only attaches online channels.
+ * The browser-native replacement for the ActiveX grid. It owns the playable
+ * filter: callers pass every configured channel and the grid renders only the
+ * ones that can show video, so the empty state and slot count always agree
+ * with what is on screen.
  */
 export function LiveGrid({ channels, media, initialFocusId, recoveryKey = 0 }: LiveGridProps) {
+  const playable = channels.filter(livePlayable);
   const [layout, setLayout] = useState<Layout>(4);
   const [focusedId, setFocusedId] = useState<number | null>(() =>
-    initialFocusId && channels.some((channel) => channel.id === initialFocusId)
+    initialFocusId && playable.some((channel) => channel.id === initialFocusId)
       ? initialFocusId
       : null,
   );
@@ -35,11 +44,24 @@ export function LiveGrid({ channels, media, initialFocusId, recoveryKey = 0 }: L
     tile?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
   }, [initialFocusId]);
 
-  const focusedChannel =
-    channels.find((channel) => channel.id === focusedId) ??
-    channels.find((channel) => channel.online) ??
-    channels[0];
-  const visibleChannels = layout === 1 ? (focusedChannel ? [focusedChannel] : []) : channels;
+  if (playable.length === 0) {
+    return (
+      <section className="panel empty-panel" aria-labelledby="live-empty-title">
+        <h2 id="live-empty-title">No live channels</h2>
+        <p className="muted">
+          {channels.length === 0
+            ? 'No channels are configured on this NVR.'
+            : 'Every channel is offline or has no stream configured.'}
+        </p>
+        <Link className="button subtle" href="/channels">
+          Open channels
+        </Link>
+      </section>
+    );
+  }
+
+  const focusedChannel = playable.find((channel) => channel.id === focusedId) ?? playable[0];
+  const visibleChannels = layout === 1 ? (focusedChannel ? [focusedChannel] : []) : playable;
   const columns = Math.sqrt(layout);
   const emptySlots = Math.max(0, layout - visibleChannels.length);
 
@@ -49,11 +71,6 @@ export function LiveGrid({ channels, media, initialFocusId, recoveryKey = 0 }: L
         <div className="live-focus">
           <span className="muted small">Focused</span>
           <strong>{focusedChannel?.name ?? 'No channel'}</strong>
-          {focusedChannel ? (
-            <span className={`channel-state ${focusedChannel.online ? 'online' : 'offline'}`}>
-              {focusedChannel.online ? 'Online' : 'Offline'}
-            </span>
-          ) : null}
         </div>
 
         <div className="layout-picker" role="group" aria-label="Grid layout">
@@ -78,31 +95,18 @@ export function LiveGrid({ channels, media, initialFocusId, recoveryKey = 0 }: L
         Live view
       </h2>
 
-      <div
-        className="live-grid"
-        style={{ gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))` }}
-      >
-        {visibleChannels.map((channel) => {
-          const focus = () => setFocusedId(channel.id);
-          return channel.online ? (
-            <VideoTile
-              key={channel.id}
-              channel={channel}
-              media={media}
-              focused={focusedChannel?.id === channel.id}
-              slotVisible={layout > 1 || focusedChannel?.id === channel.id}
-              recoveryKey={recoveryKey}
-              onFocus={focus}
-            />
-          ) : (
-            <OfflineTile
-              key={channel.id}
-              channel={channel}
-              focused={focusedChannel?.id === channel.id}
-              onFocus={focus}
-            />
-          );
-        })}
+      <div className={`live-grid live-grid-cols-${columns}`}>
+        {visibleChannels.map((channel) => (
+          <VideoTile
+            key={channel.id}
+            channel={channel}
+            media={media}
+            focused={focusedChannel?.id === channel.id}
+            slotVisible={layout > 1 || focusedChannel?.id === channel.id}
+            recoveryKey={recoveryKey}
+            onFocus={() => setFocusedId(channel.id)}
+          />
+        ))}
 
         {Array.from({ length: emptySlots }, (_, index) => (
           <div key={`empty-${index}`} className="video-tile grid-empty" aria-hidden="true" />

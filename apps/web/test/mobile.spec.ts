@@ -45,8 +45,8 @@ async function installMocks(page: Page) {
       },
       '/api/events': {
         polledAt: '2026-12-01T12:00:00.000Z',
-        pollIntervalSeconds: 45,
-        latencySeconds: 45,
+        pollIntervalSeconds: 15,
+        latencySeconds: 15,
         realtime: false,
         window: { start: '2026-12-01T11:55:00.000Z', end: '2026-12-01T12:00:00.000Z', minutes: 5 },
         items: [],
@@ -78,11 +78,34 @@ test.describe('mobile layout at 390 px', () => {
     await expect(page.getByRole('link', { name: 'Events' })).toBeVisible();
     await expect(page.getByRole('link', { name: 'Live' })).toBeVisible();
 
+    // The Live page itself fits a phone width, and the first tile sits near the
+    // fold instead of under a tall stack of header and health rows.
+    const liveTile = page.locator('.video-tile').first();
+    await expect(liveTile).toBeVisible();
+    const liveOverflow = await page.evaluate(
+      () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    );
+    expect(liveOverflow).toBeLessThanOrEqual(1);
+    const tileBox = await liveTile.boundingBox();
+    if (!tileBox) throw new Error('live tile is not visible');
+    expect(tileBox.y).toBeLessThan(520);
+
     const columns = await page.locator('.live-grid').evaluate((element) => {
       const value = getComputedStyle(element).gridTemplateColumns;
       return value.trim().split(/\s+/).length;
     });
-    expect(columns).toBe(1);
+    expect(columns).toBe(2);
+
+    // A single-tile layout stays one column on a phone.
+    await page.getByRole('button', { name: '1×1' }).click();
+    await expect
+      .poll(() =>
+        page.locator('.live-grid').evaluate((element) => {
+          const value = getComputedStyle(element).gridTemplateColumns;
+          return value.trim().split(/\s+/).length;
+        }),
+      )
+      .toBe(1);
 
     const navHeight = await page
       .getByRole('link', { name: 'Playback' })
@@ -91,6 +114,36 @@ test.describe('mobile layout at 390 px', () => {
 
     await page.getByRole('link', { name: 'Events' }).click();
     await expect(page.getByRole('heading', { name: 'Events' })).toBeVisible();
+
+    const overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    );
+    expect(overflow).toBeLessThanOrEqual(1);
+  });
+
+  test('stays expanded when a desktop collapse was stored', async ({ page }) => {
+    await installMocks(page);
+    await page.addInitScript(() => {
+      try {
+        window.localStorage.setItem('nvr.sidebar.collapsed', 'true');
+      } catch {
+        // A blocked storage API leaves the rail expanded.
+      }
+    });
+
+    await page.goto('/');
+    await expect(page.getByRole('link', { name: 'Playback' })).toBeVisible();
+    await expect(page.locator('.sidebar-product')).toBeVisible();
+    await expect(
+      page.getByRole('button', { name: 'Expand sidebar', includeHidden: true }),
+    ).toBeHidden();
+
+    // The collapsed rail padding must not squeeze the brand on a phone.
+    expect(
+      await page
+        .locator('.sidebar-brand')
+        .evaluate((element) => getComputedStyle(element).paddingLeft),
+    ).toBe('4.8px');
 
     const overflow = await page.evaluate(
       () => document.documentElement.scrollWidth - document.documentElement.clientWidth,

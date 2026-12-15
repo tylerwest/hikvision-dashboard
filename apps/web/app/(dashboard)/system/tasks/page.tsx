@@ -14,6 +14,7 @@ import {
   type ScheduledTaskSegment,
   type ScheduledTasksDocument,
 } from '@/lib/scheduled-tasks';
+import { STATUS_MS } from '@/lib/refresh';
 import { formatStorage } from '@/lib/system';
 
 export default function ScheduledTasksPage() {
@@ -22,7 +23,7 @@ export default function ScheduledTasksPage() {
   const control = useScheduledTaskControl(session.data?.csrfToken);
   const data = tasks.data;
   const freshness = queryFreshness(tasks, {
-    pollMs: 5_000,
+    pollMs: STATUS_MS,
     timestamp: data?.updatedAt ?? null,
   });
 
@@ -150,6 +151,11 @@ function TaskDetails({
           detail={`Kept for ${data.retentionDays} day${data.retentionDays === 1 ? '' : 's'}`}
         />
         <StatCard
+          label="Cached segments"
+          value={formatCacheSize(data.cachedBytes)}
+          detail={data.cachedBytes > 0 ? 'Ready for instant playback' : 'No cached segments'}
+        />
+        <StatCard
           label="Last pass"
           value={data.lastPass ? outcomeLabel(data.lastPass.outcome) : 'None yet'}
           detail={
@@ -176,6 +182,15 @@ function TaskDetails({
       ) : null}
     </>
   );
+}
+
+/** Sub-megabyte caches would otherwise round to a misleading `0 MB`. */
+function formatCacheSize(bytes: number): string {
+  const megabytes = bytes / (1024 * 1024);
+  if (!Number.isFinite(bytes) || bytes <= 0 || megabytes >= 1) {
+    return formatStorage(megabytes);
+  }
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
 }
 
 function segmentLabel(segment: ScheduledTaskSegment): string {
