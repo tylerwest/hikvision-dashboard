@@ -208,6 +208,64 @@ test.describe('Live UI behaviors (mocked media)', () => {
     await expect(page.locator('.video-tile')).toHaveCount(0);
   });
 
+  test('sends a live heartbeat only while visible on the live page', async ({ page }) => {
+    await installMockBrowserEnvironment(page);
+    let clientEventPosts = 0;
+    let heartbeats = 0;
+    await page.route('**/api/client-events', async (route) => {
+      clientEventPosts += 1;
+      const body = route.request().postDataJSON() as { events?: { type?: string }[] };
+      heartbeats += (body.events ?? []).filter((event) => event.type === 'heartbeat').length;
+      await route.fulfill({ status: 204 });
+    });
+    await page.route('**/api/events**', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          polledAt: '2026-11-26T18:00:00.000Z',
+          pollIntervalSeconds: 15,
+          latencySeconds: 15,
+          realtime: false,
+          window: null,
+          items: [],
+          failedChannels: [],
+        }),
+      }),
+    );
+    await page.route('**/api/warnings', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ warnings: [], incomplete: false, unavailable: [] }),
+      }),
+    );
+
+    // Another path flushes client events but never sends a heartbeat.
+    await page.goto('/events');
+    await page.clock.runFor(61_000);
+    await expect.poll(() => clientEventPosts).toBeGreaterThan(0);
+    expect(heartbeats).toBe(0);
+
+    await page.goto('/');
+    await page.clock.runFor(30_500);
+    await expect.poll(() => heartbeats).toBeGreaterThan(0);
+
+    await page.evaluate(() =>
+      (window as unknown as { __setHidden: (next: boolean) => void }).__setHidden(true),
+    );
+    const hiddenBaseline = heartbeats;
+    await page.clock.runFor(61_000);
+    await page.waitForTimeout(200);
+    expect(heartbeats).toBe(hiddenBaseline);
+
+    await page.evaluate(() =>
+      (window as unknown as { __setHidden: (next: boolean) => void }).__setHidden(false),
+    );
+    await page.clock.runFor(30_500);
+    await expect.poll(() => heartbeats).toBeGreaterThan(hiddenBaseline);
+  });
+
   test('supports grid layouts, stop/start, idle teardown/resume, and snapshot error toast', async ({
     page,
   }) => {

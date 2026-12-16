@@ -60,7 +60,7 @@ describe('client-events route', () => {
         method: 'POST',
         url: '/api/client-events',
         cookies: { sid, _csrf: csrfCookie },
-        headers: { 'x-csrf-token': csrfToken },
+        headers: { 'x-csrf-token': csrfToken, 'x-forwarded-for': '192.0.2.10, 127.0.0.1' },
         payload: { events },
       });
 
@@ -77,9 +77,10 @@ describe('client-events route', () => {
       { type: 'playback.snapshot', data: { channel: 1, atMs: startMs } },
       { type: 'ui.click', data: { path: '/playback', label: 'Download segment CH 1' } },
       { type: 'page.leave' },
+      { type: 'heartbeat' },
     ]);
     expect(accepted.statusCode).toBe(202);
-    expect(accepted.json()).toEqual({ accepted: 8 });
+    expect(accepted.json()).toEqual({ accepted: 9 });
 
     expect((await post([{ type: 'playback.bogus' }])).statusCode).toBe(400);
 
@@ -92,6 +93,7 @@ describe('client-events route', () => {
     const body = diagnostics.json() as {
       clientEvents: Array<{
         type: string;
+        actor?: string;
         data?: Record<string, string | number | boolean>;
       }>;
     };
@@ -107,6 +109,7 @@ describe('client-events route', () => {
     ]);
     expect(body.clientEvents[1]?.data).toEqual({ channel: 1, startMs });
     expect(body.clientEvents[3]?.data).toEqual({ channel: 1, startMs, keptPlaying: true });
+    expect(body.clientEvents[0]?.actor).toBe('admin from 192.0.2.10');
 
     await app.close();
   });
@@ -115,6 +118,7 @@ describe('client-events route', () => {
     const events = [
       { type: 'page.view', data: { path: '/playback' } },
       { type: 'page.leave' },
+      { type: 'heartbeat' },
       { type: 'ui.click', data: { path: '/playback', label: 'Play' } },
       { type: 'playback.seek', data: { targetMs: 1_000, local: false } },
       { type: 'player.transport' },
@@ -145,6 +149,7 @@ describe('client-events route', () => {
     expect(clientEventLevels(debugCapture.output())).toEqual({
       'page.view': 20,
       'page.leave': 20,
+      heartbeat: 20,
       'ui.click': 20,
       'playback.seek': 20,
       'player.transport': 30,
