@@ -1,4 +1,4 @@
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { requireSession } from '../auth/guard.js';
 import type { ClientEventsStore } from '../lib/client-events.js';
@@ -15,6 +15,7 @@ const eventSchema = z.object({
     'visibility',
     'page.view',
     'page.leave',
+    'heartbeat',
     'playback.select',
     'playback.seek',
     'playback.download',
@@ -39,14 +40,21 @@ const bodySchema = z.object({ events: z.array(eventSchema).min(1).max(20) });
 const RATE_LIMIT = 120;
 const RATE_WINDOW_MS = 60_000;
 
+/** Browser address as seen by the web proxy; only used for troubleshooting labels. */
+function viewerAddress(request: FastifyRequest): string {
+  const forwarded = request.headers['x-forwarded-for'];
+  const first = (Array.isArray(forwarded) ? forwarded[0] : forwarded)?.split(',')[0]?.trim();
+  return (first || request.ip).slice(0, 64);
+}
+
 /**
  * Browser-reported events the server cannot observe itself (WebRTC/ICE
  * outcomes, stall-watchdog fires, page errors, page views, playback clicks).
  * Session + CSRF required like every other mutation; payloads are schema-bounded, URL/credential-scrubbed,
  * rate-limited, logged through Pino, and kept in a bounded ring for the
- * diagnostics bundle. Page-view, playback-click, and ui.click events are
- * debug-level diagnostics, so the click path shows under LOG_LEVEL=debug
- * only. This endpoint changes no device or app state.
+ * diagnostics bundle. Page-view, page-leave, heartbeat, playback-click, and
+ * ui.click events are debug-level diagnostics, so the click path shows under
+ * LOG_LEVEL=debug only. This endpoint changes no device or app state.
  */
 export function registerClientEventRoutes(
   app: FastifyInstance,
@@ -55,8 +63,8 @@ export function registerClientEventRoutes(
   const stamps: number[] = [];
 
   app.post('/api/client-events', async (request, reply) => {
-    if (!requireSession(request.session)) return reply.code(401).send({ error: 'unauthenticated' });
-
+    const session = requireSession(request.session);
+    const actorLabel = `${session.userName} from ${viewerAddress(request)}`;
     const now = Date.now();
     while (stamps.length > 0 && now - (stamps[0] as number) > RATE_WINDOW_MS) stamps.shift();
     if (stamps.length >= RATE_LIMIT) {
@@ -84,7 +92,7 @@ export function registerClientEventRoutes(
             }
           : {}),
       };
-      deps.store.add(scrubbed);
+      deps.store.add(scrubbed, { key: session.sid, label: actorLabel });
       accepted += 1;
       const fields = {
         clientEventType: scrubbed.type,
@@ -103,6 +111,7 @@ export function registerClientEventRoutes(
       } else if (
         scrubbed.type === 'page.view' ||
         scrubbed.type === 'page.leave' ||
+        scrubbed.type === 'heartbeat' ||
         scrubbed.type === 'ui.click' ||
         scrubbed.type.startsWith('playback.')
       ) {

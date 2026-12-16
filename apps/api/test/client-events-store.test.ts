@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   ClientEventsStore,
+  LIVE_WANTED_TTL_MS,
   liveWantedFromEvents,
   type ClientEventRecord,
 } from '../src/lib/client-events.js';
@@ -37,6 +38,10 @@ function visibility(message: string, ageMs: number): ClientEventRecord {
 
 function transport(ageMs: number): ClientEventRecord {
   return event('player.transport', ageMs);
+}
+
+function heartbeat(ageMs: number): ClientEventRecord {
+  return event('heartbeat', ageMs);
 }
 
 describe('liveWantedFromEvents', () => {
@@ -102,6 +107,39 @@ describe('liveWantedFromEvents', () => {
   it('is not wanted for empty events', () => {
     expect(liveWantedFromEvents([])).toBe(false);
   });
+
+  it('respects visibility ordering across page.view events', () => {
+    // A batch ordered hidden then page.view "/" must not set wanted.
+    expect(liveWantedFromEvents([visibility('hidden', 30_000), pageView('/', 20_000)])).toBe(false);
+
+    // A stale live view after hide stays unwanted even when the path is re-viewed.
+    expect(
+      liveWantedFromEvents([
+        pageView('/', 60_000),
+        visibility('hidden', 40_000),
+        pageView('/', 30_000),
+      ]),
+    ).toBe(false);
+
+    // Becoming visible again while still on the live page revives wanted.
+    expect(
+      liveWantedFromEvents([
+        visibility('hidden', 30_000),
+        pageView('/', 20_000),
+        visibility('visible', 10_000),
+      ]),
+    ).toBe(true);
+  });
+
+  it('keeps wanted fresh on heartbeats only when visible on the live page', () => {
+    expect(liveWantedFromEvents([pageView('/', 60_000), heartbeat(5_000)])).toBe(true);
+    expect(
+      liveWantedFromEvents([pageView('/', 60_000), visibility('hidden', 30_000), heartbeat(5_000)]),
+    ).toBe(false);
+    expect(liveWantedFromEvents([pageView('/', 60_000), pageLeave(10_000), heartbeat(5_000)])).toBe(
+      false,
+    );
+  });
 });
 
 describe('ClientEventsStore.liveWanted', () => {
@@ -135,5 +173,124 @@ describe('ClientEventsStore.liveWanted', () => {
     // bfcache-less restore that only re-emits visibility) stays unwanted.
     store.add({ type: 'visibility', message: 'visible' });
     expect(store.liveWanted()).toBe(false);
+  });
+
+  it('stays unwanted when a hidden tab then reports page.view "/"', () => {
+    const store = new ClientEventsStore({ now: () => NOW_MS });
+    store.add({ type: 'visibility', message: 'hidden' });
+    store.add({ type: 'page.view', data: { path: '/' } });
+    expect(store.liveWanted()).toBe(false);
+  });
+
+  it('revives after page.view while hidden once the tab becomes visible', () => {
+    const store = new ClientEventsStore({ now: () => NOW_MS });
+    store.add({ type: 'visibility', message: 'hidden' });
+    store.add({ type: 'page.view', data: { path: '/' } });
+    expect(store.liveWanted()).toBe(false);
+
+    store.add({ type: 'visibility', message: 'visible' });
+    expect(store.liveWanted()).toBe(true);
+  });
+
+  it('clears wanted on a hidden transition', () => {
+    const store = new ClientEventsStore({ now: () => NOW_MS });
+    store.add({ type: 'page.view', data: { path: '/' } });
+    expect(store.liveWanted()).toBe(true);
+
+    store.add({ type: 'visibility', message: 'hidden' });
+    expect(store.liveWanted()).toBe(false);
+  });
+
+  it('keeps wanted fresh on a visible heartbeat but not a hidden one', () => {
+    let clock = NOW_MS;
+    const store = new ClientEventsStore({ now: () => clock });
+    store.add({ type: 'page.view', data: { path: '/' } });
+
+    clock += 60_000;
+    store.add({ type: 'heartbeat' });
+    expect(store.liveWanted()).toBe(true);
+
+    clock += 60_000;
+    expect(store.liveWanted()).toBe(true);
+
+    store.add({ type: 'visibility', message: 'hidden' });
+    store.add({ type: 'heartbeat' });
+    expect(store.liveWanted()).toBe(false);
+  });
+
+  it('expires stale wanted state after LIVE_WANTED_TTL_MS and revives on heartbeat', () => {
+    let clock = NOW_MS;
+    const store = new ClientEventsStore({ now: () => clock });
+    store.add({ type: 'page.view', data: { path: '/' } });
+
+    clock += LIVE_WANTED_TTL_MS;
+    expect(store.liveWanted()).toBe(true);
+
+    clock += 1;
+    expect(store.liveWanted()).toBe(false);
+
+    // A later heartbeat from the still-visible live page revives wanted.
+    store.add({ type: 'heartbeat' });
+    expect(store.liveWanted()).toBe(true);
+
+    // Unrelated events do not refresh freshness.
+    clock += LIVE_WANTED_TTL_MS - 1;
+    store.add({ type: 'player.transport' });
+    expect(store.liveWanted()).toBe(true);
+    clock += 2;
+    expect(store.liveWanted()).toBe(false);
+  });
+
+  it('revives stale wanted state on visibility after the TTL expires', () => {
+    let clock = NOW_MS;
+    const store = new ClientEventsStore({ now: () => clock });
+    store.add({ type: 'page.view', data: { path: '/' } });
+    store.add({ type: 'visibility', message: 'hidden' });
+    clock += LIVE_WANTED_TTL_MS + 1;
+    expect(store.liveWanted()).toBe(false);
+
+    store.add({ type: 'visibility', message: 'visible' });
+    expect(store.liveWanted()).toBe(true);
+  });
+
+  it('does not store heartbeats in the diagnostics ring', () => {
+    const store = new ClientEventsStore({ now: () => NOW_MS });
+    store.add({ type: 'page.view', data: { path: '/' } });
+    for (let index = 0; index < 250; index += 1) {
+      store.add({ type: 'heartbeat' });
+    }
+    expect(store.size).toBe(1);
+    expect(store.list().map((event) => event.type)).toEqual(['page.view']);
+    expect(store.liveWanted()).toBe(true);
+  });
+
+  it('tracks live-view holders per viewer session without cross-clearing', () => {
+    const store = new ClientEventsStore({ now: () => NOW_MS });
+    const a = { key: 'session-a', label: 'admin from 192.0.2.1' };
+    const b = { key: 'session-b', label: 'admin from 192.0.2.2' };
+
+    const record = store.add({ type: 'page.view', data: { path: '/' } }, a);
+    expect(record.actor).toBe(a.label);
+    expect(store.liveWantedHolders()).toEqual([a.label]);
+
+    // B hiding or navigating away must not release A's hold.
+    store.add({ type: 'visibility', message: 'hidden' }, b);
+    store.add({ type: 'page.view', data: { path: '/channels' } }, b);
+    expect(store.liveWanted()).toBe(true);
+    expect(store.liveWantedHolders()).toEqual([a.label]);
+
+    // B viewing live while hidden stays out until its tab is visible again.
+    store.add({ type: 'page.view', data: { path: '/' } }, b);
+    expect(store.liveWantedHolders()).toEqual([a.label]);
+    store.add({ type: 'visibility', message: 'visible' }, b);
+    expect(store.liveWantedHolders()).toEqual([a.label, b.label]);
+
+    store.add({ type: 'visibility', message: 'hidden' }, a);
+    expect(store.liveWanted()).toBe(true);
+    expect(store.liveWantedHolders()).toEqual([b.label]);
+
+    store.add({ type: 'page.leave' }, b);
+    expect(store.liveWanted()).toBe(false);
+    expect(store.liveWantedHolders()).toEqual([]);
   });
 });

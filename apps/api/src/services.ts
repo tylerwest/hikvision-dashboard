@@ -113,6 +113,7 @@ export function createServices(
   const go2rtcLog = app.log.child({ component: 'go2rtc' });
   const healthLog = app.log.child({ component: 'health' });
   const ffmpegLog = app.log.child({ component: 'ffmpeg' });
+  const liveGateLog = app.log.child({ component: 'live-gate' });
   const now = options.now ?? Date.now;
   // Built before health so the reboot callback can write device.restart rows.
   const audit =
@@ -316,7 +317,9 @@ export function createServices(
       }
     },
   };
-  const clientEvents = options.clientEvents ?? new ClientEventsStore();
+  const clientEvents = options.clientEvents ?? new ClientEventsStore({ now });
+  let lastLiveGateSignature: string | null = null;
+  let lastLiveGateActive = false;
   const thumbnailScheduler =
     options.thumbnailScheduler ??
     new ThumbnailScheduler({
@@ -327,10 +330,11 @@ export function createServices(
       recordedBusy: backgroundBusy,
       // A viewer counts as live-active when (a) go2rtc has a consumer, OR
       // (b) the client-events store's incrementally held wanted state says
-      // the viewer is still on the live page: navigation, visibility, and
-      // page leave are applied in order as events arrive, with no recency
-      // windows, and the held state survives eviction of the page.view that
-      // set it from the bounded ring. Consumer count alone cannot see a
+      // the viewer is still on the live page: navigation, visibility, page
+      // leave, and heartbeats are applied in order as events arrive, and the
+      // held state stays wanted only while fresh (LIVE_WANTED_TTL_MS) and
+      // survives eviction of the page.view that set it from the bounded ring.
+      // Consumer count alone cannot see a
       // waiting viewer: while a thumbnail download is open the device
       // fast-rejects a tile's RTSP SETUP, so the tile never becomes a
       // consumer — (b) is the waiting signal, and a blocked-SETUP tile still
@@ -341,8 +345,36 @@ export function createServices(
       // returns reachable:false without streams when go2rtc is down).
       liveActive: async () => {
         const streams = (await go2rtc.probeStreams(1_500)).streams;
-        if (streams?.some((s) => s.consumers > 0)) return true;
-        return clientEvents.liveWanted();
+        const consumerStreams = (streams ?? [])
+          .filter((stream) => stream.consumers > 0)
+          .map((stream) => `${stream.name} (${stream.consumers})`)
+          .sort();
+        const holders = clientEvents.liveWantedHolders();
+        const active = consumerStreams.length > 0 || clientEvents.liveWanted();
+        const signature = JSON.stringify({ consumerStreams, holders });
+        if (signature !== lastLiveGateSignature) {
+          const acquired = active && !lastLiveGateActive;
+          const released = !active && lastLiveGateActive;
+          lastLiveGateSignature = signature;
+          lastLiveGateActive = active;
+          if (acquired) {
+            liveGateLog.info(
+              { holders, streams: consumerStreams },
+              'live view pause lock acquired',
+            );
+          } else if (released) {
+            liveGateLog.info(
+              { holders, streams: consumerStreams },
+              'live view pause lock released',
+            );
+          } else if (active) {
+            liveGateLog.info(
+              { holders, streams: consumerStreams },
+              'live view pause lock holders changed',
+            );
+          }
+        }
+        return active;
       },
       // Previews run from boot; the operator can pause them from System →
       // Tasks. Discovery waits for an idle device and a fresh container stays

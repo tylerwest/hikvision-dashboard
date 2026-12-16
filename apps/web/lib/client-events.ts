@@ -10,6 +10,7 @@ export type ClientEventType =
   | 'web.unhandledrejection'
   | 'network'
   | 'visibility'
+  | 'heartbeat'
   | 'page.view'
   | 'page.leave'
   | 'playback.select'
@@ -36,6 +37,8 @@ const FLUSH_DEBOUNCE_MS = 500;
 const FLUSH_MAX_WAIT_MS = 2_000;
 /** Identical error events inside this window collapse into one count. */
 const DEDUPE_WINDOW_MS = 1_000;
+/** Live-page liveness signal; the API expires a silent viewer after 90 s. */
+const HEARTBEAT_INTERVAL_MS = 30_000;
 
 let queue: ClientEventInput[] = [];
 let timer: number | undefined;
@@ -249,6 +252,12 @@ export function installClientErrorReporting(): () => void {
     }
   };
 
+  const heartbeatTimer = window.setInterval(() => {
+    if (document.visibilityState === 'visible' && window.location.pathname === '/') {
+      reportClientEvent({ type: 'heartbeat' });
+    }
+  }, HEARTBEAT_INTERVAL_MS);
+
   window.addEventListener('error', onError);
   window.addEventListener('unhandledrejection', onUnhandledRejection);
   window.addEventListener('online', onOnline);
@@ -264,6 +273,7 @@ export function installClientErrorReporting(): () => void {
 
   return () => {
     installed = false;
+    window.clearInterval(heartbeatTimer);
     window.removeEventListener('error', onError);
     window.removeEventListener('unhandledrejection', onUnhandledRejection);
     window.removeEventListener('online', onOnline);
