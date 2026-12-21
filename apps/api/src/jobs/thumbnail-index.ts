@@ -404,7 +404,6 @@ export class ThumbnailIndexService {
       if (!newerPassRunning && (await this.validCachedFileBytes(segment)) <= 0) {
         await rm(this.segmentDir(segment), { recursive: true, force: true }).catch(() => undefined);
       }
-      void this.prune();
     }
   }
 
@@ -736,39 +735,41 @@ export class ThumbnailIndexService {
 
   /**
    * Drop segment directories older than `retentionDays` using the device
-   * clock, then apply the byte cap to whatever remains. Age and size evict
-   * previews and the playback cache together, so a retained segment never has
-   * thumbnails without its full cache. The retention window is the primary
-   * bound: a trusted clock protects every segment inside it from the byte cap,
-   * so the cap can never make the window shorter than the operator chose.
-   * Age deletion needs the device clock, so a bad NVR clock never age-wipes the
-   * cache. A pass-end prune falls back to the server clock for the window
-   * guard, so a just-finished segment is not evicted before the next poll.
+   * wall clock, then apply the byte cap to whatever remains. Age and size
+   * evict previews and the playback cache together, so a retained segment
+   * never has thumbnails without its full cache. The retention window is the
+   * primary bound: a trusted device clock protects every segment inside it
+   * from the byte cap, so the cap can never make the window shorter than the
+   * operator chose.
+   *
+   * Only the device wall clock may define the window. The server clock is
+   * never used as a fallback: the NVR timestamps segments in its own wall
+   * clock, so a server in another timezone would shift the boundary and
+   * repeatedly evict (then re-download) segments still inside the window.
+   * Without a device clock that agrees with the newest manifest, nothing is
+   * deleted.
    */
   async prune(deviceNowMs?: number | null): Promise<void> {
+    if (deviceNowMs === null || deviceNowMs === undefined || !Number.isFinite(deviceNowMs)) {
+      return;
+    }
     const { valid: items } = await this.listSegments();
+    if (items.length === 0) return;
 
     const retentionDays = this.retentionDaysOf();
-    // A pass-end prune has no device clock. Fall back to the server clock so
-    // the retention window still protects freshly finished segments from the
-    // byte cap; a genuinely bad device clock still fails the trust check below.
-    const clockNowMs = deviceNowMs ?? this.now();
-    let windowCutoff: number | null = null;
-    if (retentionDays > 0 && Number.isFinite(clockNowMs)) {
-      const newestEnd = items.reduce(
-        (latest, item) => Math.max(latest, Date.parse(item.segmentEnd)),
-        -Infinity,
-      );
-      if (Number.isFinite(newestEnd) && Math.abs(clockNowMs - newestEnd) <= CLOCK_TRUST_MS) {
-        windowCutoff = clockNowMs - retentionDays * 86_400_000;
-        // Age deletion needs the device clock; the server clock alone is not
-        // evidence that the recordings' timestamps are trustworthy.
-        if (deviceNowMs != null && Number.isFinite(deviceNowMs)) {
-          for (const item of items) {
-            if (Date.parse(item.segmentEnd) < windowCutoff && item.key !== this.activeKey) {
-              await rm(item.path, { recursive: true, force: true }).catch(() => undefined);
-            }
-          }
+    const newestEnd = items.reduce(
+      (latest, item) => Math.max(latest, Date.parse(item.segmentEnd)),
+      -Infinity,
+    );
+    if (!Number.isFinite(newestEnd) || Math.abs(deviceNowMs - newestEnd) > CLOCK_TRUST_MS) {
+      return;
+    }
+
+    const windowCutoff = retentionDays > 0 ? deviceNowMs - retentionDays * 86_400_000 : null;
+    if (windowCutoff !== null) {
+      for (const item of items) {
+        if (Date.parse(item.segmentEnd) < windowCutoff && item.key !== this.activeKey) {
+          await rm(item.path, { recursive: true, force: true }).catch(() => undefined);
         }
       }
     }
@@ -783,7 +784,7 @@ export class ThumbnailIndexService {
     if (windowCutoff !== null) {
       windowBytes = valid.reduce(
         (sum, item) =>
-          Date.parse(item.segmentEnd) >= windowCutoff! ? sum + item.bytes + item.cachedBytes : sum,
+          Date.parse(item.segmentEnd) >= windowCutoff ? sum + item.bytes + item.cachedBytes : sum,
         0,
       );
     }
@@ -1539,6 +1540,10 @@ export interface Thumbnails {
   /** Timeline overlay: previews, cached segments, and the active pass. */
   coverage(channel: number, startMs: number, endMs: number): Promise<ThumbnailCoverage>;
   cancel(): Promise<void>;
+  /**
+   * Safe pruning requires the caller's device wall clock. Undefined or null
+   * keeps the cache untouched rather than falling back to the server clock.
+   */
   prune(deviceNowMs?: number | null): Promise<void>;
   reconcile(): Promise<void>;
   stats(): Promise<{ segments: number; bytes: number; cachedBytes: number }>;

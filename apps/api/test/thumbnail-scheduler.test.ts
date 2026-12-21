@@ -239,6 +239,31 @@ describe('ThumbnailScheduler', () => {
     expect(thumbnails.index).not.toHaveBeenCalled();
   });
 
+  it('does not re-queue the segment whose pass is running when discovery ticks again', async () => {
+    const start = '2026-12-09T10:20:00Z';
+    const pending = deferredResult();
+    const thumbnails = stubThumbnails({
+      index: vi.fn(() => pending.promise),
+    });
+    const task = scheduler(thumbnails, {
+      recordings: {
+        search: async () => ({ items: [segment(start, '2026-12-09T10:30:00Z')] }),
+      },
+    });
+    schedulers.push(task);
+
+    await task.tick();
+    await waitFor(() => vi.mocked(thumbnails.index).mock.calls.length === 1, 'pass in flight');
+
+    await task.tick();
+    await expect(task.snapshot()).resolves.toMatchObject({ queueCount: 0 });
+
+    pending.resolve({ outcome: 'complete', frames: 2, complete: true, reason: null });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(thumbnails.index).toHaveBeenCalledTimes(1);
+    await expect(task.snapshot()).resolves.toMatchObject({ queueCount: 0 });
+  });
+
   it('finalizes on the device wall clock, not the ISO offset', async () => {
     const thumbnails = stubThumbnails();
     const task = scheduler(thumbnails, {
@@ -261,6 +286,7 @@ describe('ThumbnailScheduler', () => {
 
     const calls = vi.mocked(thumbnails.index).mock.calls.map(([item]) => item.segmentStart);
     expect(calls).toEqual(['2026-12-09T21:25:32Z']);
+    expect(thumbnails.prune).toHaveBeenCalledWith(Date.parse('2026-12-09T22:12:26Z'));
   });
 
   it('treats an absent live probe as not active (back-compat)', async () => {

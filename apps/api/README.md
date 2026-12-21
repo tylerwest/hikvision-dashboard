@@ -105,12 +105,14 @@ discovering beyond that window.
 `THUMBNAIL_CACHE_BYTES` (default 4 GiB, `0` disables the cap) is a safety bound
 for the preview directory. The retention window is the primary bound: with a
 trusted device clock the cap never evicts a segment inside the window, so it
-cannot shorten it. The oldest whole segment directory is evicted first when the
-cap does apply (segments outside the window, or an untrusted clock), so previews
-and their cached playback file are always removed together; crash residue without
-a manifest is removed at start-up. A cached segment is roughly 1 GiB per 40
-minutes per channel, so size `/data` for the window (tens of GiB per day per
-channel). The root image bakes `THUMBNAIL_DIR=/data/thumbnails`.
+cannot shorten it. Pruning requires a device clock that agrees with the newest
+segment; without one nothing is deleted rather than guessing from the server
+clock (which may be in another timezone). The oldest whole segment directory is
+evicted first when the cap applies, so previews and their cached playback file
+are always removed together; crash residue without a manifest is removed at
+start-up. A cached segment is roughly 1 GiB per 40 minutes per channel, so size
+`/data` for the window (tens of GiB per day per channel). The root image bakes
+`THUMBNAIL_DIR=/data/thumbnails`.
 
 `EXPORT_DIR` (default `./.data/exports`) holds temporary `.imkh` files and
 completed MP4s. The root image bakes `EXPORT_DIR=/data/exports`; do not pass the

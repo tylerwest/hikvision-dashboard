@@ -124,6 +124,8 @@ export class ThumbnailScheduler {
   private running = false;
   private stopped = false;
   private passActive = false;
+  /** Key of the segment the active pass is indexing, so discovery never re-queues it. */
+  private passKey: string | null = null;
   private pumping = false;
   private pumpRequested = false;
   private pauseUntilMs = 0;
@@ -415,6 +417,10 @@ export class ThumbnailScheduler {
           playbackUri: item.playbackUri,
           ...(item.size !== null && item.size !== undefined ? { size: item.size } : {}),
         };
+        // A pass already running owns this segment until it settles: the
+        // pass requeues it on failure/cancel, and on completion it must not
+        // remain queued for another pass.
+        if (this.passActive && segmentKey(segment) === this.passKey) continue;
         try {
           const progress = await this.thumbnails.progress(segment);
           // Corrupt segments are never retried; the manifest marking wins
@@ -499,6 +505,7 @@ export class ThumbnailScheduler {
       }
       this.clearLiveRetry();
       this.passActive = true;
+      this.passKey = segmentKey(next);
       void this.runPass(next);
     } catch (error) {
       this.logger?.warn({
@@ -595,6 +602,7 @@ export class ThumbnailScheduler {
     } finally {
       this.clearLiveWatch();
       this.passActive = false;
+      this.passKey = null;
       void this.pump();
     }
   }
