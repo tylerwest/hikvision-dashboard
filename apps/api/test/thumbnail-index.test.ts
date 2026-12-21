@@ -645,7 +645,7 @@ describe('ThumbnailIndexService', () => {
     await expect(access(join(path, 'segment.imkh'))).resolves.toBeUndefined();
   });
 
-  it('keeps a just-finished segment when the post-pass cap runs without a device clock', async () => {
+  it('keeps a just-finished segment inside the retention window when the cap is tiny', async () => {
     const dir = await tempDir();
     dirs.push(dir);
     const child = fakeChild();
@@ -658,7 +658,7 @@ describe('ThumbnailIndexService', () => {
       dir,
       spawnImpl,
       // A cap far below the segment size: the retention window must protect
-      // the fresh segment even though the pass-end prune has no device clock.
+      // the fresh segment when the scheduler prunes with the device clock.
       cacheBytes: 1,
       retentionDays: 1,
     });
@@ -677,6 +677,7 @@ describe('ThumbnailIndexService', () => {
     child.emit('close', 0);
 
     await expect(running).resolves.toMatchObject({ outcome: 'complete', complete: true });
+    await service.prune(Date.parse(segment.segmentEnd));
     await expect(service.progress(segment)).resolves.toMatchObject({
       state: 'complete',
       complete: true,
@@ -684,6 +685,51 @@ describe('ThumbnailIndexService', () => {
     await expect(
       access(join(dir, '1', String(Date.parse(segment.segmentStart)), 'segment.imkh')),
     ).resolves.toBeUndefined();
+  });
+
+  it('never prunes the cache without a device clock, even from the server clock', async () => {
+    const dir = await tempDir();
+    dirs.push(dir);
+    const write = async (segmentStart: string, segmentEnd: string) => {
+      const path = join(dir, '1', String(Date.parse(segmentStart)));
+      await mkdir(path, { recursive: true });
+      await writeFile(
+        join(path, 'manifest.json'),
+        JSON.stringify({
+          version: 1,
+          channel: 1,
+          segmentStart,
+          segmentEnd,
+          intervalSeconds: 10,
+          complete: true,
+          bytes: 10,
+          updatedAt: segmentStart,
+          frames: [],
+        }),
+      );
+      await writeFile(join(path, 'segment.imkh'), Buffer.alloc(100));
+      return path;
+    };
+    // A non-UTC NVR timestamps segments in its local wall clock (16:00Z here),
+    // while the server clock (`now`) is six hours ahead (22:00Z). Pruning
+    // without the device clock must not treat 16:00 as six hours expired.
+    const older = await write('2026-12-20T16:00:00Z', '2026-12-20T16:40:00Z');
+    const newer = await write('2026-12-20T20:00:00Z', '2026-12-20T20:40:00Z');
+    const service = new ThumbnailIndexService({
+      config: TEST_CONFIG,
+      client: fakeDownloadClient().client,
+      ffmpegPath: 'ffmpeg',
+      dir,
+      cacheBytes: 1,
+      retentionDays: 1,
+      now: () => Date.parse('2026-12-21T00:00:00Z'),
+    });
+
+    await service.prune(null);
+    await service.prune();
+
+    await expect(access(older)).resolves.toBeUndefined();
+    await expect(access(newer)).resolves.toBeUndefined();
   });
 
   it('reports the active pass and its progress', async () => {
@@ -1598,8 +1644,10 @@ describe('ThumbnailIndexService', () => {
       ffmpegPath: 'ffmpeg',
       dir,
       cacheBytes: 60,
+      // No retention window: the byte cap applies on a trusted device clock.
+      retentionDays: 0,
     });
-    await service.prune();
+    await service.prune(Date.parse('1970-06-03T02:10:00Z'));
 
     await expect(
       service.progress({ ...SEGMENT, segmentStart: '1970-06-03T01:00:00Z' }),
@@ -1641,8 +1689,9 @@ describe('ThumbnailIndexService', () => {
       ffmpegPath: 'ffmpeg',
       dir,
       cacheBytes: 150,
+      retentionDays: 0,
     });
-    await service.prune();
+    await service.prune(Date.parse('1970-06-03T02:10:00Z'));
 
     // The cap evicts a whole segment, never just its playback cache: an
     // evicted segment has neither previews nor a cached copy left behind.

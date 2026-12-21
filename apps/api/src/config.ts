@@ -62,8 +62,9 @@ const baseEnvSchema = z.object({
   /**
    * Safety bound for the preview directory. The retention window is the
    * primary bound: with a trusted device clock this cap never evicts a segment
-   * inside the window, so it cannot shorten the operator's choice. It applies
-   * only to segments outside the window or when the clock is untrusted. A
+   * inside the window, so it cannot shorten the operator's choice. Pruning
+   * requires a device clock that agrees with the newest segment; without one
+   * nothing is deleted (the server clock is never used in its place). A
    * cached segment is roughly 1 GB per 40 minutes per channel; size `/data` for
    * the window (tens of GiB per day per channel). `0` disables the cap.
    */

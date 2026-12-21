@@ -386,9 +386,9 @@ export function createServices(
       },
       logger: app.log.child({ component: 'thumbnails' }),
     });
+  // Pruning needs the device wall clock; the scheduler's first tick supplies it.
   void playbackThumbnails
     .reconcile()
-    .then(() => playbackThumbnails.prune())
     .then(() => thumbnailScheduler.start())
     .catch(() => thumbnailScheduler.start());
 
